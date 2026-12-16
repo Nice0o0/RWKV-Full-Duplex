@@ -127,6 +127,90 @@ def resolve_vocab_path(configured: str = "") -> Path:
     return candidates[0]
 
 
+_DEFAULT_MODEL_PLACEHOLDERS = {
+    "",
+    "auto",
+    "models/rwkv7-2.9b-w8a16.rwkvq",
+    "checkpoints/g1n-2.9b-l2/rwkv7-g1n-2.9b-l2-w8a16.rwkvq",
+}
+
+
+def resolve_model_path(configured: str = "", *, phase: int = 1) -> Path:
+    """Resolve RWKV model weight path (`.rwkvq` / `.pth`) with smart `models/` auto-discovery.
+
+    Order:
+      1. Explicit `RWKV_MODEL_PATH` env var or configured path if it exists on disk.
+      2. When using a default placeholder (or `"auto"`), auto-discover any `.rwkvq` (preferred)
+         or `.pth` (>= 100 MB) placed inside `models/` or `checkpoints/` so new users can simply
+         drop a weight file into `models/` with zero YAML edits.
+      3. Return the configured path so callers can raise an actionable FileNotFoundError.
+    """
+    env_override = os.environ.get("RWKV_MODEL_PATH", "").strip()
+    raw = env_override or expand_env_vars(configured).strip()
+    norm_raw = raw.replace("\\", "/")
+    if raw and raw.lower() != "auto":
+        explicit = resolve_path(raw)
+        if explicit.exists():
+            return explicit
+        # If user passed a custom non-default path that does not exist, fail loudly instead of silently picking another file
+        if env_override or norm_raw not in _DEFAULT_MODEL_PLACEHOLDERS:
+            return explicit
+    else:
+        explicit = repo_root() / "models" / "rwkv7-2.9b-w8a16.rwkvq"
+
+    root = repo_root()
+    search_roots = (
+        [root / "checkpoints", root / "models"]
+        if phase == 2
+        else [root / "models", root / "checkpoints"]
+    )
+    found: list[Path] = []
+    for base in search_roots:
+        if not base.is_dir():
+            continue
+        for ext in ("*.rwkvq", "*.pth"):
+            for p in sorted(base.rglob(ext)):
+                try:
+                    if p.is_file() and p.stat().st_size >= 100 * 1024 * 1024:
+                        found.append(p)
+                except OSError:
+                    continue
+
+    if found:
+        def _rank(p: Path) -> tuple[int, int, str]:
+            is_rwkvq = 0 if p.suffix.lower() == ".rwkvq" else 1
+            name_l = p.name.lower()
+            is_l2 = 0 if ("l2" in name_l or "duplex" in name_l) else 1
+            phase_pref = is_l2 if phase == 2 else (0 if is_l2 == 1 else 1)
+            return (phase_pref, is_rwkvq, str(p))
+
+        found.sort(key=_rank)
+        return found[0]
+
+    return explicit
+
+
+def resolve_bundle_dir(configured: str = "") -> Path:
+    """Resolve Phase 2 `local_bundle` directory containing SenseVoice ONNX + Projector + CTC."""
+    env_override = os.environ.get("RWKV_PHASE2_BUNDLE_DIR", "").strip()
+    raw = env_override or expand_env_vars(configured).strip()
+    candidates: list[Path] = []
+    if raw and raw.lower() != "auto":
+        candidates.append(resolve_path(raw))
+    root = repo_root()
+    candidates.extend(
+        [
+            root / "checkpoints" / "g1n-2.9b-l2" / "local_bundle",
+            root / "models" / "l2_bundle",
+            root / "models" / "local_bundle",
+        ]
+    )
+    for cand in candidates:
+        if (cand / "sensevoice_encoder.onnx").exists() and (cand / "audio_projector.npz").exists():
+            return cand
+    return candidates[0]
+
+
 class RWKVConfig(BaseModel):
     backend: Literal["native", "mock"] = "native"
     dll_path: str = "auto"

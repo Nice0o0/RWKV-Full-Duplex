@@ -302,3 +302,28 @@ def test_portable_config_env_expansion_and_local_override(tmp_path: Path, monkey
         "librwkv_duplex_bridge.so",
         "librwkv_duplex_bridge.dylib",
     )
+
+
+def test_resolve_model_path_auto_discovery_and_explicit_typo(tmp_path: Path, monkeypatch) -> None:
+    """Auto-discovers dropped `.rwkvq` in models/ for defaults, but fails loudly on explicit typos."""
+    import rwkv_duplex.config as cfg_mod
+
+    monkeypatch.delenv("RWKV_MODEL_PATH", raising=False)
+    monkeypatch.setattr(cfg_mod, "repo_root", lambda: tmp_path)
+
+    models_dir = tmp_path / "models"
+    models_dir.mkdir(parents=True)
+    # Create a >100MB sparse placeholder file cleanly
+    dropped = models_dir / "custom_rwkv7_2.9b.rwkvq"
+    with dropped.open("wb") as f:
+        f.seek(105 * 1024 * 1024)
+        f.write(b"\x00")
+
+    # Default placeholder auto-discovers the dropped file!
+    found = cfg_mod.resolve_model_path("models/rwkv7-2.9b-w8a16.rwkvq", phase=1)
+    assert found == dropped
+
+    # Explicit non-default typo does NOT silently fall back to a different file
+    typo = cfg_mod.resolve_model_path(str(tmp_path / "wrong_dir" / "missing.rwkvq"), phase=1)
+    assert typo == tmp_path / "wrong_dir" / "missing.rwkvq"
+    assert not typo.exists()

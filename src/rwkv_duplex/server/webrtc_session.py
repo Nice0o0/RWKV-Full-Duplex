@@ -25,7 +25,7 @@ from aiortc.rtcdtlstransport import RTCCertificate, RTCDtlsTransport
 from OpenSSL import SSL
 from OpenSSL._util import lib as _openssl_lib
 
-from rwkv_duplex.config import AppConfig, resolve_path
+from rwkv_duplex.config import AppConfig, resolve_bundle_dir
 from rwkv_duplex.core.orchestrator import DuplexOrchestrator
 from rwkv_duplex.core.rwkv_backend import RWKVBackend
 from rwkv_duplex.perception.asr import create_asr
@@ -220,7 +220,7 @@ class WebRTCSession:
         tts = create_tts(config.speech)
         audio_frontend = None
         if config.duplex.phase == 2:
-            bundle_dir = resolve_path(config.duplex.phase2_bundle_dir)
+            bundle_dir = resolve_bundle_dir(config.duplex.phase2_bundle_dir)
             enc_onnx = bundle_dir / "sensevoice_encoder.onnx"
             fe_npz = bundle_dir / "sensevoice_frontend.npz"
             proj_npz = bundle_dir / "audio_projector.npz"

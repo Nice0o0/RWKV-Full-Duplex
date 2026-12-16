@@ -17,6 +17,7 @@ from rwkv_duplex.config import (
     RWKVConfig,
     SamplingConfig,
     resolve_bridge_lib_path,
+    resolve_model_path,
     resolve_path,
     resolve_vocab_path,
 )
@@ -186,8 +187,30 @@ class NativeRWKVBackend:
         dll_path = resolve_bridge_lib_path(config.dll_path)
         if not dll_path.exists():
             raise FileNotFoundError(
-                f"Native RWKV bridge library not found at {dll_path}. "
-                "Build native/CMakeLists.txt first or set RWKV_BRIDGE_LIB."
+                f"Native RWKV bridge library not found at: {dll_path}\n"
+                "How to fix:\n"
+                "  1. Build native/CMakeLists.txt (see README), OR\n"
+                "  2. Set RWKV_BRIDGE_LIB=/path/to/rwkv_duplex_bridge.dll(.so), OR\n"
+                "  3. Run with --mock to preview the WebRTC UI without a GPU."
+            )
+
+        inferred_phase = 2 if ("l2" in config.model_path.lower() or "duplex" in config.model_path.lower()) else 1
+        model_p = resolve_model_path(config.model_path, phase=inferred_phase)
+        if not model_p.exists():
+            raise FileNotFoundError(
+                f"RWKV model weight not found at: {model_p}\n"
+                "How to fix (pick any one):\n"
+                "  1. Drop any RWKV-7 .rwkvq or .pth file into models/ (auto-detected!), OR\n"
+                "  2. Run `python scripts/setup.py --model /path/to/your_model.rwkvq`, OR\n"
+                "  3. Pass `--model /path/to/your_model.rwkvq` (or set RWKV_MODEL_PATH), OR\n"
+                "  4. Run with `--mock` to test without a GPU/model."
+            )
+
+        vocab_p = resolve_vocab_path(config.vocab_path)
+        if not vocab_p.exists():
+            raise FileNotFoundError(
+                f"RWKV vocabulary file not found at: {vocab_p}\n"
+                "Expected bundled `assets/rwkv_vocab_v20230424.txt` or set RWKV_VOCAB_PATH."
             )
 
         if os.name == "nt":
@@ -197,8 +220,8 @@ class NativeRWKVBackend:
         self._lib = ctypes.CDLL(str(dll_path))
         self._bind_signatures()
 
-        model_path = str(resolve_path(config.model_path))
-        vocab_path = str(resolve_vocab_path(config.vocab_path))
+        model_path = str(model_p)
+        vocab_path = str(vocab_p)
         tune_cache = str(resolve_path(config.tune_cache)) if config.tune_cache else ""
         if config.tune_cache_dir:
             tc_dir_path = resolve_path(config.tune_cache_dir)

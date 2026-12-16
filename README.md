@@ -93,7 +93,9 @@ RWKV-Full-Duplex/
 │   ├── rwkv_duplex_bridge.h
 │   └── rwkv_duplex_bridge.cpp
 ├── scripts/
-│   ├── run_server.ps1                # 一键启动 WebRTC 服务（支持 -Config / -Mock）
+│   ├── setup.py                      # 跨平台配置向导、环境体检（--check）与模型一键拉取
+│   ├── run_server.ps1                # Windows 一键启动脚本（支持 -Config / -Model / -Mock）
+│   ├── run_server.sh                 # Linux 一键启动脚本
 │   ├── extract_sensevoice_ctc.py     # HTTP Range 零 PyTorch 提取 SenseVoiceSmall 25MB CTC 头
 │   ├── download_speech_models.py     # 可选下载 Silero VAD / Sherpa Zipformer / Kokoro TTS
 │   ├── colab_l2_job.py               # Colab L4/A100 端到端 L2 特征提取 + 三阶段训练 + 导出
@@ -116,86 +118,112 @@ RWKV-Full-Duplex/
 
 ---
 
-## 快速开始
+## 开箱即用：从零拉取到跑起来（Windows & Linux）
 
-### 1. 环境准备
+> **只想先看 WebRTC 界面和全双工状态机（无需 GPU / 无需模型）？**
+> 安装依赖后直接运行 `python -m rwkv_duplex.server.app --mock`，打开 `http://127.0.0.1:8765` 即可体验。
 
-```powershell
-python -m venv .venv
-.\.venv\Scripts\pip.exe install -e ".[dev]"
-# 可选：本地离线语音模型依赖（Silero / Kokoro / Zipformer）
-.\.venv\Scripts\pip.exe install -e ".[speech]"
-```
-
-> 本地推理依赖已编译的 `native/build/Release/rwkv_duplex_bridge.dll`（链接 [RWKV-Infer4CUDA](https://github.com/Nice0o0/RWKV-Infer4CUDA)）及对应的 `.rwkvq` / `.pth` 模型文件；无 GPU 时也可直接加 `-Mock` 参数运行界面与状态机演示。
-
-### 2. 提取 SenseVoiceSmall 本地 CTC 识别头（用于 L2-Hybrid 离线转写）
-
-只需执行一次，通过 HTTP Range 从 `FunAudioLLM/SenseVoiceSmall` 精准提取 25 MB `sensevoice_ctc.npz`（无需下载整份 893 MB 权重，无需 PyTorch）：
-
-```powershell
-.\.venv\Scripts\python.exe scripts\extract_sensevoice_ctc.py `
-  --out-npz checkpoints\g1n-2.9b-l2\local_bundle\sensevoice_ctc.npz
-```
-
-### 3. 配置模型路径（无需修改仓库内 YAML）
-
-所有配置文件均不再写死绝对路径，支持以下 **三种任意方式** 指定本机模型与缓存路径（优先级由低到高）：
-1. **复制本机覆盖文件（推荐，自动被 `.gitignore` 忽略）**：
-   - 共享路径：复制 `configs/local.example.yaml` 为 `configs/local.yaml`；
-   - 按配置覆盖：创建 `configs/default.local.yaml` 或 `configs/phase2_l2.local.yaml`。
-2. **环境变量覆盖**（Windows / Linux 通用）：
-   `RWKV_MODEL_PATH`、`RWKV_VOCAB_PATH`、`RWKV_BRIDGE_LIB`、`RWKV_TUNE_CACHE`、`RWKV_TUNE_CACHE_DIR`、`RWKV_PHASE2_BUNDLE_DIR`。
-3. **命令行参数覆盖**：`--model`、`--vocab`、`--bridge-lib`、`--bundle-dir`。
-
-### 4. 启动 WebRTC 全双工服务（Windows / Linux）
-
-- **Phase 2 L2-Hybrid 模式（推荐）**：
-  ```powershell
-  # Windows
-  .\scripts\run_server.ps1 -Config configs/phase2_l2.yaml
-  # Linux
-  ./scripts/run_server.sh --config configs/phase2_l2.yaml
-  ```
-- **Phase 1 模式**：
-  ```powershell
-  .\scripts\run_server.ps1
-  ```
-- **无 GPU Mock 演示模式**：
-  ```powershell
-  .\scripts\run_server.ps1 -Mock
-  ```
-
-启动后浏览器打开 `http://127.0.0.1:8765`，点击 **开始 WebRTC 通话 (AEC)** 即可直接语音对话。
-
-### 5. 运行测试与 GPU 基准
-
-```powershell
-# 运行 22 项离线单元测试（FSM / 回滚 / 协议 / 便携配置 / L2 运行时 / Hybrid 编排器）
-.\.venv\Scripts\pytest.exe -q tests\test_l2_runtime.py tests\test_l2_training_pipeline.py tests\test_protocol_and_fsm.py tests\test_orchestrator_mock.py
-
-# 本地 GPU 360ms 实时性与 L_PID 静音召回基准
-.\.venv\Scripts\python.exe scripts\test_l2_local_gpu.py `
-  --model checkpoints\g1n-2.9b-l2\rwkv7-g1n-2.9b-l2-w8a16.rwkvq `
-  --bundle-dir checkpoints\g1n-2.9b-l2\local_bundle
-
-# L2-Hybrid 真实语音多轮端到端验收
-.\.venv\Scripts\python.exe scripts\test_hybrid_l2_e2e.py
-```
-
-### 6. 编译原生 C++/CUDA 桥接库（Windows & Linux）
+### 第 1 步：克隆仓库并安装 Python 依赖（本地零 PyTorch）
 
 ```bash
-# Linux (生成 native/build/librwkv_duplex_bridge.so，配置中 dll_path: "auto" 会自动识别)
+git clone https://github.com/Nice0o0/RWKV-Full-Duplex.git
+cd RWKV-Full-Duplex
+python -m venv .venv
+
+# Windows
+.\.venv\Scripts\pip.exe install -e ".[dev,speech]"
+# Linux
+./.venv/bin/pip install -e ".[dev,speech]"
+```
+
+### 第 2 步：编译原生 C++/CUDA 推理桥接库
+
+先克隆你的底层推理引擎 [RWKV-Infer4CUDA](https://github.com/Nice0o0/RWKV-Infer4CUDA)，再编译本项目 `native/`（配置文件里 `dll_path: "auto"` 会自动定位生成好的 `.dll` / `.so`）：
+
+```bash
+# Linux（生成 native/build/librwkv_duplex_bridge.so）
 cmake -S native -B native/build -DCMAKE_BUILD_TYPE=Release \
   -DRWKV_INFER_ROOT=/path/to/RWKV-Infer4CUDA
 cmake --build native/build --parallel
 
-# Windows (生成 native/build/Release/rwkv_duplex_bridge.dll)
+# Windows（生成 native/build/Release/rwkv_duplex_bridge.dll）
 cmake -S native -B native/build -G "Visual Studio 17 2022" -A x64 \
   -DCMAKE_TOOLCHAIN_FILE=/path/to/vcpkg/scripts/buildsystems/vcpkg.cmake \
   -DRWKV_INFER_ROOT=/path/to/RWKV-Infer4CUDA
 cmake --build native/build --config Release --parallel
+```
+
+### 第 3 步：模型文件放在哪 & 路径怎么配？
+
+先看清需要准备哪些文件（**未放可选文件时系统全部自动回退，不会报错**）：
+
+| 文件 / 目录 | 默认发现位置 | 必选？ | 获取方式 / 未放时的自动回退 |
+| :--- | :--- | :---: | :--- |
+| **RWKV-7 权重**（`.rwkvq` 推荐，或 `.pth`） | `models/`（任意文件名自动发现）或 `checkpoints/g1n-2.9b-l2/` | **必选** | 从 BlinkDL HuggingFace 下载 `.pth`，或用 `RWKV-Infer4CUDA` 的 `rwkv_quantize` 转为 W8A16 `.rwkvq` |
+| **RWKV 词表** | `assets/rwkv_vocab_v20230424.txt` | **已内置** | 随仓库自带，无需手动下载或配置 |
+| **Phase 2 音频包**（仅 `phase2_l2.yaml` 需要） | `checkpoints/g1n-2.9b-l2/local_bundle/` 或 `models/l2_bundle/` | Phase 2 必选 | 包含 `sensevoice_encoder.onnx`、`sensevoice_frontend.npz`、`audio_projector.npz`（训练导出，详见 [PHASE2_L2_GUIDE.md](docs/PHASE2_L2_GUIDE.md)） |
+| **SenseVoice 本地 CTC 头**（`sensevoice_ctc.npz`, 25 MB） | 同上 `local_bundle/` 内 | L2-Hybrid 必选 | 一键提取：`python scripts/setup.py --config configs/phase2_l2.yaml --download-ctc` |
+| **Silero VAD / Zipformer / Kokoro TTS** | `models/` | 可选 | 一键下载：`python scripts/setup.py --download-vad`（或 `--download-speech`）；不下载自动回退 `RMS-VAD` + `Edge-TTS` + 浏览器 ASR |
+
+**模型路径配置方式（3 选 1，无需修改仓库里被 Git 跟踪的 YAML）：**
+
+- **方式 A · 零配置自动发现（最省事）**
+  直接把任意名称的 RWKV-7 `.rwkvq` 或 `.pth` 文件丢进 `models/` 目录（Phase 2 模型丢进 `checkpoints/g1n-2.9b-l2/`），程序启动时会自动扫描并优先加载 `.rwkvq`，**一行配置都不用改**。
+- **方式 B · 一条命令配置 & 环境体检（推荐，模型放在别的盘/目录时）**
+  运行跨平台配置向导 `scripts/setup.py`，自动写入被 `.gitignore` 忽略的 `configs/<profile>.local.yaml` 和 `configs/local.yaml`：
+  ```bash
+  # Phase 1：指定外部模型路径并检查所有依赖
+  python scripts/setup.py --model /path/to/rwkv7-2.9b-w8a16.rwkvq
+
+  # Phase 2 L2-Hybrid：指定 L2 模型与音频包目录，同时自动拉取 25MB SenseVoice CTC 头
+  python scripts/setup.py --config configs/phase2_l2.yaml \
+    --model /path/to/rwkv7-g1n-2.9b-l2-w8a16.rwkvq \
+    --bundle-dir /path/to/local_bundle \
+    --download-ctc
+
+  # 或者不带参数运行交互式向导 / 仅做体检
+  python scripts/setup.py
+  python scripts/setup.py --check --config configs/phase2_l2.yaml
+  ```
+- **方式 C · 命令行参数或环境变量直传（适合服务器 / 脚本 / Docker）**
+  ```bash
+  # 命令行直接覆盖
+  python -m rwkv_duplex.server.app --config configs/phase2_l2.yaml \
+    --model /path/to/model.rwkvq --bundle-dir /path/to/local_bundle
+
+  # 或通过环境变量（优先级最高）
+  # RWKV_MODEL_PATH / RWKV_VOCAB_PATH / RWKV_BRIDGE_LIB / RWKV_TUNE_CACHE / RWKV_TUNE_CACHE_DIR / RWKV_PHASE2_BUNDLE_DIR
+  ```
+
+### 第 4 步：启动 WebRTC 全双工服务
+
+```bash
+# Windows
+.\scripts\run_server.ps1 -Config configs/phase2_l2.yaml   # Phase 2 L2-Hybrid（推荐）
+.\scripts\run_server.ps1                                   # Phase 1
+.\scripts\run_server.ps1 -Mock                             # 无 GPU 界面演示
+
+# Linux
+./scripts/run_server.sh --config configs/phase2_l2.yaml
+./scripts/run_server.sh --config configs/default.yaml
+./scripts/run_server.sh --mock
+```
+
+启动后浏览器打开 `http://127.0.0.1:8765`，点击 **开始 WebRTC 通话 (AEC)** 即可直接语音对话。
+
+### 第 5 步：运行测试与 GPU 基准
+
+```bash
+# 运行 23 项离线单元测试（FSM / 回滚 / 协议 / 自动发现与便携配置 / L2 运行时 / Hybrid 编排器）
+pytest -q tests/test_l2_runtime.py tests/test_l2_training_pipeline.py tests/test_protocol_and_fsm.py tests/test_orchestrator_mock.py
+
+# 本地 GPU 360ms 实时性与 L_PID 静音召回基准
+python scripts/test_l2_local_gpu.py \
+  --model checkpoints/g1n-2.9b-l2/rwkv7-g1n-2.9b-l2-w8a16.rwkvq \
+  --bundle-dir checkpoints/g1n-2.9b-l2/local_bundle
+
+# L2-Hybrid 真实语音多轮端到端验收
+python scripts/test_hybrid_l2_e2e.py
 ```
 
 ---
