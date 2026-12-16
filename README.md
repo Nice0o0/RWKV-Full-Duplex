@@ -1,5 +1,7 @@
 # RWKV-Full-Duplex
 
+[简体中文](README.md) | [English](README_EN.md)
+
 基于 **RWKV-7 ("Goose")** 与 **[RWKV-Infer4CUDA](https://github.com/Nice0o0/RWKV-Infer4CUDA)** 的单卡消费级 GPU 实时全双工语音交互系统（**零 PyTorch 本地推理** + 浏览器 WebRTC 原生 AEC + **Phase 2 L2 原生控制脑 & L2-Hybrid 融合架构**）。
 
 > **预训练权重已开源至 HuggingFace**：🤗 **[Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex](https://huggingface.co/Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex)**（含 W8A16 `.rwkvq`、无损 BF16 `.pth`、独立 LoRA `l2_delta.npz` 及完整 `local_bundle/` 零 PyTorch 音频前端）。
@@ -88,8 +90,8 @@ RWKV-Full-Duplex/
 │   ├── phase2_l2.yaml                # Phase 2 L2-Hybrid / L2-Pure 通用便携配置
 │   └── local.example.yaml            # 本机私有路径覆盖模板（复制为 local.yaml，gitignored）
 ├── docs/
-│   ├── ARCHITECTURE.md               # 系统架构设计、双阶段协议与真卡实测基线
-│   └── PHASE2_L2_GUIDE.md            # Phase 2 L2 云端训练、零 PyTorch 合并量化与本地部署手册
+│   ├── ARCHITECTURE.md / _EN.md      # 系统架构设计、双阶段协议与真卡实测基线（中/英）
+│   └── PHASE2_L2_GUIDE.md / _EN.md   # Phase 2 L2 云端训练、零 PyTorch 合并量化与本地部署手册（中/英）
 ├── native/                           # 链接 RWKV-Infer4CUDA 的 C++/CUDA 动态库
 │   ├── CMakeLists.txt
 │   ├── rwkv_duplex_bridge.h

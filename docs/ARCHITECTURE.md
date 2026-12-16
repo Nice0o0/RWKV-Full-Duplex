@@ -1,5 +1,7 @@
 # RWKV-Full-Duplex 系统架构与实现方案
 
+[简体中文](ARCHITECTURE.md) | [English](ARCHITECTURE_EN.md)
+
 > **版本**：v0.2（Phase 1 工程闭环 + Phase 2 L2 原生训练 & L2-Hybrid 本地部署已完成）  
 > **定位**：面向单张消费级 GPU（12–24GB VRAM）的 RWKV-7 实时全双工语音对话系统  
 > **演进路线**：渐进式双阶段（Phase 1 工程基座 → Phase 2 L2 360ms 时间片微调 & L2-Hybrid 零 PyTorch 本地部署）
