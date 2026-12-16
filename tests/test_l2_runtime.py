@@ -327,3 +327,24 @@ def test_resolve_model_path_auto_discovery_and_explicit_typo(tmp_path: Path, mon
     typo = cfg_mod.resolve_model_path(str(tmp_path / "wrong_dir" / "missing.rwkvq"), phase=1)
     assert typo == tmp_path / "wrong_dir" / "missing.rwkvq"
     assert not typo.exists()
+
+
+def test_setup_l2_download_variants() -> None:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "setup_script", Path(__file__).resolve().parents[1] / "scripts" / "setup.py"
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    w8 = mod.get_l2_download_files("w8a16")
+    assert "rwkv7-g1n-2.9b-l2-w8a16.rwkvq" in w8
+    assert "local_bundle/sensevoice_ctc.npz" in w8
+
+    lora = mod.get_l2_download_files("lora")
+    assert "l2_delta.npz" in lora and "audio_projector.pt" in lora
+
+    fp16 = mod.get_l2_download_files("fp16")
+    assert "rwkv7_l2_duplex_merged.pth" in fp16

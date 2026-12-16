@@ -12,19 +12,117 @@ Usage:
   # 3. Interactive wizard (asks for paths with auto-detected defaults & writes local override):
   python scripts/setup.py
 
-  # 4. Download optional offline speech assets (Silero VAD / SenseVoice CTC head):
+  # 4. Download pre-trained Phase 2 L2 weights + local_bundle directly from HuggingFace:
+  python scripts/setup.py --config configs/phase2_l2.yaml --download-l2
+  python scripts/setup.py --config configs/phase2_l2.yaml --download-l2 --l2-variant lora
+
+  # 5. Download optional offline speech assets (Silero VAD / SenseVoice CTC head):
   python scripts/setup.py --download-vad --download-ctc
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 import sys
+import urllib.request
 from pathlib import Path
 from typing import Any
 
 import yaml
+
+DEFAULT_HF_L2_REPO = "Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex"
+L2_BUNDLE_FILES = [
+    "summary.json",
+    "local_bundle/audio_projector.npz",
+    "local_bundle/sensevoice_frontend.npz",
+    "local_bundle/sensevoice_encoder.onnx",
+    "local_bundle/sensevoice_ctc.npz",
+]
+
+
+def get_l2_download_files(variant: str = "w8a16") -> list[str]:
+    """Return exact HuggingFace repo relative paths for each L2 download variant."""
+    v = variant.strip().lower()
+    if v == "w8a16":
+        return ["rwkv7-g1n-2.9b-l2-w8a16.rwkvq"] + L2_BUNDLE_FILES
+    if v == "lora":
+        return ["l2_delta.npz", "audio_projector.pt"] + L2_BUNDLE_FILES
+    if v == "fp16":
+        return ["rwkv7_l2_duplex_merged.pth"] + L2_BUNDLE_FILES
+    if v == "all":
+        return [
+            "rwkv7-g1n-2.9b-l2-w8a16.rwkvq",
+            "rwkv7_l2_duplex_merged.pth",
+            "l2_delta.npz",
+            "audio_projector.pt",
+        ] + L2_BUNDLE_FILES
+    raise ValueError(f"Unknown --l2-variant: {variant!r} (expected w8a16|lora|fp16|all)")
+
+
+def _download_hf_file(repo_id: str, rel_path: str, dst: Path, endpoint: str = "") -> None:
+    """Download a single file from HuggingFace Hub with resumable streaming & zero extra deps."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    base = (endpoint or os.environ.get("HF_ENDPOINT") or "https://huggingface.co").rstrip("/")
+    url = f"{base}/{repo_id}/resolve/main/{rel_path}"
+
+    # Support resumable download into `.part` file
+    part = dst.with_suffix(dst.suffix + ".part")
+    if dst.exists() and dst.stat().st_size > 0:
+        print(f"  [skip] {rel_path} already exists ({dst.stat().st_size / (1024**2):.1f} MB)")
+        return
+
+    existing_bytes = part.stat().st_size if part.exists() else 0
+    headers = {"User-Agent": "RWKV-Full-Duplex-Setup/1.0"}
+    if existing_bytes > 0:
+        headers["Range"] = f"bytes={existing_bytes}-"
+
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=120) as resp:
+        status = getattr(resp, "status", 200)
+        if status == 206:
+            mode = "ab"
+            total_size = existing_bytes + int(resp.headers.get("Content-Length", "0"))
+        else:
+            mode = "wb"
+            existing_bytes = 0
+            total_size = int(resp.headers.get("Content-Length", "0"))
+
+        downloaded = existing_bytes
+        last_pct = -1
+        with part.open(mode) as f:
+            while True:
+                buf = resp.read(4 * 1024 * 1024)
+                if not buf:
+                    break
+                f.write(buf)
+                downloaded += len(buf)
+                if total_size > 0:
+                    pct = int(downloaded * 100 // total_size)
+                    if pct >= last_pct + 5 or downloaded == total_size:
+                        last_pct = pct
+                        print(
+                            f"\r  [get ] {rel_path}: {downloaded / (1024**2):.1f} / {total_size / (1024**2):.1f} MB ({pct}%)",
+                            end="",
+                            flush=True,
+                        )
+        print()
+    part.replace(dst)
+
+
+def download_l2_weights(
+    target_dir: Path,
+    *,
+    variant: str = "w8a16",
+    repo_id: str = DEFAULT_HF_L2_REPO,
+    endpoint: str = "",
+) -> None:
+    files = get_l2_download_files(variant)
+    print(f"[setup] Downloading Phase 2 L2 weights ({variant}) from {repo_id} -> {target_dir}")
+    for rel in files:
+        _download_hf_file(repo_id, rel, target_dir / rel, endpoint=endpoint)
+    print(f"[setup] Completed Phase 2 L2 download ({variant}) into {target_dir}")
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT / "src") not in sys.path:
@@ -109,7 +207,9 @@ def run_check(config_path: str) -> bool:
         if not bridge.exists():
             print("  - Build native bridge: cmake -S native -B native/build -DRWKV_INFER_ROOT=/path/to/RWKV-Infer4CUDA && cmake --build native/build --config Release")
         if not model.exists():
-            print("  - Put any RWKV-7 .rwkvq/.pth into models/ (auto-detected) OR run:")
+            print("  - Download trained L2 weights (W8A16 + audio bundle, ~3.3GB) from HuggingFace:")
+            print("      python scripts/setup.py --config configs/phase2_l2.yaml --download-l2")
+            print("  - Or put any RWKV-7 .rwkvq/.pth into models/ (auto-detected) / pass --model:")
             print(f"      python scripts/setup.py --config {config_path} --model /path/to/your_model.rwkvq")
         if cfg.duplex.phase == 2:
             bundle = resolve_bundle_dir(cfg.duplex.phase2_bundle_dir)
@@ -162,6 +262,16 @@ def main() -> None:
     parser.add_argument("--bridge-lib", type=str, default="", help="Optional path to rwkv_duplex_bridge.dll/.so")
     parser.add_argument("--tune-cache-dir", type=str, default="", help="Optional directory for W8A16 .tune cache")
     parser.add_argument("--bundle-dir", type=str, default="", help="Optional Phase 2 local_bundle directory")
+    parser.add_argument("--download-l2", action="store_true", help="Download trained Phase 2 L2 weights & audio bundle from HuggingFace")
+    parser.add_argument(
+        "--l2-variant",
+        type=str,
+        default="w8a16",
+        choices=["w8a16", "lora", "fp16", "all"],
+        help="Which L2 package to download: w8a16 (~3.3GB, default), lora (~378MB), fp16 (~5.9GB), or all",
+    )
+    parser.add_argument("--hf-repo", type=str, default=DEFAULT_HF_L2_REPO, help="HuggingFace model repo ID")
+    parser.add_argument("--hf-endpoint", type=str, default="", help="Optional HF mirror URL (e.g. https://hf-mirror.com)")
     parser.add_argument("--download-vad", action="store_true", help="Download local Silero VAD ONNX (~2MB)")
     parser.add_argument("--download-ctc", action="store_true", help="Extract SenseVoiceSmall CTC head (25MB)")
     parser.add_argument("--download-speech", action="store_true", help="Download Silero VAD + Zipformer ASR + Kokoro TTS")
@@ -170,6 +280,15 @@ def main() -> None:
     cfg_path = resolve_path(args.config)
     profile_local = cfg_path.with_name(f"{cfg_path.stem}.local.yaml")
     shared_local = REPO_ROOT / "configs" / "local.yaml"
+
+    if args.download_l2:
+        l2_dir = REPO_ROOT / "checkpoints" / "g1n-2.9b-l2"
+        download_l2_weights(
+            l2_dir,
+            variant=args.l2_variant,
+            repo_id=args.hf_repo,
+            endpoint=args.hf_endpoint,
+        )
 
     if args.download_speech:
         subprocess.run(
@@ -200,7 +319,7 @@ def main() -> None:
     )
 
     if not args.check and not has_explicit_writes and not any(
-        [args.download_vad, args.download_ctc, args.download_speech]
+        [args.download_l2, args.download_vad, args.download_ctc, args.download_speech]
     ):
         # Interactive wizard
         print(f"=== RWKV-Full-Duplex Interactive Setup ({args.config}) ===")

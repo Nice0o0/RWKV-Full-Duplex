@@ -2,6 +2,11 @@
 
 本手册记录 **RWKV-7 G1n 2.9B** 从 SmoothConv 双声道中文对话数据预处理、Colab L4/A100 三阶段微调、零 PyTorch 本地合并量化，到本地 RTX 消费级 GPU 实时运行的完整复现流程。
 
+> **免训练直接下载已训好的权重**：🤗 **[Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex](https://huggingface.co/Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex)**（提供 W8A16 `.rwkvq`、无损 BF16 `.pth`、独立 LoRA `l2_delta.npz` 及 `local_bundle/`）：
+> ```bash
+> python scripts/setup.py --config configs/phase2_l2.yaml --download-l2
+> ```
+
 ---
 
 ## 1. 训练架构与时间片协议
