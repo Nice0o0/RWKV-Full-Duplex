@@ -187,31 +187,37 @@ def _generate_text(backend: NativeRWKVBackend, state, prompt: str, max_tokens: i
 def main() -> None:
     parser = argparse.ArgumentParser(description="Ground-truth GPU eval for L2 W8A16 model")
     parser.add_argument(
-        "--model",
+        "--config",
         type=str,
-        default=r"G:\RWKV-Full-Duplex\checkpoints\g1n-2.9b-l2\rwkv7-g1n-2.9b-l2-w8a16.rwkvq",
+        default="configs/phase2_l2.yaml",
+        help="YAML config file (defaults to configs/phase2_l2.yaml)",
     )
-    parser.add_argument(
-        "--bundle-dir",
-        type=str,
-        default=r"G:\RWKV-Full-Duplex\checkpoints\g1n-2.9b-l2\local_bundle",
-    )
+    parser.add_argument("--model", type=str, default="", help="Optional override for .rwkvq/.pth model path")
+    parser.add_argument("--bundle-dir", type=str, default="", help="Optional override for Phase 2 local_bundle dir")
     parser.add_argument(
         "--wav",
         type=str,
-        default=r"G:\RWKV-Full-Duplex\checkpoints\g1n-2.9b-l2\unseen_test_clip.wav",
+        default="checkpoints/g1n-2.9b-l2/unseen_test_clip.wav",
     )
     parser.add_argument(
         "--json",
         type=str,
-        default=r"G:\RWKV-Full-Duplex\checkpoints\g1n-2.9b-l2\unseen_test_clip.json",
+        default="checkpoints/g1n-2.9b-l2/unseen_test_clip.json",
     )
     parser.add_argument("--window-slices", type=int, default=120)
     args = parser.parse_args()
 
+    from rwkv_duplex.config import AppConfig, resolve_path
+
+    app_cfg = AppConfig.load(args.config)
+    if args.model:
+        app_cfg.rwkv.model_path = args.model
+    if args.bundle_dir:
+        app_cfg.duplex.phase2_bundle_dir = args.bundle_dir
+
     print("[eval] Loading stereo unseen clip & annotations...")
-    stereo = _load_stereo_16k(Path(args.wav))
-    spans = parse_smoothconv_json(json.loads(Path(args.json).read_text(encoding="utf-8")))
+    stereo = _load_stereo_16k(resolve_path(args.wav))
+    spans = parse_smoothconv_json(json.loads(resolve_path(args.json).read_text(encoding="utf-8")))
     step_samples = 5760  # 360ms @ 16kHz
     num_slices = stereo.shape[0] // step_samples
     ch0_cnt = sum(1 for s in spans if s.channel == 0 and s.text)
@@ -221,17 +227,11 @@ def main() -> None:
         f"ch0_turns={ch0_cnt}, ch1_turns={ch1_cnt}"
     )
 
-    cfg = RWKVConfig(
-        backend="native",
-        model_path=args.model,
-        tune_cache="",
-        tune_cache_dir="G:/RWKV-Infra",
-    )
     t0 = time.perf_counter()
-    backend = NativeRWKVBackend(cfg)
+    backend = NativeRWKVBackend(app_cfg.rwkv)
     print(f"[eval] Loaded {backend.name} in {time.perf_counter() - t0:.2f}s")
 
-    bundle = Path(args.bundle_dir)
+    bundle = resolve_path(app_cfg.duplex.phase2_bundle_dir)
     frontend = OnnxSenseVoiceAudioFrontend(
         encoder_onnx_path=bundle / "sensevoice_encoder.onnx",
         frontend_npz_path=bundle / "sensevoice_frontend.npz",

@@ -16,7 +16,14 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from rwkv_duplex.config import AppConfig, PIDGateConfig, SamplingConfig, resolve_path
+from rwkv_duplex.config import (
+    AppConfig,
+    PIDGateConfig,
+    SamplingConfig,
+    resolve_bridge_lib_path,
+    resolve_path,
+    resolve_vocab_path,
+)
 from rwkv_duplex.core.pid_gate import PIDSilenceGate
 from rwkv_duplex.core.rwkv_backend import NativeRWKVBackend
 from rwkv_duplex.core.state_ring_buffer import StateRingBuffer
@@ -26,9 +33,9 @@ from rwkv_duplex.protocol.timeslice import Phase1PromptFormatter
 def _native_artifacts_present() -> bool:
     cfg = AppConfig.load()
     return (
-        resolve_path(cfg.rwkv.dll_path).exists()
-        and Path(cfg.rwkv.model_path).exists()
-        and Path(cfg.rwkv.vocab_path).exists()
+        resolve_bridge_lib_path(cfg.rwkv.dll_path).exists()
+        and resolve_path(cfg.rwkv.model_path).exists()
+        and resolve_vocab_path(cfg.rwkv.vocab_path).exists()
     )
 
 

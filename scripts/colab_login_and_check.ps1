@@ -1,11 +1,19 @@
 param(
-    [string]$Proxy = "http://127.0.0.1:7890"
+    [string]$Proxy = "",
+    [string]$ColabExe = ""
 )
 
 $ErrorActionPreference = "Stop"
-$ColabExe = "G:\tools\uv-bin\colab.exe"
-if (-not (Test-Path $ColabExe)) {
-    throw "colab.exe not found at $ColabExe"
+if ($ColabExe -eq "") {
+    if ($env:COLAB_EXE -and (Test-Path $env:COLAB_EXE)) {
+        $ColabExe = $env:COLAB_EXE
+    } else {
+        $cmd = Get-Command colab -ErrorAction SilentlyContinue
+        if ($cmd) { $ColabExe = $cmd.Source }
+    }
+}
+if ($ColabExe -eq "" -or -not (Test-Path $ColabExe)) {
+    throw "colab CLI not found on PATH. Install google-colab-cli or pass -ColabExe / set COLAB_EXE."
 }
 
 if ($Proxy -ne "") {

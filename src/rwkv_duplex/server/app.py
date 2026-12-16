@@ -119,6 +119,10 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
 def main() -> None:
     parser = argparse.ArgumentParser(description="RWKV-Full-Duplex WebRTC Server")
     parser.add_argument("--config", type=str, default=None, help="Path to YAML config file")
+    parser.add_argument("--model", type=str, default=None, help="Override RWKV model path (.rwkvq / .pth)")
+    parser.add_argument("--vocab", type=str, default=None, help="Override RWKV vocabulary path")
+    parser.add_argument("--bridge-lib", type=str, default=None, help="Override native bridge .dll/.so path")
+    parser.add_argument("--bundle-dir", type=str, default=None, help="Override Phase 2 local_bundle directory")
     parser.add_argument("--host", type=str, default=None, help="Override bind host")
     parser.add_argument("--port", type=int, default=None, help="Override bind port")
     parser.add_argument(
@@ -129,6 +133,14 @@ def main() -> None:
     cfg = AppConfig.load(args.config)
     if args.mock:
         cfg.rwkv.backend = "mock"
+    if args.model:
+        cfg.rwkv.model_path = args.model
+    if args.vocab:
+        cfg.rwkv.vocab_path = args.vocab
+    if args.bridge_lib:
+        cfg.rwkv.dll_path = args.bridge_lib
+    if args.bundle_dir:
+        cfg.duplex.phase2_bundle_dir = args.bundle_dir
     if args.host:
         cfg.server.host = args.host
     if args.port:

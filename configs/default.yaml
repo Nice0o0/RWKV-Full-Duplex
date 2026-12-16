@@ -1,13 +1,14 @@
-# RWKV-Full-Duplex Default Configuration
-# Tailored for local RTX 5070 Ti Laptop GPU (12GB VRAM) + RWKV-Infer4CUDA W8A16
+# RWKV-Full-Duplex Default Configuration (Phase 1)
+# All paths support relative paths (from repo root), `${ENV_VAR:-default}`, and
+# gitignored local overrides (`configs/local.yaml` & `configs/default.local.yaml`).
 
 rwkv:
-  backend: "native"  # "native" (RWKV-Infer4CUDA DLL) or "mock"
-  dll_path: "native/build/Release/rwkv_duplex_bridge.dll"
-  model_path: "G:/models/rwkv7-2.9b-g1m/g1m-2.9b-w8a16.rwkvq"
-  vocab_path: "G:/RWKV-Infra/RWKV-Infer4CUDA/assets/rwkv_vocab_v20230424.txt"
-  tune_cache: "G:/RWKV-Infra/g1m-2.9b-w8a16.NVIDIA_GeForce_RTX_5070_Ti_Laptop_GPU.w8a16.tune"
-  tune_cache_dir: "G:/RWKV-Infra"
+  backend: "native"  # "native" (RWKV-Infer4CUDA .dll/.so) or "mock"
+  dll_path: "${RWKV_BRIDGE_LIB:-auto}"
+  model_path: "${RWKV_MODEL_PATH:-models/rwkv7-2.9b-w8a16.rwkvq}"
+  vocab_path: "${RWKV_VOCAB_PATH:-assets/rwkv_vocab_v20230424.txt}"
+  tune_cache: "${RWKV_TUNE_CACHE:-}"
+  tune_cache_dir: "${RWKV_TUNE_CACHE_DIR:-cache/tune}"
   use_wkv32: false          # false = FP16 WKV (~10.8MB/snapshot); true = FP32 WKV (~21.3MB/snapshot)
   chunk_load: false
   cmix_sparse: "no-fc"

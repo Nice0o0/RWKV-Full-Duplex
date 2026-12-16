@@ -62,18 +62,17 @@ python scripts/colab_l2_job.py \
 
 如果本地已有原始底座权重 `rwkv7-g1n-2.9b-*.pth`，无需本地安装 PyTorch，直接运行纯 NumPy Memmap 合并器：
 
-```powershell
+```bash
 # 1. 将云端导出的 90MB l2_delta.npz 精确合并入底座 .pth（误差 < 1e-8）
-$env:TEMP = "G:\Temp"; $env:TMP = "G:\Temp"
-.\.venv\Scripts\python.exe scripts\merge_l2_delta_to_pth.py `
-  --base-pth "G:\models\rwkv7-2.9b-g1m\rwkv7-g1n-2.9b-20261212-ctx65536.pth" `
-  --delta-npz "checkpoints\g1n-2.9b-l2\l2_delta.npz" `
-  --out-pth "checkpoints\g1n-2.9b-l2\rwkv7_l2_duplex_merged.pth"
+python scripts/merge_l2_delta_to_pth.py \
+  --base-pth "/path/to/rwkv7-g1n-2.9b-20261212-ctx65536.pth" \
+  --delta-npz "checkpoints/g1n-2.9b-l2/l2_delta.npz" \
+  --out-pth "checkpoints/g1n-2.9b-l2/rwkv7_l2_duplex_merged.pth"
 
 # 2. 使用 RWKV-Infer4CUDA 量化工具转为 W8A16 .rwkvq（约 2.99 GB）
-G:\RWKV-Infra\RWKV-Infer4CUDA\build_sm120\Release\rwkv_quantize.exe `
-  --input "checkpoints\g1n-2.9b-l2\rwkv7_l2_duplex_merged.pth" `
-  --output "checkpoints\g1n-2.9b-l2\rwkv7-g1n-2.9b-l2-w8a16.rwkvq" `
+/path/to/RWKV-Infer4CUDA/build/rwkv_quantize \
+  --input "checkpoints/g1n-2.9b-l2/rwkv7_l2_duplex_merged.pth" \
+  --output "checkpoints/g1n-2.9b-l2/rwkv7-g1n-2.9b-l2-w8a16.rwkvq" \
   --format w8a16
 ```
 

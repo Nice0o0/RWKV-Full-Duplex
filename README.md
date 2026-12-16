@@ -79,9 +79,12 @@ flowchart LR
 
 ```text
 RWKV-Full-Duplex/
+├── assets/
+│   └── rwkv_vocab_v20230424.txt      # 内置 RWKV World 词表（开箱即用）
 ├── configs/
-│   ├── default.yaml                  # Phase 1 工程基座配置
-│   └── phase2_l2.yaml                # Phase 2 L2-Hybrid / L2-Pure 生产配置
+│   ├── default.yaml                  # Phase 1 通用便携配置（支持 ${ENV:-default}）
+│   ├── phase2_l2.yaml                # Phase 2 L2-Hybrid / L2-Pure 通用便携配置
+│   └── local.example.yaml            # 本机私有路径覆盖模板（复制为 local.yaml，gitignored）
 ├── docs/
 │   ├── ARCHITECTURE.md               # 系统架构设计、双阶段协议与真卡实测基线
 │   └── PHASE2_L2_GUIDE.md            # Phase 2 L2 云端训练、零 PyTorch 合并量化与本地部署手册
@@ -135,11 +138,24 @@ python -m venv .venv
   --out-npz checkpoints\g1n-2.9b-l2\local_bundle\sensevoice_ctc.npz
 ```
 
-### 3. 启动 WebRTC 全双工服务
+### 3. 配置模型路径（无需修改仓库内 YAML）
+
+所有配置文件均不再写死绝对路径，支持以下 **三种任意方式** 指定本机模型与缓存路径（优先级由低到高）：
+1. **复制本机覆盖文件（推荐，自动被 `.gitignore` 忽略）**：
+   - 共享路径：复制 `configs/local.example.yaml` 为 `configs/local.yaml`；
+   - 按配置覆盖：创建 `configs/default.local.yaml` 或 `configs/phase2_l2.local.yaml`。
+2. **环境变量覆盖**（Windows / Linux 通用）：
+   `RWKV_MODEL_PATH`、`RWKV_VOCAB_PATH`、`RWKV_BRIDGE_LIB`、`RWKV_TUNE_CACHE`、`RWKV_TUNE_CACHE_DIR`、`RWKV_PHASE2_BUNDLE_DIR`。
+3. **命令行参数覆盖**：`--model`、`--vocab`、`--bridge-lib`、`--bundle-dir`。
+
+### 4. 启动 WebRTC 全双工服务（Windows / Linux）
 
 - **Phase 2 L2-Hybrid 模式（推荐）**：
   ```powershell
+  # Windows
   .\scripts\run_server.ps1 -Config configs/phase2_l2.yaml
+  # Linux
+  ./scripts/run_server.sh --config configs/phase2_l2.yaml
   ```
 - **Phase 1 模式**：
   ```powershell
@@ -152,10 +168,10 @@ python -m venv .venv
 
 启动后浏览器打开 `http://127.0.0.1:8765`，点击 **开始 WebRTC 通话 (AEC)** 即可直接语音对话。
 
-### 4. 运行测试与 GPU 基准
+### 5. 运行测试与 GPU 基准
 
 ```powershell
-# 运行 21 项离线单元测试（FSM / 回滚 / 协议 / L2 运行时 / Hybrid 编排器）
+# 运行 22 项离线单元测试（FSM / 回滚 / 协议 / 便携配置 / L2 运行时 / Hybrid 编排器）
 .\.venv\Scripts\pytest.exe -q tests\test_l2_runtime.py tests\test_l2_training_pipeline.py tests\test_protocol_and_fsm.py tests\test_orchestrator_mock.py
 
 # 本地 GPU 360ms 实时性与 L_PID 静音召回基准
@@ -167,11 +183,18 @@ python -m venv .venv
 .\.venv\Scripts\python.exe scripts\test_hybrid_l2_e2e.py
 ```
 
-### 5. 重新编译原生 C++/CUDA 桥接库（可选）
+### 6. 编译原生 C++/CUDA 桥接库（Windows & Linux）
 
-```powershell
-cmake -S native -B native/build -G "Visual Studio 17 2022" -A x64 `
-  -DCMAKE_TOOLCHAIN_FILE=G:/vcpkg/scripts/buildsystems/vcpkg.cmake
+```bash
+# Linux (生成 native/build/librwkv_duplex_bridge.so，配置中 dll_path: "auto" 会自动识别)
+cmake -S native -B native/build -DCMAKE_BUILD_TYPE=Release \
+  -DRWKV_INFER_ROOT=/path/to/RWKV-Infer4CUDA
+cmake --build native/build --parallel
+
+# Windows (生成 native/build/Release/rwkv_duplex_bridge.dll)
+cmake -S native -B native/build -G "Visual Studio 17 2022" -A x64 \
+  -DCMAKE_TOOLCHAIN_FILE=/path/to/vcpkg/scripts/buildsystems/vcpkg.cmake \
+  -DRWKV_INFER_ROOT=/path/to/RWKV-Infer4CUDA
 cmake --build native/build --config Release --parallel
 ```
 

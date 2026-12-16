@@ -139,8 +139,10 @@ def test_smoothconv_json_to_360ms_timeslice_windows() -> None:
 
 
 def test_pure_python_byte_trie_tokenizer_matches_rwkv_vocab() -> None:
-    vocab_path = "G:/RWKV-Infra/RWKV-Infer4CUDA/assets/rwkv_vocab_v20230424.txt"
-    tok = SimpleByteTrieTokenizer(vocab_path)
+    from rwkv_duplex.config import resolve_vocab_path
+
+    vocab_path = resolve_vocab_path()
+    tok = SimpleByteTrieTokenizer(str(vocab_path))
     text = "你好，测试全双工RWKV-7语音模型！"
     ids = tok.encode(text)
     assert len(ids) > 0

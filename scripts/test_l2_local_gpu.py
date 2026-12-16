@@ -53,11 +53,16 @@ def main() -> None:
     parser.add_argument("--response-threshold", type=float, default=0.45)
     args = parser.parse_args()
 
+    from rwkv_duplex.config import AppConfig
+
+    app_cfg = AppConfig.load("configs/phase2_l2.yaml")
     bundle = Path(args.bundle_dir)
-    cfg = RWKVConfig(
-        backend="native",
-        model_path=args.model,
-        tune_cache="",
+    cfg = app_cfg.rwkv.model_copy(
+        update={
+            "backend": "native",
+            "model_path": args.model,
+            "tune_cache": "",
+        }
     )
     print(f"[test_l2] Loading RWKV-Infer4CUDA model: {args.model}")
     t0 = time.perf_counter()

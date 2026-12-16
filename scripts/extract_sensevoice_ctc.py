@@ -248,7 +248,7 @@ def main() -> None:
     parser.add_argument(
         "--out-npz",
         type=str,
-        default=r"G:\RWKV-Full-Duplex\checkpoints\g1n-2.9b-l2\local_bundle\sensevoice_ctc.npz",
+        default="checkpoints/g1n-2.9b-l2/local_bundle/sensevoice_ctc.npz",
     )
     args = parser.parse_args()
 

@@ -13,7 +13,13 @@ from typing import Any, Protocol, Sequence
 
 import numpy as np
 
-from rwkv_duplex.config import RWKVConfig, SamplingConfig, resolve_path
+from rwkv_duplex.config import (
+    RWKVConfig,
+    SamplingConfig,
+    resolve_bridge_lib_path,
+    resolve_path,
+    resolve_vocab_path,
+)
 
 
 @dataclass(frozen=True)
@@ -125,18 +131,34 @@ class NativeRWKVState:
 
 def _collect_windows_dll_dirs(dll_path: Path) -> list[Path]:
     candidates: list[Path] = [dll_path.parent]
-    cuda_env = os.environ.get("CUDA_PATH")
-    if cuda_env:
-        candidates.append(Path(cuda_env) / "bin")
-        candidates.append(Path(cuda_env) / "bin" / "x64")
-    for default_cuda in (
-        Path("C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v13.0/bin"),
-        Path("C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v13.0/bin/x64"),
-        Path("C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.8/bin"),
-        Path("G:/vcpkg/installed/x64-windows/bin"),
-        Path("G:/RWKV-Infra/RWKV-Infer4CUDA/build_sm120/Release"),
-    ):
-        candidates.append(default_cuda)
+    for env_name in ("CUDA_PATH", "CUDA_HOME"):
+        cuda_env = os.environ.get(env_name, "").strip()
+        if cuda_env:
+            candidates.append(Path(cuda_env) / "bin")
+            candidates.append(Path(cuda_env) / "bin" / "x64")
+
+    # Dynamically scan installed CUDA toolkits on Windows without hardcoding a version
+    cuda_root = Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "NVIDIA GPU Computing Toolkit" / "CUDA"
+    if cuda_root.is_dir():
+        for ver_dir in sorted(cuda_root.glob("v*"), reverse=True):
+            candidates.append(ver_dir / "bin")
+            candidates.append(ver_dir / "bin" / "x64")
+
+    for env_name in ("VCPKG_ROOT", "VCPKG_INSTALLATION_ROOT"):
+        vcpkg_env = os.environ.get(env_name, "").strip()
+        if vcpkg_env:
+            candidates.append(Path(vcpkg_env) / "installed" / "x64-windows" / "bin")
+
+    for env_name in ("RWKV_RUNTIME_BIN_DIR",):
+        rt_env = os.environ.get(env_name, "").strip()
+        if rt_env:
+            candidates.append(Path(rt_env))
+
+    infer_env = os.environ.get("RWKV_INFER_ROOT", "").strip()
+    if infer_env:
+        for sub in ("build/Release", "build_sm120/Release"):
+            candidates.append(Path(infer_env) / sub)
+
     seen: set[Path] = set()
     existing: list[Path] = []
     for d in candidates:
@@ -148,7 +170,7 @@ def _collect_windows_dll_dirs(dll_path: Path) -> list[Path]:
 
 
 class NativeRWKVBackend:
-    """Direct in-process ctypes bridge to RWKV-Infer4CUDA (rwkv_duplex_bridge.dll)."""
+    """Direct in-process ctypes bridge to RWKV-Infer4CUDA (`.dll` / `.so` / `.dylib`)."""
 
     def __init__(self, config: RWKVConfig) -> None:
         self._config = config
@@ -161,11 +183,11 @@ class NativeRWKVBackend:
         else:
             os.environ["RWKV_CUDA_GRAPH"] = "0"
 
-        dll_path = resolve_path(config.dll_path)
+        dll_path = resolve_bridge_lib_path(config.dll_path)
         if not dll_path.exists():
             raise FileNotFoundError(
-                f"Native RWKV bridge DLL not found at {dll_path}. "
-                "Build native/CMakeLists.txt first."
+                f"Native RWKV bridge library not found at {dll_path}. "
+                "Build native/CMakeLists.txt first or set RWKV_BRIDGE_LIB."
             )
 
         if os.name == "nt":
@@ -176,9 +198,14 @@ class NativeRWKVBackend:
         self._bind_signatures()
 
         model_path = str(resolve_path(config.model_path))
-        vocab_path = str(resolve_path(config.vocab_path))
-        tune_cache = config.tune_cache or ""
-        tune_cache_dir = config.tune_cache_dir or ""
+        vocab_path = str(resolve_vocab_path(config.vocab_path))
+        tune_cache = str(resolve_path(config.tune_cache)) if config.tune_cache else ""
+        if config.tune_cache_dir:
+            tc_dir_path = resolve_path(config.tune_cache_dir)
+            tc_dir_path.mkdir(parents=True, exist_ok=True)
+            tune_cache_dir = str(tc_dir_path)
+        else:
+            tune_cache_dir = ""
 
         ptr = self._lib.rwkv_duplex_engine_create(
             model_path.encode("utf-8"),

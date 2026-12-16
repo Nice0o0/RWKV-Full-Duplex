@@ -11,16 +11,27 @@ param(
     [int]$Steps22 = 800,
     [int]$Steps23 = 400,
     [string]$SessionName = "rwkv-l2-train",
-    [string]$Proxy = "http://127.0.0.1:7890",
+    [string]$Proxy = "",
+    [string]$ColabExe = "",
     [switch]$KeepSession
 )
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
-$ColabExe = "G:\tools\uv-bin\colab.exe"
-$TempDir = if (Test-Path "G:\Temp") { "G:\Temp" } else { $env:TEMP }
-$env:TEMP = $TempDir
-$env:TMP = $TempDir
+if ($ColabExe -eq "") {
+    if ($env:COLAB_EXE -and (Test-Path $env:COLAB_EXE)) {
+        $ColabExe = $env:COLAB_EXE
+    } else {
+        $cmd = Get-Command colab -ErrorAction SilentlyContinue
+        if ($cmd) { $ColabExe = $cmd.Source }
+    }
+}
+if ($ColabExe -eq "" -or -not (Test-Path $ColabExe)) {
+    throw "colab CLI not found on PATH. Pass -ColabExe or set COLAB_EXE."
+}
+$Python = Join-Path $RepoRoot ".venv\Scripts\python.exe"
+if (-not (Test-Path $Python)) { $Python = "python" }
+$TempDir = $env:TEMP
 
 if ($Proxy -ne "") {
     $env:HTTP_PROXY = $Proxy
@@ -32,7 +43,7 @@ $OutLocalDir = Join-Path $RepoRoot "checkpoints\$Mode"
 New-Item -ItemType Directory -Force -Path $OutLocalDir | Out-Null
 
 Write-Host "1. Packing src/rwkv_duplex -> $SrcTar" -ForegroundColor Cyan
-& "G:\RWKV-Full-Duplex\.venv\Scripts\python.exe" -c "
+& $Python -c "
 import tarfile, pathlib
 root = pathlib.Path(r'$RepoRoot') / 'src'
 with tarfile.open(r'$SrcTar', 'w:gz') as tf:

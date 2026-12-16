@@ -17,6 +17,12 @@ native/build/
 *.pdb
 *.obj
 
+# Machine-local config overrides & runtime caches
+configs/local.yaml
+configs/*.local.yaml
+.env
+cache/
+
 # Large model weights, quantized checkpoints, ONNX & audio artifacts
 checkpoints/
 models/

@@ -15,6 +15,7 @@ import io
 import json
 import math
 import pickle
+import tempfile
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -248,7 +249,11 @@ def main() -> None:
     parser.add_argument("--base-pth", type=str, required=True)
     parser.add_argument("--delta-npz", type=str, required=True)
     parser.add_argument("--out-pth", type=str, required=True)
-    parser.add_argument("--temp-dir", type=str, default=r"G:\Temp\pth_merge_tmp")
+    parser.add_argument(
+        "--temp-dir",
+        type=str,
+        default=str(Path(tempfile.gettempdir()) / "pth_merge_tmp"),
+    )
     args = parser.parse_args()
     merge_delta_into_pth(
         Path(args.base_pth), Path(args.delta_npz), Path(args.out_pth), Path(args.temp_dir)

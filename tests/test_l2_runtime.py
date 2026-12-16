@@ -264,3 +264,41 @@ def test_hybrid_l2_orchestrator_no_idle_spam_and_full_turn() -> None:
         backend.close()
 
     asyncio.run(_run())
+
+
+def test_portable_config_env_expansion_and_local_override(tmp_path: Path, monkeypatch) -> None:
+    """Verify `${VAR:-default}`, direct env overrides, and sibling `.local.yaml` precedence."""
+    from rwkv_duplex.config import expand_env_vars, resolve_bridge_lib_path, resolve_vocab_path
+
+    monkeypatch.delenv("TEST_RWKV_MISSING", raising=False)
+    monkeypatch.setenv("TEST_RWKV_SET", "/opt/models/custom.rwkvq")
+    assert expand_env_vars("${TEST_RWKV_MISSING:-models/fallback.rwkvq}") == "models/fallback.rwkvq"
+    assert expand_env_vars("${TEST_RWKV_SET:-models/fallback.rwkvq}") == "/opt/models/custom.rwkvq"
+
+    base_cfg = tmp_path / "profile.yaml"
+    local_cfg = tmp_path / "profile.local.yaml"
+    base_cfg.write_text(
+        'rwkv:\n  model_path: "${TEST_RWKV_MISSING:-models/base.rwkvq}"\n  tune_cache_dir: "cache/tune"\n',
+        encoding="utf-8",
+    )
+    local_cfg.write_text(
+        'rwkv:\n  model_path: "models/local_override.rwkvq"\n',
+        encoding="utf-8",
+    )
+
+    monkeypatch.delenv("RWKV_MODEL_PATH", raising=False)
+    loaded = AppConfig.load(base_cfg, load_local_overrides=True)
+    assert loaded.rwkv.model_path == "models/local_override.rwkvq"
+
+    monkeypatch.setenv("RWKV_MODEL_PATH", "/env/override.rwkvq")
+    loaded_env = AppConfig.load(base_cfg, load_local_overrides=True)
+    assert loaded_env.rwkv.model_path == "/env/override.rwkvq"
+
+    # Bundled assets/rwkv_vocab_v20230424.txt must resolve out of the box
+    assert resolve_vocab_path().exists()
+    # Bridge lib auto-resolver must return a valid platform filename
+    assert resolve_bridge_lib_path("auto").name in (
+        "rwkv_duplex_bridge.dll",
+        "librwkv_duplex_bridge.so",
+        "librwkv_duplex_bridge.dylib",
+    )
