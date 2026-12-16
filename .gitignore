@@ -1,0 +1,39 @@
+# Python & virtual environments
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+
+# Native C++/CUDA build outputs & binaries
+native/build/
+*.dll
+*.exe
+*.lib
+*.exp
+*.pdb
+*.obj
+
+# Large model weights, quantized checkpoints, ONNX & audio artifacts
+checkpoints/
+models/
+logs/
+*.rwkvq
+*.pth
+*.pt
+*.onnx
+*.npz
+*.bin
+*.tune
+*.wav
+*.pcm
+*.mp3
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
