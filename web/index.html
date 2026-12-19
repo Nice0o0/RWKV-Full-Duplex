@@ -103,13 +103,39 @@
 
         <section class="panel log-panel">
           <div class="panel-header">
-            <h2>状态转移 & 回滚时序日志</h2>
-            <button id="btnClearLog" class="btn tiny ghost">清空</button>
+            <div class="tab-bar">
+              <button id="tabLog" class="tab-btn active">状态转移日志</button>
+              <button id="tabContext" class="tab-btn">RWKV 原始上下文 <span id="ctxTokensBadge" class="ctx-badge">0 tok</span></button>
+            </div>
+            <div class="tab-actions">
+              <button id="btnClearLog" class="btn tiny ghost">清空</button>
+              <button id="btnCopyCtx" class="btn tiny ghost hidden">复制</button>
+              <button id="btnExpandCtx" class="btn tiny ghost hidden">放大</button>
+            </div>
           </div>
           <div id="eventLog" class="event-log"></div>
+          <div id="contextView" class="context-view hidden">
+            <div class="ctx-meta" id="ctxMeta">等待会话初始化...</div>
+            <pre id="ctxPre" class="ctx-pre"></pre>
+          </div>
         </section>
       </aside>
     </main>
+
+    <!-- Fullscreen Context Inspector Modal -->
+    <div id="ctxModal" class="modal-backdrop hidden">
+      <div class="modal-card">
+        <div class="panel-header">
+          <h2>RWKV-7 隐状态原始上下文（实时同步回滚） <span id="ctxModalTokens" class="ctx-badge">0 tok</span></h2>
+          <div class="tab-actions">
+            <button id="btnModalCopyCtx" class="btn tiny ghost">复制原文</button>
+            <button id="btnModalClose" class="btn tiny danger">关闭</button>
+          </div>
+        </div>
+        <div class="ctx-meta" id="ctxModalMeta">等待会话初始化...</div>
+        <pre id="ctxModalPre" class="ctx-pre modal-pre"></pre>
+      </div>
+    </div>
 
     <audio id="remoteAudio" autoplay playsinline></audio>
   </div>

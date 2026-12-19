@@ -1,0 +1,216 @@
+# Deployment, Open Weights & YAML Configuration Guide
+
+[English](DEPLOYMENT_GUIDE_EN.md) | [简体中文](DEPLOYMENT_GUIDE.md)
+
+This guide covers the **Hugging Face open weight inventory**, **step-by-step instructions for all four operating modes**, **portable YAML configuration & overrides**, **building the C++20 runtime from source**, and **setting up the optional Python dev environment**.
+
+---
+
+## 1. Hugging Face Open Weight Inventory
+
+All pre-trained assets are hosted at 🤗 **[Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex](https://huggingface.co/Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex)** — download only the files needed for your chosen mode:
+
+| HF Path | Size | Contents & Purpose | Compatible Modes |
+| :--- | ---: | :--- | :--- |
+| `plugin_v1/` | **44.06 MB** (inference) | `audio_projector.npz` (34.04 MB rich-ctx projector) + `ctrl_init_state.pth` (10.01 MB State Tuning state) + `ctrl_head.npz` (15.5 KB 3-way head); also includes PyTorch `audio_projector.pt` (34.04 MB) & `summary.json` | **`L2-Plugin`** (attaches to any official 2.9B) |
+| `local_bundle/` | **271.8 MB** | `sensevoice_encoder.onnx` (214.48 MB CPU INT8) + `sensevoice_ctc.npz` (25.33 MB 4-header CTC) + `sensevoice_frontend.npz` (6.3 KB); plus `audio_projector.npz` (32.03 MB) for merged LoRA weights | **`L2-Plugin`** (uses SenseVoice 3 files) / **`L2-Hybrid`** & **`L2-Pure`** (uses all 4) |
+| `rwkv7-g1n-2.9b-l2-w8a16.rwkvq` | **3.06 GB** | Ready-to-run 3-stage merged LoRA L2 2.9B W8A16 weights (no external official backbone needed) | **`L2-Hybrid`** / **`L2-Pure`** |
+| `rwkv7_l2_duplex_merged.pth` | **5.62 GB** | Unquantized BF16 merged LoRA weights (for custom re-quantization or continued fine-tuning) | **`L2-Hybrid`** / **`L2-Pure`** / Fine-tuning |
+| `l2_delta.npz` + `audio_projector.pt` | **90.25 MB** + **16.02 MB** | Standalone LoRA delta & PyTorch projector (merge into official `.pth` with `scripts/merge_l2_delta_to_pth.py`) | Custom merge / Research |
+
+### Official Backbone & Bundled / Optional Files
+
+| File / Directory | Default Location | Required | How to Obtain / Fallback |
+| :--- | :--- | :---: | :--- |
+| **Official RWKV-7 Weights** (`.rwkvq` recommended, or `.pth`) | `models/` (auto-discovered, `.rwkvq` preferred) | **`L2-Plugin` / `Phase 1`** | Download official `.pth` from BlinkDL Hugging Face; quantize to W8A16 `.rwkvq` via `rwkv_quantize` in `RWKV-Infer4CUDA` |
+| **RWKV World Vocabulary** | `assets/rwkv_vocab_v20230424.txt` | **Bundled** | Included in repo and portable release archives |
+| **Silero VAD ONNX** (2.2 MB) | `models/silero_vad.onnx` | Optional | Fetched automatically by `rwkv-duplex --download-plugin`; falls back to RMS energy VAD if absent |
+
+---
+
+## 2. Running All Four Operating Modes
+
+### Mode 1: `L2-Plugin` (Recommended Default — C++20 & Python)
+
+Attaches the 44 MB plugin to any unmodified official RWKV-7 2.9B backbone (0% text degradation, cross-version compatible):
+
+```bash
+# C++20 portable or source build (optional mirror: --hf-endpoint https://hf-mirror.com)
+./rwkv-duplex --download-plugin
+./rwkv-duplex --config configs/phase2_plugin.yaml --model /path/to/g1n-2.9b-w8a16.rwkvq
+
+# Python dev runtime
+python scripts/setup.py --config configs/phase2_plugin.yaml --download-l2 --l2-variant plugin
+./scripts/run_server.sh --config configs/phase2_plugin.yaml
+```
+
+> `[L2-Plugin]` activates automatically whenever `ctrl_head.npz` and `ctrl_init_state.pth` are present in `bundle_dir`.
+
+### Mode 2: `L2-Hybrid` (All-in-One Merged LoRA — C++20 & Python)
+
+1. **Download weights**:
+   - One-command Python fetch (~3.3 GB for `rwkv7-g1n-2.9b-l2-w8a16.rwkvq` + `local_bundle/`):
+     ```bash
+     python scripts/setup.py --config configs/phase2_l2.yaml --download-l2
+     # Standalone LoRA (90 MB): --l2-variant lora
+     # Unquantized BF16 (5.62 GB): --l2-variant fp16
+     ```
+   - Or manually download from [Hugging Face](https://huggingface.co/Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex/tree/main):
+     - `rwkv7-g1n-2.9b-l2-w8a16.rwkvq` → place in `checkpoints/g1n-2.9b-l2/`
+     - All 4 files in `local_bundle/` → place in `checkpoints/g1n-2.9b-l2/local_bundle/`
+2. **Launch**:
+   ```bash
+   # C++20 (automatically uses LoRA vocab control IDs when ctrl_head.npz is absent)
+   ./rwkv-duplex --config configs/phase2_l2.yaml
+
+   # Python
+   ./scripts/run_server.sh --config configs/phase2_l2.yaml
+   ```
+
+### Mode 3: `L2-Pure` (End-to-End ASR-Free Research Mode — Python)
+
+Reuse the `L2-Hybrid` checkpoint and `local_bundle/`, then create or edit `configs/phase2_l2.local.yaml`:
+
+```yaml
+duplex:
+  phase2_mode: "pure_l2"
+```
+
+Launch with `./scripts/run_server.sh --config configs/phase2_l2.yaml` (or `.\scripts\run_server.ps1 -Config configs/phase2_l2.yaml` on Windows).
+
+### Mode 4: `Phase 1` Engineering Base (No Phase 2 Bundle Required — C++20 & Python)
+
+Works with any official RWKV-7 1.5B / 2.9B model:
+
+```bash
+./rwkv-duplex --config configs/default.yaml --model /path/to/rwkv7-2.9b-w8a16.rwkvq
+```
+
+---
+
+## 3. Portable YAML Configuration & Override Precedence
+
+Both the C++20 and Python runtimes share the same YAML schema — **no need to edit Git-tracked YAML files**.
+
+Resolution priority (highest to lowest):
+**CLI flags > Environment variables > `configs/<profile>.local.yaml` > `configs/local.yaml` > Base YAML profile** (default: `configs/phase2_plugin.yaml`).
+
+### Method A · Zero-Config Auto-Discovery
+Drop any official RWKV-7 `.rwkvq` or `.pth` into `models/` (or merged L2 weights into `checkpoints/g1n-2.9b-l2/`). Startup scans automatically and prefers `.rwkvq`.
+
+### Method B · Persistent `.local.yaml` Overrides (Recommended)
+Copy `configs/local.example.yaml` to `configs/local.yaml` (global) or `configs/phase2_plugin.local.yaml` / `configs/phase2_l2.local.yaml` (profile-specific; all gitignored) and specify only the keys to override:
+
+```yaml
+# configs/local.yaml (example — include only keys you want to override)
+rwkv:
+  model_path: "/path/to/g1n-2.9b-w8a16.rwkvq"
+  tune_cache_dir: "cache/tune"
+sampling:
+  temperature: 0.72
+  top_k: 30
+  top_p: 0.72
+  alpha_presence: 0.45
+  alpha_frequency: 0.25
+duplex:
+  system_prompt: "You are a concise, natural real-time full-duplex voice assistant."
+  turn_taking:
+    nearfield_rms_threshold: 0.018
+    end_of_turn_silence_ms: 480
+speech:
+  edge_tts_voice: "zh-CN-XiaoxiaoNeural"
+  edge_tts_voice_en: "en-US-AriaNeural"
+server:
+  host: "127.0.0.1"
+  port: 8765
+```
+
+### Method C · CLI Flags & Environment Variables
+
+- **C++20 CLI Flags**:
+  - `--config <yaml>`: base YAML profile (default: `configs/phase2_plugin.yaml`)
+  - `--model <path>`: override RWKV-7 checkpoint path (`.rwkvq` / `.pth`)
+  - `--vocab <path>`: override vocabulary file path
+  - `--bundle-dir <dir>`: override Phase 2 plugin / `local_bundle` directory
+  - `--host <ip>` / `--port <port>`: bind host and port (default: `127.0.0.1:8765`)
+  - `--mock`: launch with `MockRwkvEngine` (preview UI & FSM with no GPU)
+  - `--download-plugin`: zero-Python resumable downloader for the 44 MB plugin + SenseVoice ONNX + Silero VAD
+  - `--hf-endpoint <url>`: custom Hugging Face mirror (e.g. `https://hf-mirror.com`)
+- **Supported Environment Variables**:
+  - `RWKV_MODEL_PATH`, `RWKV_VOCAB_PATH`, `RWKV_PHASE2_BUNDLE_DIR`, `RWKV_TUNE_CACHE`, `RWKV_TUNE_CACHE_DIR`, `RWKV_BRIDGE_LIB` (Python bridge), `HF_ENDPOINT`, `HTTPS_PROXY`
+
+---
+
+## 4. Building the C++20 Runtime from Source
+
+Clone unmodified **[RWKV-Infer4CUDA](https://github.com/Nice0o0/RWKV-Infer4CUDA)** (0 upstream edits) and download the prebuilt **[ONNX Runtime C++ SDK 1.20.1](https://github.com/microsoft/onnxruntime/releases)**.
+
+### Windows (Visual Studio 2022 + vcpkg + CUDA 12.x)
+
+Install vcpkg ports (`x64-windows`): `eigen3`, `libdatachannel[core,srtp,ws]`, `opus`, `nlohmann-json`, `yaml-cpp`, `jsoncpp`, `sqlite3`, `openssl`, `zlib`.
+
+```powershell
+cmake -S cpp -B cpp/build -G "Visual Studio 17 2022" -A x64 `
+  -DCMAKE_TOOLCHAIN_FILE=/path/to/vcpkg/scripts/buildsystems/vcpkg.cmake `
+  -DRWKV_INFER_ROOT=/path/to/RWKV-Infer4CUDA `
+  -DONNXRUNTIME_ROOT=/path/to/onnxruntime-win-x64-1.20.1
+cmake --build cpp/build --config Release --target rwkv-duplex -j 8
+
+# Package self-contained portable ZIP (zero Python / zero CUDA Toolkit required on target)
+.\scripts\package_cpp_win.ps1 -Zip
+```
+
+### Linux (Ubuntu 22.04 / 24.04, CMake >= 3.24)
+
+```bash
+cmake -S cpp -B cpp/build -DCMAKE_BUILD_TYPE=Release \
+  -DRWKV_INFER_ROOT=/path/to/RWKV-Infer4CUDA \
+  -DONNXRUNTIME_ROOT=/opt/onnxruntime
+cmake --build cpp/build --target rwkv-duplex -j"$(nproc)"
+
+# Package self-contained tar.gz archive with $ORIGIN/lib RPATH
+bash scripts/package_cpp_linux.sh
+```
+
+### Linux Docker
+
+```bash
+# Place official RWKV-7 .rwkvq in ./models (plugin in ./checkpoints)
+docker compose up --build
+# Open http://127.0.0.1:8765
+```
+
+---
+
+## 5. Python Development & Testing Setup (Optional)
+
+For researchers modifying training scripts, running local evaluations, or prototyping in Python (zero local PyTorch required for inference):
+
+```bash
+# 1. Clone and install dependencies
+git clone https://github.com/Nice0o0/RWKV-Full-Duplex.git && cd RWKV-Full-Duplex
+python -m venv .venv
+.\.venv\Scripts\pip.exe install -e ".[dev,speech]"   # Linux: ./.venv/bin/pip install -e ".[dev,speech]"
+
+# 2. Build the native C++/CUDA bridge library (auto-discovered via dll_path: "auto")
+cmake -S native -B native/build -DCMAKE_BUILD_TYPE=Release -DRWKV_INFER_ROOT=/path/to/RWKV-Infer4CUDA
+cmake --build native/build --config Release --parallel
+
+# 3. Download plugin / weights, configure path & run preflight check
+python scripts/setup.py --config configs/phase2_plugin.yaml --download-l2 --l2-variant plugin
+python scripts/setup.py --config configs/phase2_plugin.yaml --model /path/to/g1n-2.9b-w8a16.rwkvq
+python scripts/setup.py --check --config configs/phase2_plugin.yaml
+
+# 4. Launch server (supports -Mock / --mock without GPU)
+.\scripts\run_server.ps1 -Config configs/phase2_plugin.yaml
+# Linux: ./scripts/run_server.sh --config configs/phase2_plugin.yaml
+
+# 5. Run unit tests & local GPU plugin benchmark
+pytest -q tests/test_l2_runtime.py tests/test_l2_training_pipeline.py tests/test_protocol_and_fsm.py tests/test_orchestrator_mock.py
+python scripts/eval_l2_plugin_local.py \
+  --model /path/to/g1n-2.9b-w8a16.rwkvq \
+  --plugin-dir checkpoints/g1n-2.9b-l2-plugin/local_bundle \
+  --sensevoice-dir checkpoints/g1n-2.9b-l2-plugin/local_bundle
+```
+
+For Colab single-stage plugin training and 3-stage LoRA fine-tuning, see **[PHASE2_L2_GUIDE_EN.md](PHASE2_L2_GUIDE_EN.md)**.

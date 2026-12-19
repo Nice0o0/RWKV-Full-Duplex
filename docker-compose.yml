@@ -1,0 +1,29 @@
+services:
+  rwkv-duplex:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: rwkv-full-duplex:cpp20
+    container_name: rwkv-full-duplex
+    # Host networking provides lowest-latency WebRTC UDP ICE connectivity
+    network_mode: host
+    environment:
+      - HF_ENDPOINT=${HF_ENDPOINT:-https://huggingface.co}
+      - HTTPS_PROXY=${HTTPS_PROXY:-}
+    volumes:
+      - ./models:/app/models
+      - ./checkpoints:/app/checkpoints
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    command:
+      - "--config"
+      - "configs/phase2_plugin.yaml"
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "8765"

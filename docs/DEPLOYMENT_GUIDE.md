@@ -1,0 +1,216 @@
+# 部署、开源权重与 YAML 配置手册
+
+[简体中文](DEPLOYMENT_GUIDE.md) | [English](DEPLOYMENT_GUIDE_EN.md)
+
+本手册汇总 **HuggingFace 开源权重清单**、**四种运行模式启用步骤**、**YAML 配置与覆盖规则**、**C++20 源码编译** 以及 **Python 开发环境搭建**。
+
+---
+
+## 1. HuggingFace 开源权重清单
+
+预训练权重统一托管于 🤗 **[Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex](https://huggingface.co/Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex)**，按目标运行模式按需下载即可（无需全量拉取）：
+
+| HF 路径 | 体积 | 包含内容与用途 | 适用模式 |
+| :--- | ---: | :--- | :--- |
+| `plugin_v1/` | **44.06 MB**（推理必需） | `audio_projector.npz`（34.04 MB，富上下文投影器）+ `ctrl_init_state.pth`（10.01 MB，State Tuning 初始状态）+ `ctrl_head.npz`（15.5 KB，3 路控制头）；另附研究用 `audio_projector.pt`（34.04 MB）与 `summary.json` | **`L2-Plugin`**（挂载任意官方原版 2.9B） |
+| `local_bundle/` | **271.8 MB** | `sensevoice_encoder.onnx`（214.48 MB，CPU INT8）+ `sensevoice_ctc.npz`（25.33 MB，四头 CTC）+ `sensevoice_frontend.npz`（6.3 KB）；另含 `audio_projector.npz`（32.03 MB，供 LoRA 合并版使用） | **`L2-Plugin`**（用 SenseVoice 三件套） / **`L2-Hybrid`** & **`L2-Pure`**（用全部 4 件） |
+| `rwkv7-g1n-2.9b-l2-w8a16.rwkvq` | **3.06 GB** | 三阶段 LoRA 合并后的完整 L2 2.9B W8A16 量化权重（开箱直跑，无需自备官方底座） | **`L2-Hybrid`** / **`L2-Pure`** |
+| `rwkv7_l2_duplex_merged.pth` | **5.62 GB** | 未量化 BF16 LoRA 合并版完整权重（支持自行重定量化或继续微调） | **`L2-Hybrid`** / **`L2-Pure`** / 二次微调 |
+| `l2_delta.npz` + `audio_projector.pt` | **90.25 MB** + **16.02 MB** | 独立 LoRA 低秩增量与 PyTorch 投影器（可配合 `scripts/merge_l2_delta_to_pth.py` 零 PyTorch 合并至 BlinkDL 官方 `.pth`） | 自定义合并 / 研究 |
+
+### 底座模型与内置/可选文件说明
+
+| 文件 / 目录 | 默认位置 | 是否必选 | 获取方式 / 缺失时回退 |
+| :--- | :--- | :---: | :--- |
+| **官方 RWKV-7 权重**（`.rwkvq` 推荐，或 `.pth`） | `models/`（自动发现，优先 `.rwkvq`） | **`L2-Plugin` / `Phase 1` 必选** | 从 BlinkDL HuggingFace 下载 `.pth`，可用 `RWKV-Infer4CUDA` 的 `rwkv_quantize` 转为 W8A16 `.rwkvq` |
+| **RWKV World 词表** | `assets/rwkv_vocab_v20230424.txt` | **已内置** | 随仓库与 Release 便携包附带，无需手动配置 |
+| **Silero VAD ONNX**（2.2 MB） | `models/silero_vad.onnx` | 可选 | 运行 `rwkv-duplex --download-plugin` 时自动拉取；缺失时自动回退能量门限 RMS-VAD |
+
+---
+
+## 2. 四种运行模式启用指南
+
+### 模式一：`L2-Plugin`（默认推荐，C++20 / Python 均支持）
+
+使用任意官方原版 RWKV-7 2.9B 权重 + 44 MB 热插拔插件（零文本智力损失、跨版本兼容）：
+
+```bash
+# C++20 便携包 / 源码编译版（国内网络可追加 --hf-endpoint https://hf-mirror.com）
+./rwkv-duplex --download-plugin
+./rwkv-duplex --config configs/phase2_plugin.yaml --model /path/to/g1n-2.9b-w8a16.rwkvq
+
+# Python 开发版
+python scripts/setup.py --config configs/phase2_plugin.yaml --download-l2 --l2-variant plugin
+./scripts/run_server.sh --config configs/phase2_plugin.yaml
+```
+
+> 程序检测到 `bundle_dir` 中存在 `ctrl_head.npz` 与 `ctrl_init_state.pth` 时，自动激活 `[L2-Plugin]`。
+
+### 模式二：`L2-Hybrid`（LoRA 合并整权重，无需自备官方底座，C++20 / Python 均支持）
+
+1. **下载权重**：
+   - Python 一键拉取（约 3.3 GB，包含 `rwkv7-g1n-2.9b-l2-w8a16.rwkvq` 与 `local_bundle/`）：
+     ```bash
+     python scripts/setup.py --config configs/phase2_l2.yaml --download-l2
+     # 仅拉独立 LoRA (90 MB)：--l2-variant lora
+     # 拉取未量化 BF16 (5.62 GB)：--l2-variant fp16
+     ```
+   - 或直接从 [HuggingFace](https://huggingface.co/Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex/tree/main) 手动下载：
+     - `rwkv7-g1n-2.9b-l2-w8a16.rwkvq` → 放入 `checkpoints/g1n-2.9b-l2/`
+     - `local_bundle/` 下全部 4 个文件 → 放入 `checkpoints/g1n-2.9b-l2/local_bundle/`
+2. **启动服务**：
+   ```bash
+   # C++20（bundle_dir 不含 ctrl_head.npz 时自动切换为 LoRA 词表控制头）
+   ./rwkv-duplex --config configs/phase2_l2.yaml
+
+   # Python
+   ./scripts/run_server.sh --config configs/phase2_l2.yaml
+   ```
+
+### 模式三：`L2-Pure`（端到端纯音频无 ASR，Python 研究原型支持）
+
+复用 `L2-Hybrid` 下载好的合并权重与 `local_bundle/`，新建或编辑 `configs/phase2_l2.local.yaml`：
+
+```yaml
+duplex:
+  phase2_mode: "pure_l2"
+```
+
+随后通过 Python 端启动：`./scripts/run_server.sh --config configs/phase2_l2.yaml`（Windows 使用 `.\scripts\run_server.ps1 -Config configs/phase2_l2.yaml`）。
+
+### 模式四：`Phase 1` 工程基座（无需 Phase 2 插件包，C++20 / Python 均支持）
+
+适配任意官方 RWKV-7 1.5B / 2.9B 模型：
+
+```bash
+./rwkv-duplex --config configs/default.yaml --model /path/to/rwkv7-2.9b-w8a16.rwkvq
+```
+
+---
+
+## 3. 便携 YAML 配置体系与覆盖优先级
+
+C++20 与 Python 共用同一套 YAML 配置结构，**无需修改受 Git 追踪的默认配置文件**。
+
+加载优先级（从高到低）：
+**CLI 命令行参数 > 环境变量 > `configs/<profile>.local.yaml` > `configs/local.yaml` > 基础配置 YAML**（默认 `configs/phase2_plugin.yaml`）。
+
+### 方式 A · 零配置自动发现
+将任意官方 RWKV-7 `.rwkvq` 或 `.pth` 放入 `models/`（或将 `L2-Hybrid` 合并权重放入 `checkpoints/g1n-2.9b-l2/`），启动时程序自动扫描并优先加载 `.rwkvq`。
+
+### 方式 B · 本地 `.local.yaml` 持久化覆盖（推荐）
+复制 `configs/local.example.yaml` 为 `configs/local.yaml`（对所有配置生效）或 `configs/phase2_plugin.local.yaml` / `configs/phase2_l2.local.yaml`（仅对对应 profile 生效，均已加入 `.gitignore`），只写需要修改的字段即可深度合并：
+
+```yaml
+# configs/local.yaml（示例，按需保留要覆盖的项）
+rwkv:
+  model_path: "/path/to/g1n-2.9b-w8a16.rwkvq"
+  tune_cache_dir: "cache/tune"
+sampling:
+  temperature: 0.72
+  top_k: 30
+  top_p: 0.72
+  alpha_presence: 0.45
+  alpha_frequency: 0.25
+duplex:
+  system_prompt: "你是一个自然、亲切、简短精炼的实时全双工语音助手。"
+  turn_taking:
+    nearfield_rms_threshold: 0.018
+    end_of_turn_silence_ms: 480
+speech:
+  edge_tts_voice: "zh-CN-XiaoxiaoNeural"
+  edge_tts_voice_en: "en-US-AriaNeural"
+server:
+  host: "127.0.0.1"
+  port: 8765
+```
+
+### 方式 C · CLI 命令行参数与环境变量
+
+- **C++20 常用 CLI 参数**：
+  - `--config <yaml>`：指定基础配置文件（默认 `configs/phase2_plugin.yaml`）
+  - `--model <path>`：覆盖 RWKV-7 权重路径（`.rwkvq` / `.pth`）
+  - `--vocab <path>`：覆盖词表路径
+  - `--bundle-dir <dir>`：覆盖 Phase 2 插件 / `local_bundle` 目录
+  - `--host <ip>` / `--port <port>`：覆盖监听地址与端口（默认 `127.0.0.1:8765`）
+  - `--mock`：启用 Mock 后端（无 GPU 时预览 WebRTC 界面与状态机）
+  - `--download-plugin`：零 Python 断点续传拉取 44 MB 插件 + SenseVoice ONNX + Silero VAD
+  - `--hf-endpoint <url>`：指定 HuggingFace 镜像（如 `https://hf-mirror.com`）
+- **支持的环境变量**：
+  - `RWKV_MODEL_PATH`、`RWKV_VOCAB_PATH`、`RWKV_PHASE2_BUNDLE_DIR`、`RWKV_TUNE_CACHE`、`RWKV_TUNE_CACHE_DIR`、`RWKV_BRIDGE_LIB`（Python 桥接用）、`HF_ENDPOINT`、`HTTPS_PROXY`
+
+---
+
+## 4. 从源码编译纯 C++20 引擎与打包
+
+先克隆未修改的上游 **[RWKV-Infer4CUDA](https://github.com/Nice0o0/RWKV-Infer4CUDA)**（0 行代码改动）并准备 **[ONNX Runtime C++ SDK 1.20.1](https://github.com/microsoft/onnxruntime/releases)**。
+
+### Windows (Visual Studio 2022 + vcpkg + CUDA 12.x)
+
+安装 vcpkg 依赖：`eigen3`、`libdatachannel[core,srtp,ws]`、`opus`、`nlohmann-json`、`yaml-cpp`、`jsoncpp`、`sqlite3`、`openssl`、`zlib`（triplet `x64-windows`）。
+
+```powershell
+cmake -S cpp -B cpp/build -G "Visual Studio 17 2022" -A x64 `
+  -DCMAKE_TOOLCHAIN_FILE=/path/to/vcpkg/scripts/buildsystems/vcpkg.cmake `
+  -DRWKV_INFER_ROOT=/path/to/RWKV-Infer4CUDA `
+  -DONNXRUNTIME_ROOT=/path/to/onnxruntime-win-x64-1.20.1
+cmake --build cpp/build --config Release --target rwkv-duplex -j 8
+
+# 打包零 Python / 零 CUDA Toolkit 依赖的绿色便携压缩包
+.\scripts\package_cpp_win.ps1 -Zip
+```
+
+### Linux (Ubuntu 22.04 / 24.04, CMake >= 3.24)
+
+```bash
+cmake -S cpp -B cpp/build -DCMAKE_BUILD_TYPE=Release \
+  -DRWKV_INFER_ROOT=/path/to/RWKV-Infer4CUDA \
+  -DONNXRUNTIME_ROOT=/opt/onnxruntime
+cmake --build cpp/build --target rwkv-duplex -j"$(nproc)"
+
+# 打包带 $ORIGIN/lib RPATH 的便携归档
+bash scripts/package_cpp_linux.sh
+```
+
+### Linux Docker 一键部署
+
+```bash
+# 将官方 RWKV-7 .rwkvq 放入 ./models（插件自动或手动放入 ./checkpoints）
+docker compose up --build
+# 浏览器访问 http://127.0.0.1:8765
+```
+
+---
+
+## 5. Python 开发版与测试基准（可选）
+
+适合需要修改训练管线、评测模型或二次开发 Python 原型的开发者（本地推理端零 PyTorch 依赖）：
+
+```bash
+# 1. 克隆并安装依赖
+git clone https://github.com/Nice0o0/RWKV-Full-Duplex.git && cd RWKV-Full-Duplex
+python -m venv .venv
+.\.venv\Scripts\pip.exe install -e ".[dev,speech]"   # Linux: ./.venv/bin/pip install -e ".[dev,speech]"
+
+# 2. 编译原生 C++/CUDA 桥接库（dll_path: "auto" 自动定位）
+cmake -S native -B native/build -DCMAKE_BUILD_TYPE=Release -DRWKV_INFER_ROOT=/path/to/RWKV-Infer4CUDA
+cmake --build native/build --config Release --parallel
+
+# 3. 拉取插件 / 权重并配置模型路径 & 体检
+python scripts/setup.py --config configs/phase2_plugin.yaml --download-l2 --l2-variant plugin
+python scripts/setup.py --config configs/phase2_plugin.yaml --model /path/to/g1n-2.9b-w8a16.rwkvq
+python scripts/setup.py --check --config configs/phase2_plugin.yaml
+
+# 4. 启动服务（支持 -Mock / --mock 无 GPU 预览）
+.\scripts\run_server.ps1 -Config configs/phase2_plugin.yaml
+# Linux: ./scripts/run_server.sh --config configs/phase2_plugin.yaml
+
+# 5. 运行单元测试与本地 GPU 盲测
+pytest -q tests/test_l2_runtime.py tests/test_l2_training_pipeline.py tests/test_protocol_and_fsm.py tests/test_orchestrator_mock.py
+python scripts/eval_l2_plugin_local.py \
+  --model /path/to/g1n-2.9b-w8a16.rwkvq \
+  --plugin-dir checkpoints/g1n-2.9b-l2-plugin/local_bundle \
+  --sensevoice-dir checkpoints/g1n-2.9b-l2-plugin/local_bundle
+```
+
+云端 Colab 单阶段插件训练与三阶段 LoRA 微调详见 **[PHASE2_L2_GUIDE.md](PHASE2_L2_GUIDE.md)**。

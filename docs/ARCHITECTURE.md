@@ -594,4 +594,30 @@ class StateRingBuffer(Protocol):
   - **零样本跨版本热插拔**：将 `G1n` 训练的 44 MB 插件直接插到从未见过的官方旧版 **`g1m-2.9b-w8a16.rwkvq`** 上，盲测结果 **`77.1% / 63.6%` 完全零掉点**；
   - 真实多轮语音打断回滚耗时 `1.4 ms`，全套 **`35 / 35` 项测试**（含全部真机 GPU 测试）通过。
 
+### 12.3 L2-Plugin 与 L2-Hybrid 具体实现对比
+
+两种模式共享同一底层设计：**单份 RWKV-7 2.9B W8A16 权重 + 两个显存仅 10.81 MB 的隔离状态**（`_l2_ctrl_state` 专职每 360 ms 听觉轮次/打断控制，`_state` 隔离承接本地 SenseVoice 四头 CTC 文本与 `< 1 ms` `StateRingBuffer` 回滚），核心差异如下：
+
+| 对比维度 | **L2-Plugin（默认推荐）** | **L2-Hybrid（LoRA 合并版）** |
+| :--- | :--- | :--- |
+| **底座权重是否修改** | **0 修改**（直接加载任意官方原版 2.9B `.rwkvq`） | 需合并 LoRA `r=32` + 尾部 6 个词表控制行（`65530..65535`） |
+| **控制脑编程方式** | **10.01 MB RWKV-7 State Tuning**（`ctrl_init_state.pth`） | LoRA 权重微调 + 词表控制 Token |
+| **音频投影输入** | `6×512` 声学帧 + **`[emo_vec, event_vec]` 1024d** 残差融合（34.04 MB） | 仅 `6×512` 声学帧（32.03 MB） |
+| **控制输出方式 & 耗时** | `forward_embeds_hidden_f16` → **15 KB `ctrl_head`**（跳过 `lm_head`，**8.8–9.1 ms**） | `forward_embeds_f16` 走完整 65536 词表 `lm_head`（**~14 ms**） |
+| **附加体积 / 依赖** | **44.06 MB** 插件 + 自备官方 2.9B 底座 | **3.06 GB** 合并整模型（开箱即用）+ 32 MB Projector |
+| **跨官方底座热插拔** | **支持**（`G1n` → `G1m` 实测零掉点，未来 `G1o/G1p` 免重训） | 不支持（与训练底座绑定） |
+| **原版文本智力影响** | **0.00% 损失**（底座完全冻结） | 轻微（LoRA 合并可能小幅影响开放域分布） |
+| **是否支持 `L2-Pure` 无 ASR** | 否（专注生产级双工控制） | **支持**（将 `phase2_mode` 切为 `"pure_l2"`） |
+
+---
+
+## 13. 纯 C++20 零 Python 独立引擎架构（`cpp/`）
+
+为彻底消除终端用户的 Python / PyTorch / CUDA Toolkit / Conda 环境门槛，同时 100% 保留浏览器原生 WebRTC AEC/NS/AGC，系统提供纯 C++20 跨平台独立可执行程序（`rwkv-duplex.exe` / `rwkv-duplex`）：
+- **静态链接上游 `RWKV-Infer4CUDA`（0 行改动）**：直接复用 `ModelBackend`、W8A16 `.rwkvq`、`RWKV_CUDA_GRAPH=1`、State Tuning `.pth` 与 `cudaHostAlloc` 64 槽位页锁定状态环；
+- **纯 C++20 WebRTC 媒体与信令栈**：基于 `libdatachannel` + `libopus` + `cpp-httplib` 实现 48 kHz Opus 双工音频轨（1 ms 定时器发送队列、连续跨块无补零缓冲、VPN `198.18.0.0/15` ICE 候选过滤、有状态 15-tap FIR `Resampler48To16`）与 JSON DataChannel；
+- **内置保活长连接流式 Edge-TTS 与零 Python 模型下载器**：原生实现 `Sec-MS-GEC v2`、OpenSSL 保活 WSS 长连接、后台异步预热（`warmup_async()`）与 `dr_mp3` 浮点流式解码（热连接首声延迟 **272 – 372 ms**，连续句 0% 丢包），并内置 `--download-plugin` 断点续传 HTTPS 拉取器；
+- **全双工对话鲁棒性增强**：240 ms 全状态持续 Pre-roll、短语音防误判复核、800 ms 硬静音兜底、跨轮衰减重复惩罚（`decay_sampler`）、1:1 跟随真实播放进度的白/蓝字幕同步，以及前端实时联动回滚的 `RWKV 原始上下文` 查看器。
+
+
 

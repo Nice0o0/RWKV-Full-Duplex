@@ -1,0 +1,288 @@
+name: Build & Release C++20 Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional GitHub Release tag to publish (e.g. v0.2.0-cpp). Leave blank for build-only CI verification."
+        required: false
+        default: ""
+        type: string
+      prerelease:
+        description: "Mark the GitHub Release as a pre-release"
+        required: false
+        default: false
+        type: boolean
+      cuda_archs:
+        description: "CUDA SM architectures (Turing RTX 20 .. Blackwell RTX 50)"
+        required: false
+        default: "75;80;86;89;90;100;120"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-cpp-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CUDA_VERSION: "12.9.0"
+  ORT_VERSION: "1.20.1"
+  CUDA_ARCHS: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.cuda_archs || '75;80;86;89;90;100;120' }}
+
+jobs:
+  build-windows-x64:
+    name: Windows x64 (CUDA 12.9.0)
+    runs-on: windows-2022
+    timeout-minutes: 90
+    env:
+      VCPKG_BINARY_SOURCES: "clear;files,${{ github.workspace }}/.vcpkg-cache,readwrite"
+    steps:
+      - name: Checkout RWKV-Full-Duplex
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Checkout unmodified RWKV-Infer4CUDA
+        uses: actions/checkout@v4
+        with:
+          repository: Nice0o0/RWKV-Infer4CUDA
+          path: deps/RWKV-Infer4CUDA
+          persist-credentials: false
+
+      - name: Set up MSVC x64 toolchain
+        uses: ilammy/msvc-dev-cmd@a102174a2b586eec2ea151a69e6fd14404a8ce7c # v1.13.0
+        with:
+          arch: x64
+
+      - name: Cache CUDA Toolkit (Windows)
+        id: cuda-cache
+        uses: actions/cache@v4
+        with:
+          path: C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA
+          key: cuda-win-${{ env.CUDA_VERSION }}-rwkv-duplex-v1
+
+      - name: Activate cached CUDA Toolkit (Windows)
+        if: steps.cuda-cache.outputs.cache-hit == 'true'
+        shell: pwsh
+        run: |
+          $dir = (Get-ChildItem 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA' -Directory | Select-Object -First 1).FullName
+          "CUDA_PATH=$dir" >> $env:GITHUB_ENV
+          "$dir\bin" >> $env:GITHUB_PATH
+          & "$dir\bin\nvcc.exe" --version
+
+      - name: Install CUDA Toolkit (Windows)
+        if: steps.cuda-cache.outputs.cache-hit != 'true'
+        uses: Jimver/cuda-toolkit@b8bf9c6c28f8a92fbb04dcfcaee872e60c57462d # v0.2.36
+        with:
+          cuda: ${{ env.CUDA_VERSION }}
+          method: network
+          sub-packages: '["nvcc","cudart","cublas","cublas_dev","curand_dev","cuda_profiler_api","thrust","visual_studio_integration"]'
+          use-github-cache: false
+
+      - name: Cache ONNX Runtime C++ SDK (Windows)
+        id: ort-cache
+        uses: actions/cache@v4
+        with:
+          path: deps/onnxruntime-win-x64-${{ env.ORT_VERSION }}
+          key: ort-win-x64-${{ env.ORT_VERSION }}
+
+      - name: Download ONNX Runtime C++ SDK (Windows)
+        if: steps.ort-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path deps | Out-Null
+          $zip = "deps/onnxruntime-win-x64-$env:ORT_VERSION.zip"
+          curl.exe -fSL "https://github.com/microsoft/onnxruntime/releases/download/v$env:ORT_VERSION/onnxruntime-win-x64-$env:ORT_VERSION.zip" -o $zip
+          Expand-Archive -Path $zip -DestinationPath deps -Force
+          Remove-Item $zip -Force
+
+      - name: Checkout pinned vcpkg
+        uses: actions/checkout@v4
+        with:
+          repository: microsoft/vcpkg
+          ref: bfef7b7805d1437faf4c3acca14a4f096d573f67
+          path: deps/vcpkg
+          persist-credentials: false
+
+      - name: Restore vcpkg binary cache
+        id: vcpkg-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .vcpkg-cache
+          key: vcpkg-win-bfef7b78-${{ hashFiles('.github/vcpkg-win/vcpkg.json') }}-v1
+          restore-keys: |
+            vcpkg-win-bfef7b78-
+
+      - name: Configure & Build rwkv-duplex.exe
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path .vcpkg-cache | Out-Null
+          cmd /c deps\vcpkg\bootstrap-vcpkg.bat -disableMetrics
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $root = (Get-Location).Path -replace '\\', '/'
+          cmake -S cpp -B cpp/build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_TRY_COMPILE_CONFIGURATION=Release `
+            -DCMAKE_CUDA_ARCHITECTURES="$env:CUDA_ARCHS" `
+            -DCMAKE_TOOLCHAIN_FILE="$root/deps/vcpkg/scripts/buildsystems/vcpkg.cmake" `
+            -DVCPKG_MANIFEST_DIR="$root/.github/vcpkg-win" `
+            -DVCPKG_TARGET_TRIPLET=x64-windows `
+            -DRWKV_INFER_ROOT="$root/deps/RWKV-Infer4CUDA" `
+            -DONNXRUNTIME_ROOT="$root/deps/onnxruntime-win-x64-$env:ORT_VERSION"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # Limit concurrent nvcc jobs to avoid runner RAM exhaustion
+          cmake --build cpp/build --target rwkv-duplex --parallel 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Save vcpkg binary cache
+        if: success() && steps.vcpkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .vcpkg-cache
+          key: vcpkg-win-bfef7b78-${{ hashFiles('.github/vcpkg-win/vcpkg.json') }}-v1
+
+      - name: Package Portable Windows x64 ZIP & Smoke-Test under Clean PATH
+        shell: pwsh
+        run: |
+          .\scripts\package_cpp_win.ps1 `
+            -BuildDir "$PWD\cpp\build" `
+            -OutDir "$PWD\release\rwkv-duplex-win-x64" `
+            -OnnxRuntimeRoot "$PWD\deps\onnxruntime-win-x64-$env:ORT_VERSION" `
+            -VcpkgBinDir "$PWD\cpp\build\vcpkg_installed\x64-windows\bin" `
+            -Zip
+
+          # Isolated clean-PATH smoke check (verifies zero missing CUDA/CRT/vcpkg/ORT DLLs)
+          $oldPath = $env:PATH
+          try {
+            $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+            Push-Location "$PWD\release\rwkv-duplex-win-x64"
+            .\rwkv-duplex.exe --help
+            if ($LASTEXITCODE -ne 0) { throw "Clean-PATH smoke check failed with exit code $LASTEXITCODE" }
+          } finally {
+            Pop-Location
+            $env:PATH = $oldPath
+          }
+
+      - name: Upload Windows x64 Release Archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: rwkv-duplex-win-x64
+          path: release/rwkv-duplex-win-x64.zip
+          if-no-files-found: error
+          compression-level: 0
+
+  build-linux-x64:
+    name: Linux x64 (CUDA 12.9.0)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout RWKV-Full-Duplex
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Free Disk Space for CUDA Docker Build
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Build Zero-Python Linux x64 Portable Archive via Docker
+        run: |
+          docker build \
+            --target builder \
+            --build-arg CUDA_VERSION="${CUDA_VERSION}" \
+            --build-arg ORT_VERSION="${ORT_VERSION}" \
+            --build-arg CUDA_ARCHS="${CUDA_ARCHS}" \
+            --build-arg BUILD_JOBS=2 \
+            -t rwkv-duplex-builder .
+          docker create --name extract rwkv-duplex-builder
+          docker cp extract:/opt/rwkv-duplex-linux-x64.tar.gz ./rwkv-duplex-linux-x64.tar.gz
+          docker rm extract
+
+          # Verify extracted archive launches cleanly without LD_LIBRARY_PATH
+          mkdir -p /tmp/smoke-linux
+          tar -xzf ./rwkv-duplex-linux-x64.tar.gz -C /tmp/smoke-linux
+          env -u LD_LIBRARY_PATH /tmp/smoke-linux/rwkv-duplex-linux-x64/rwkv-duplex --help
+
+      - name: Upload Linux x64 Release Archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: rwkv-duplex-linux-x64
+          path: rwkv-duplex-linux-x64.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+
+  publish-release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.event.inputs.release_tag != '')
+    needs: [build-windows-x64, build-linux-x64]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download Built Archives
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA-256 Checksums & Resolve Tag
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            IS_PRE="false"
+          else
+            TAG="${{ github.event.inputs.release_tag }}"
+            IS_PRE="${{ github.event.inputs.prerelease }}"
+          fi
+          if [[ -z "${TAG}" ]]; then
+            echo "Release tag cannot be empty" >&2
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "prerelease=${IS_PRE}" >> "${GITHUB_OUTPUT}"
+
+          cd release-assets
+          sha256sum rwkv-duplex-win-x64.zip rwkv-duplex-linux-x64.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or Update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: "RWKV-Full-Duplex ${{ steps.meta.outputs.tag }} (C++20 Portable)"
+          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
+          generate_release_notes: true
+          body: |
+            ### RWKV-Full-Duplex C++20 Zero-Python Portable Release
+
+            Self-contained binaries built with **CUDA ${{ env.CUDA_VERSION }}** (`SM ${{ env.CUDA_ARCHS }}`, Turing RTX 20 through Blackwell RTX 50).
+            End users only need an up-to-date NVIDIA GPU driver — **no Python, PyTorch, or CUDA Toolkit required**.
+
+            #### Downloads
+            - **Windows x64**: `rwkv-duplex-win-x64.zip`
+            - **Linux x64** (glibc 2.35+): `rwkv-duplex-linux-x64.tar.gz`
+            - **Checksums**: `SHA256SUMS.txt`
+
+            #### Quick Start
+            ```bash
+            # 1. Download the 44 MB L2-Plugin + SenseVoice ONNX frontend (optional mirror: --hf-endpoint https://hf-mirror.com)
+            ./rwkv-duplex --download-plugin
+
+            # 2. Launch the WebRTC server with any unmodified official RWKV-7 2.9B .rwkvq
+            ./rwkv-duplex --model /path/to/g1n-2.9b-w8a16.rwkvq
+            # Open http://127.0.0.1:8765 in Chrome / Edge
+            ```
+          files: |
+            release-assets/rwkv-duplex-win-x64.zip
+            release-assets/rwkv-duplex-linux-x64.tar.gz
+            release-assets/SHA256SUMS.txt

@@ -18,11 +18,11 @@ rwkv:
   prefill_chunk_size: 128
 
 sampling:
-  temperature: 0.6
-  top_k: 20
-  top_p: 0.5
-  alpha_presence: 0.25
-  alpha_frequency: 0.1
+  temperature: 0.72
+  top_k: 30
+  top_p: 0.72
+  alpha_presence: 0.45
+  alpha_frequency: 0.25
   alpha_decay: 0.996
   max_tokens_per_turn: 256
   stop_tokens: [0]

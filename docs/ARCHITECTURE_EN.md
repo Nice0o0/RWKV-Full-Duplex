@@ -374,3 +374,29 @@ Keeping upstream `RWKV-Infer4CUDA` **100% untouched (0 lines modified)** for con
   - **Zero-Shot Cross-Version Transfer**: plugging the `G1n`-trained 44 MB plugin onto an unseen official **`g1m-2.9b-w8a16.rwkvq`** scores an identical **`77.1% / 63.6%`** (`0.00%` degradation);
   - Multi-turn real-GPU barge-in rollback verified at `1.4 ms`, with all **`35 / 35` tests** (including full real-GPU suite) passing.
 
+### 12.3 L2-Plugin vs. L2-Hybrid Implementation Comparison
+
+Both architectures share the same dual-state foundation — **one RWKV-7 2.9B W8A16 model with two isolated 10.81 MB states** (`_l2_ctrl_state` running the 360 ms acoustic turn-taking loop; `_state` running isolated SenseVoice 4-header CTC text chat with `< 1 ms` `StateRingBuffer` rollback) — and differ as follows:
+
+| Dimension | **L2-Plugin (Recommended Default)** | **L2-Hybrid (Merged LoRA)** |
+| :--- | :--- | :--- |
+| **Backbone Modifications** | **Zero** (any unmodified official 2.9B `.rwkvq`) | Merged LoRA `r=32` + 6 trailing vocab rows (`65530..65535`) |
+| **Controller Mechanism** | **10.01 MB RWKV-7 State Tuning** (`ctrl_init_state.pth`) | Fine-tuned LoRA + vocab control tokens |
+| **Projector Input** | `6×512` acoustic + **`[emo_vec, event_vec]` 1024d** residual (34.04 MB) | `6×512` acoustic frames only (32.03 MB) |
+| **Control Readout & GPU Step** | `forward_embeds_hidden_f16` → **15 KB `ctrl_head`** (skips `lm_head`, **8.8–9.1 ms**) | `forward_embeds_f16` full 65536-vocab `lm_head` (**~14 ms**) |
+| **Artifact Footprint** | **44.06 MB** plugin + bring your own official 2.9B | **3.06 GB** all-in-one merged model + 32 MB projector |
+| **Cross-Version Drop-In** | **Yes** (`G1n` → `G1m` 0.00% drop; future `G1o/G1p` ready) | No (bound to trained base checkpoint) |
+| **Text Intelligence Impact** | **0.00% degradation** (backbone 100% frozen) | Minor (LoRA merge may slightly shift text distribution) |
+| **Supports `L2-Pure` (ASR-free)** | No (focused on production duplex control) | **Yes** (via `phase2_mode: "pure_l2"`) |
+
+---
+
+## 13. Pure C++20 Zero-Python Standalone Runtime (`cpp/`)
+
+To eliminate Python, PyTorch, CUDA Toolkit, and Conda prerequisites for end users while preserving 100% browser-native WebRTC AEC/NS/AGC, the project ships a cross-platform C++20 executable (`rwkv-duplex.exe` / `rwkv-duplex`):
+- **Direct Static Link to Unmodified `RWKV-Infer4CUDA` (0 upstream edits)**: uses `ModelBackend`, W8A16 `.rwkvq`, `RWKV_CUDA_GRAPH=1`, State Tuning `.pth`, and the 64-slot `cudaHostAlloc` pinned-RAM state ring directly in C++;
+- **Native WebRTC Media & Signaling**: bidirectional 48 kHz Opus audio (`libdatachannel` + `libopus` + `cpp-httplib`) with 1 ms Windows pacing, zero-gap carry-over buffering, VPN `198.18.0.0/15` ICE filtering, stateful 15-tap FIR `Resampler48To16`, and JSON DataChannel telemetry;
+- **Built-In Warm-WSS Edge-TTS & Resumable Downloader**: native `Sec-MS-GEC v2`, persistent OpenSSL WSS + background `warmup_async()`, streaming float `dr_mp3` decoding (**272 – 372 ms** warm TTFA, 0% clause drops), and zero-Python `--download-plugin`;
+- **Full-Duplex Robustness**: continuous 240 ms pre-roll across all states, short-clip language guard, 800 ms hard-silence EOT failsafe, cross-turn decayed repetition penalty (`decay_sampler`), 1:1 playback-PTS karaoke subtitles, and a rollback-synced live RWKV Raw Context Inspector.
+
+
