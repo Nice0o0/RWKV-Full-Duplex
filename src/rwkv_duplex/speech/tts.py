@@ -32,7 +32,9 @@ class TTSBackend(Protocol):
     @property
     def sample_rate(self) -> int: ...
 
-    def synthesize_stream(self, text: str) -> AsyncIterator[TTSAudioChunk]: ...
+    def synthesize_stream(
+        self, text: str, *, language: str | None = None
+    ) -> AsyncIterator[TTSAudioChunk]: ...
 
 
 def resample_mono_f32(pcm: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
@@ -97,7 +99,10 @@ class SherpaKokoroTTS:
     def sample_rate(self) -> int:
         return self._target_sr
 
-    async def synthesize_stream(self, text: str) -> AsyncIterator[TTSAudioChunk]:
+    async def synthesize_stream(
+        self, text: str, *, language: str | None = None
+    ) -> AsyncIterator[TTSAudioChunk]:
+        del language
         if not text.strip():
             return
         audio = await asyncio.to_thread(
@@ -131,10 +136,23 @@ def _detect_http_proxy() -> str | None:
 
 
 class EdgeStreamingTTS:
-    """Zero-download neural Chinese TTS using edge-tts + PyAV MP3 decoding."""
+    """Zero-download neural multilingual TTS using edge-tts + PyAV MP3 decoding."""
 
-    def __init__(self, voice: str = "zh-CN-XiaoxiaoNeural", target_sr: int = 24000) -> None:
+    def __init__(
+        self,
+        voice: str = "zh-CN-XiaoxiaoNeural",
+        target_sr: int = 24000,
+        voice_en: str = "en-US-AriaNeural",
+    ) -> None:
         self._voice = voice
+        self._voice_en = voice_en
+        self._voice_map: dict[str, str] = {
+            "zh": voice,
+            "en": voice_en,
+            "yue": "zh-HK-HiuGaaiNeural",
+            "ja": "ja-JP-NanamiNeural",
+            "ko": "ko-KR-SunHiNeural",
+        }
         self._target_sr = target_sr
         self._proxy = _detect_http_proxy()
 
@@ -146,7 +164,30 @@ class EdgeStreamingTTS:
     def sample_rate(self) -> int:
         return self._target_sr
 
-    async def synthesize_stream(self, text: str) -> AsyncIterator[TTSAudioChunk]:
+    def select_voice(self, text: str, language: str | None = None) -> str:
+        """Pick an appropriate voice using detected language & actual clause script."""
+        has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in text)
+        has_kana = any("\u3040" <= ch <= "\u30ff" for ch in text)
+        has_hangul = any("\uac00" <= ch <= "\ud7af" for ch in text)
+        has_latin = any(("a" <= ch.lower() <= "z") for ch in text)
+
+        if has_kana:
+            return self._voice_map["ja"]
+        if has_hangul:
+            return self._voice_map["ko"]
+        if not has_cjk and has_latin:
+            return self._voice_en
+        if language:
+            code = language.lower()
+            if code == "yue" and has_cjk:
+                return self._voice_map["yue"]
+            if code in self._voice_map and not has_cjk:
+                return self._voice_map[code]
+        return self._voice
+
+    async def synthesize_stream(
+        self, text: str, *, language: str | None = None
+    ) -> AsyncIterator[TTSAudioChunk]:
         import av
         import edge_tts
 
@@ -154,9 +195,8 @@ class EdgeStreamingTTS:
         if not clean:
             return
 
-        communicate = edge_tts.Communicate(
-            clean, voice=self._voice, proxy=self._proxy
-        )
+        voice = self.select_voice(clean, language=language)
+        communicate = edge_tts.Communicate(clean, voice=voice, proxy=self._proxy)
         mp3_bytes = bytearray()
         async for chunk in communicate.stream():
             if chunk.get("type") == "audio":
@@ -198,7 +238,10 @@ class ToneTestTTS:
     def sample_rate(self) -> int:
         return self._target_sr
 
-    async def synthesize_stream(self, text: str) -> AsyncIterator[TTSAudioChunk]:
+    async def synthesize_stream(
+        self, text: str, *, language: str | None = None
+    ) -> AsyncIterator[TTSAudioChunk]:
+        del language
         clean = text.strip()
         if not clean:
             return
@@ -227,7 +270,9 @@ def create_tts(speech_cfg: SpeechConfig) -> TTSBackend:
         return ToneTestTTS(target_sr=speech_cfg.sample_rate_out)
     if speech_cfg.tts_backend == "edge":
         return EdgeStreamingTTS(
-            voice=speech_cfg.edge_tts_voice, target_sr=speech_cfg.sample_rate_out
+            voice=speech_cfg.edge_tts_voice,
+            target_sr=speech_cfg.sample_rate_out,
+            voice_en=speech_cfg.edge_tts_voice_en,
         )
     # Auto: prefer local Kokoro if present, else Edge-TTS neural, else ToneTestTTS
     if kokoro_dir.exists():
@@ -240,7 +285,9 @@ def create_tts(speech_cfg: SpeechConfig) -> TTSBackend:
         import edge_tts  # noqa: F401
 
         return EdgeStreamingTTS(
-            voice=speech_cfg.edge_tts_voice, target_sr=speech_cfg.sample_rate_out
+            voice=speech_cfg.edge_tts_voice,
+            target_sr=speech_cfg.sample_rate_out,
+            voice_en=speech_cfg.edge_tts_voice_en,
         )
     except Exception:
         return ToneTestTTS(target_sr=speech_cfg.sample_rate_out)

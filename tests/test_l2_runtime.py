@@ -19,6 +19,7 @@ from rwkv_duplex.perception.audio_encoder import (
     KaldiLfrFrontend,
     NumpyCausalAudioProjector,
     SenseVoiceCtcDecoder,
+    SenseVoiceRichResult,
 )
 from rwkv_duplex.perception.vad import RMSVad
 from rwkv_duplex.protocol.events import TelemetryEvent, TranscriptEvent
@@ -348,3 +349,161 @@ def test_setup_l2_download_variants() -> None:
 
     fp16 = mod.get_l2_download_files("fp16")
     assert "rwkv7_l2_duplex_merged.pth" in fp16
+
+
+def test_sensevoice_rich_header_decoding_and_noise_shield() -> None:
+    """Verify 4-header extraction (`lang/emo/event/itn`), EMO_UNKNOWN masking, and prompt formatting."""
+    vocab = [
+        "<blank>",
+        "<|zh|>",
+        "<|en|>",
+        "<|HAPPY|>",
+        "<|ANGRY|>",
+        "<|NEUTRAL|>",
+        "<|EMO_UNKNOWN|>",
+        "<|Speech|>",
+        "<|Cough|>",
+        "<|Laughter|>",
+        "<|BGM|>",
+        "<|withitn|>",
+        "▁行",
+        "吧",
+        "！",
+    ]
+    embed = np.zeros((16, 8), dtype=np.float32)
+    dec = SenseVoiceCtcDecoder(
+        embed_weight=embed,
+        ctc_weight_f16=np.zeros((len(vocab), 4), dtype=np.float16),
+        ctc_bias=np.zeros((len(vocab),), dtype=np.float32),
+        tokens=vocab,
+        lid_dict={"auto": 0, "zh": 3, "en": 4},
+        textnorm_dict={"withitn": 14, "woitn": 15},
+    )
+
+    # 7 frames: [lang=zh, emo=EMO_UNKNOWN(masked)->ANGRY, event=Laughter, itn=withitn, '行', '吧', '！']
+    enc = np.eye(7, dtype=np.float32)
+    w_t = np.full((7, len(vocab)), -10.0, dtype=np.float32)
+    w_t[0, 1] = 10.0  # <|zh|>
+    w_t[1, 6] = 20.0  # <|EMO_UNKNOWN|> -> must be masked out!
+    w_t[1, 4] = 8.0   # <|ANGRY|> -> must win!
+    w_t[2, 9] = 10.0  # <|Laughter|>
+    w_t[3, 11] = 10.0  # <|withitn|>
+    w_t[4, 12] = 10.0  # 行
+    w_t[5, 13] = 10.0  # 吧
+    w_t[6, 14] = 10.0  # ！
+    dec._ctc_w_t = w_t
+    dec._ctc_bias = np.zeros((len(vocab),), dtype=np.float32)
+
+    res = dec.decode_full(enc)
+    assert res.language == "<|zh|>"
+    assert res.lang_code == "zh"
+    assert res.emotion == "<|ANGRY|>"
+    assert res.event == "<|Laughter|>"
+    assert res.text == "行吧！"
+    assert not res.is_non_speech_noise
+    assert res.format_llm_prompt_text() == "[情绪:生气][笑声] 行吧！"
+
+    # Non-speech noise shield checks
+    assert SenseVoiceRichResult(text="", event="<|Cough|>").is_non_speech_noise
+    assert SenseVoiceRichResult(text="啊", event="<|BGM|>").is_non_speech_noise
+    assert SenseVoiceRichResult(text="", event="<|Laughter|>").is_non_speech_noise
+    assert not SenseVoiceRichResult(text="你好世界", event="<|BGM|>").is_non_speech_noise
+    assert SenseVoiceRichResult(text="你好", emotion="<|NEUTRAL|>", event="<|Speech|>").format_llm_prompt_text() == "你好"
+
+
+def test_multilingual_edge_tts_voice_selection() -> None:
+    from rwkv_duplex.speech.tts import EdgeStreamingTTS
+
+    tts = EdgeStreamingTTS(voice="zh-CN-XiaoxiaoNeural", voice_en="en-US-AriaNeural")
+    assert tts.select_voice("你好，世界", language="zh") == "zh-CN-XiaoxiaoNeural"
+    assert tts.select_voice("Hello world!", language="en") == "en-US-AriaNeural"
+    assert tts.select_voice("Hello, how are you?", language=None) == "en-US-AriaNeural"
+    assert tts.select_voice("你好，我是AI助手", language="en") == "zh-CN-XiaoxiaoNeural"
+    assert tts.select_voice("こんにちは", language="ja") == "ja-JP-NanamiNeural"
+
+
+def test_hybrid_l2_rich_emotion_injection_and_cough_shield() -> None:
+    """Verify emotion cue goes to RWKV state while UI stays clean, and cough never triggers turn."""
+
+    class _RichStubFrontend(ChunkedLookbackAudioFrontend):
+        has_ctc_asr = True
+
+        def __init__(self, rwkv_hidden_size: int) -> None:
+            super().__init__(rwkv_hidden_size=rwkv_hidden_size)
+            self.next_result = SenseVoiceRichResult(text="", event="<|Cough|>")
+
+        def transcribe_pcm_rich(
+            self, pcm_16k_f32: np.ndarray, *, language: str = "auto", use_itn: bool = True
+        ) -> SenseVoiceRichResult:
+            del pcm_16k_f32, language, use_itn
+            return self.next_result
+
+    async def _run() -> None:
+        cfg = AppConfig()
+        cfg.rwkv.backend = "mock"
+        cfg.duplex.phase = 2
+        cfg.duplex.phase2_mode = "hybrid"
+        cfg.duplex.phase2_use_rich_tags = True
+        cfg.duplex.turn_taking.rms_speech_threshold = 0.02
+        cfg.duplex.turn_taking.nearfield_rms_threshold = 0.02
+        cfg.duplex.turn_taking.end_of_turn_silence_ms = 360
+
+        backend = MockRWKVBackend(vocab_size=65536, hidden_size=128)
+        encoded_prompts: list[str] = []
+        orig_encode = backend.encode
+
+        def _spy_encode(text: str) -> list[int]:
+            encoded_prompts.append(text)
+            return orig_encode(text)
+
+        backend.encode = _spy_encode  # type: ignore[method-assign]
+
+        fe = _RichStubFrontend(rwkv_hidden_size=128)
+        events: list[TelemetryEvent] = []
+        orch = DuplexOrchestrator(
+            config=cfg,
+            backend=backend,
+            vad=RMSVad(rms_threshold=0.02),
+            asr=NullOrInjectedASR(),
+            tts=ToneTestTTS(),
+            audio_sink=NullAudioOutputSink(),
+            emit_event=events.append,
+            audio_frontend=fe,
+        )
+        await orch.initialize()
+
+        t = np.arange(320, dtype=np.float32) / 16000.0
+        voiced = (0.15 * np.sin(2.0 * math.pi * 220.0 * t)).astype(np.float32)
+        silence = np.zeros((320,), dtype=np.float32)
+
+        # 1. Pure cough burst -> blocked cleanly by noise shield (0 assistant turns!)
+        fe.next_result = SenseVoiceRichResult(text="", emotion="<|NEUTRAL|>", event="<|Cough|>")
+        for _ in range(25):
+            await orch.process_audio_frame(voiced, sample_rate=16000)
+        backend.get_token_logits_f32 = lambda _s, _ids: np.array([-2.0, -1.0, 5.0], dtype=np.float32)  # type: ignore[method-assign]
+        for _ in range(35):
+            await orch.process_audio_frame(silence, sample_rate=16000)
+        assert not any(isinstance(e, TranscriptEvent) and e.role == "assistant" for e in events)
+
+        # 2. Angry speech -> UI shows clean text, RWKV receives `[情绪:生气]` prefix!
+        fe.next_result = SenseVoiceRichResult(
+            text="行吧，随你便。", language="<|zh|>", emotion="<|ANGRY|>", event="<|Speech|>"
+        )
+        for _ in range(30):
+            await orch.process_audio_frame(voiced, sample_rate=16000)
+        for _ in range(40):
+            await orch.process_audio_frame(silence, sample_rate=16000)
+        for _ in range(40):
+            if any(isinstance(e, TranscriptEvent) and e.role == "assistant" and e.is_final for e in events):
+                break
+            await asyncio.sleep(0.05)
+
+        user_finals = [e for e in events if isinstance(e, TranscriptEvent) and e.role == "user" and e.is_final]
+        assert len(user_finals) == 1
+        assert user_finals[0].committed_text == "行吧，随你便。"  # UI stays clean!
+        assert any("[情绪:生气] 行吧，随你便。" in p for p in encoded_prompts)
+
+        await orch.close()
+        backend.close()
+
+    asyncio.run(_run())

@@ -34,13 +34,15 @@ duplex:
   snapshot_interval_chars: 4
   phase2_bundle_dir: "checkpoints/g1n-2.9b-l2/local_bundle"
   phase2_mode: "hybrid"
-  phase2_asr_language: "zh"
+  phase2_asr_language: "auto"
+  phase2_use_rich_tags: true
   phase2_response_threshold: 0.45
   phase2_max_tokens_per_slice: 8
   system_prompt: >-
     你是一个自然、亲切、反应敏捷的实时全双工语音助手。
-    请始终用口语化、简短精炼的中文直接回答，每次回复控制在1到3句以内，
+    请始终用口语化、简短精炼的语言直接回答（用户用中文就答中文，用英文就答英文），每次回复控制在1到3句以内，
     不要输出Markdown格式、列表符号、代码块或思考过程标签。
+    用户消息前可能带有[情绪:...]或[笑声]/[哭泣]等语气提示，请自然地顺着对方情绪回应，不要机械复述这些方括号标签。
 
   pid_gate:
     enabled: true
@@ -70,6 +72,7 @@ speech:
   tts_backend: "auto"
   kokoro_model_dir: "models/kokoro-v1.1-zh"
   edge_tts_voice: "zh-CN-XiaoxiaoNeural"
+  edge_tts_voice_en: "en-US-AriaNeural"
 
 server:
   host: "127.0.0.1"

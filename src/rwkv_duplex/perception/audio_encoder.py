@@ -16,6 +16,7 @@ import math
 import re
 import threading
 from collections import deque
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -282,10 +283,89 @@ class KaldiLfrFrontend:
 
 _SENSEVOICE_TAG_RE = re.compile(r"<\|[^|>]+\|>")
 _CJK_SPACE_RE = re.compile(r"(?<=[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef])\s+(?=[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef])")
+_RICH_PUNCT_RE = re.compile(r"[\s，。！？、,.!?;；:：…~～·《》“”\"'‘’()（）\[\]【】\-—_]+")
+
+_NON_SPEECH_EVENTS = frozenset(
+    {
+        "<|Cough|>",
+        "<|Sneeze|>",
+        "<|Breath|>",
+        "<|BGM|>",
+        "<|Applause|>",
+        "<|Speech_Noise|>",
+    }
+)
+_EMOTION_ZH_MAP: dict[str, str] = {
+    "<|HAPPY|>": "开心",
+    "<|SAD|>": "低落",
+    "<|ANGRY|>": "生气",
+    "<|FEARFUL|>": "紧张",
+    "<|DISGUSTED|>": "反感",
+    "<|SURPRISED|>": "惊讶",
+}
+_EVENT_ZH_MAP: dict[str, str] = {
+    "<|Laughter|>": "笑声",
+    "<|Cry|>": "哭泣",
+    "<|Sing|>": "哼唱",
+}
+
+
+@dataclass(frozen=True)
+class SenseVoiceRichResult:
+    """Rich output from a single SenseVoiceSmall CTC pass (0 extra encoder cost).
+
+    Captures both the 4 prepended prompt-header predictions (`[lang, emotion, event, itn]`)
+    and the greedy CTC decoded transcript from frames `[4:]`.
+    """
+
+    text: str
+    language: str = "<|zh|>"
+    emotion: str = "<|NEUTRAL|>"
+    event: str = "<|Speech|>"
+    itn: str = "<|withitn|>"
+
+    @property
+    def lang_code(self) -> str:
+        raw = self.language.strip()
+        if raw.startswith("<|") and raw.endswith("|>"):
+            return raw[2:-2].lower()
+        return raw.lower() or "zh"
+
+    @property
+    def clean_text(self) -> str:
+        return _RICH_PUNCT_RE.sub("", self.text)
+
+    @property
+    def is_non_speech_noise(self) -> bool:
+        """Return True when SenseVoice detects non-speech audio (cough/sneeze/BGM/laughter-only)."""
+        clean = self.clean_text
+        if self.language == "<|nospeech|>":
+            return True
+        if self.event in _NON_SPEECH_EVENTS:
+            # Allow real spoken words even if BGM/noise is in background, but block short/empty false triggers
+            return len(clean) <= 2
+        if self.event == "<|Laughter|>" and not clean:
+            return True
+        return False
+
+    def format_llm_prompt_text(self, *, enable_emotion_tags: bool = True) -> str:
+        """Optionally prepend concise emotion/event cues for RWKV-7 without altering UI text."""
+        if not enable_emotion_tags or not self.text:
+            return self.text
+        tags: list[str] = []
+        emo_zh = _EMOTION_ZH_MAP.get(self.emotion)
+        if emo_zh:
+            tags.append(f"[情绪:{emo_zh}]")
+        ev_zh = _EVENT_ZH_MAP.get(self.event)
+        if ev_zh:
+            tags.append(f"[{ev_zh}]")
+        if not tags:
+            return self.text
+        return f"{''.join(tags)} {self.text}"
 
 
 class SenseVoiceCtcDecoder:
-    """Zero-PyTorch pure-NumPy CTC linear head + BPE decoder for SenseVoiceSmall."""
+    """Zero-PyTorch pure-NumPy CTC linear head + rich-header + BPE decoder for SenseVoiceSmall."""
 
     def __init__(
         self,
@@ -303,6 +383,10 @@ class SenseVoiceCtcDecoder:
         self._tokens = tokens
         self._lid_dict = lid_dict
         self._textnorm_dict = textnorm_dict
+        # Match FunASR SenseVoiceSmall inference: mask <|EMO_UNKNOWN|> so emotion head never collapses to unk
+        self._emo_unk_id: int | None = (
+            tokens.index("<|EMO_UNKNOWN|>") if "<|EMO_UNKNOWN|>" in tokens else None
+        )
 
     @classmethod
     def from_npz(cls, npz_path: str | Path) -> "SenseVoiceCtcDecoder":
@@ -316,18 +400,13 @@ class SenseVoiceCtcDecoder:
             textnorm_dict=json.loads(str(d["textnorm_dict_json"].item())),
         )
 
-    def build_prompt_embeds(self, language: str = "zh", use_itn: bool = True) -> np.ndarray:
+    def build_prompt_embeds(self, language: str = "auto", use_itn: bool = True) -> np.ndarray:
         """Build exact 4-frame SenseVoiceSmall prompt prefix `[lid, emo=1, event=2, itn]`."""
         lid = int(self._lid_dict.get(language, self._lid_dict.get("auto", 0)))
         tn = int(self._textnorm_dict["withitn" if use_itn else "woitn"])
         return self._embed[[lid, 1, 2, tn]]  # [4, 560]
 
-    def decode_encoder_out(self, encoder_out_speech: np.ndarray) -> str:
-        """Run CTC projection + greedy collapse + SentencePiece detokenization."""
-        if encoder_out_speech.size == 0:
-            return ""
-        logits = encoder_out_speech.astype(np.float32, copy=False) @ self._ctc_w_t + self._ctc_bias
-        pred_ids = np.argmax(logits, axis=-1).tolist()
+    def _decode_token_ids(self, pred_ids: list[int]) -> str:
         pieces: list[str] = []
         prev = -1
         n_toks = len(self._tokens)
@@ -346,6 +425,42 @@ class SenseVoiceCtcDecoder:
         clean = _CJK_SPACE_RE.sub("", clean)
         clean = re.sub(r"\s+", " ", clean).strip()
         return clean
+
+    def decode_encoder_out(self, encoder_out_speech: np.ndarray) -> str:
+        """Run CTC projection + greedy collapse + SentencePiece detokenization on speech frames."""
+        if encoder_out_speech.size == 0:
+            return ""
+        logits = encoder_out_speech.astype(np.float32, copy=False) @ self._ctc_w_t + self._ctc_bias
+        pred_ids = np.argmax(logits, axis=-1).tolist()
+        return self._decode_token_ids(pred_ids)
+
+    def decode_full(self, encoder_out_full: np.ndarray) -> SenseVoiceRichResult:
+        """Decode all `[4 + T_lfr, 512]` encoder frames into `(lang, emotion, event, itn, text)`."""
+        if encoder_out_full.ndim != 2 or encoder_out_full.shape[0] <= 4:
+            return SenseVoiceRichResult(text="")
+        logits = encoder_out_full.astype(np.float32, copy=False) @ self._ctc_w_t + self._ctc_bias
+        if self._emo_unk_id is not None:
+            logits[1, self._emo_unk_id] = -1e9
+        pred_ids = np.argmax(logits, axis=-1).tolist()
+        n_toks = len(self._tokens)
+
+        def _safe_tok(idx: int, fallback: str) -> str:
+            if 0 < idx < n_toks:
+                return self._tokens[idx]
+            return fallback
+
+        lang_tag = _safe_tok(pred_ids[0], "<|zh|>")
+        emo_tag = _safe_tok(pred_ids[1], "<|NEUTRAL|>")
+        event_tag = _safe_tok(pred_ids[2], "<|Speech|>")
+        itn_tag = _safe_tok(pred_ids[3], "<|withitn|>")
+        text = self._decode_token_ids(pred_ids[4:])
+        return SenseVoiceRichResult(
+            text=text,
+            language=lang_tag,
+            emotion=emo_tag,
+            event=event_tag,
+            itn=itn_tag,
+        )
 
 
 class OnnxSenseVoiceAudioFrontend(ChunkedLookbackAudioFrontend):
@@ -396,16 +511,16 @@ class OnnxSenseVoiceAudioFrontend(ChunkedLookbackAudioFrontend):
     def has_ctc_asr(self) -> bool:
         return self._ctc is not None
 
-    def transcribe_pcm(
+    def transcribe_pcm_rich(
         self,
         pcm_16k_f32: np.ndarray,
         *,
-        language: str = "zh",
+        language: str = "auto",
         use_itn: bool = True,
-    ) -> str:
-        """Transcribe arbitrary-length 16kHz mono float32 audio using the loaded SenseVoiceSmall ONNX + CTC head."""
+    ) -> SenseVoiceRichResult:
+        """Transcribe audio and extract all 4 SenseVoiceSmall header tags (lang/emotion/event/itn)."""
         if self._ctc is None or pcm_16k_f32.size < 400:
-            return ""
+            return SenseVoiceRichResult(text="")
         lfr = self._frontend.extract(pcm_16k_f32)  # [T_lfr, 560]
         prompt_4 = self._ctc.build_prompt_embeds(language=language, use_itn=use_itn)  # [4, 560]
         feats = np.concatenate([prompt_4, lfr], axis=0)[None, :, :].astype(np.float32, copy=False)
@@ -415,7 +530,17 @@ class OnnxSenseVoiceAudioFrontend(ChunkedLookbackAudioFrontend):
                 ["encoder_out"],
                 {"feats": feats, "feats_len": feats_len},
             )[0][0]  # [4 + T_lfr, 512]
-        return self._ctc.decode_encoder_out(enc_out[4:])
+        return self._ctc.decode_full(enc_out)
+
+    def transcribe_pcm(
+        self,
+        pcm_16k_f32: np.ndarray,
+        *,
+        language: str = "auto",
+        use_itn: bool = True,
+    ) -> str:
+        """Transcribe arbitrary-length 16kHz mono float32 audio using SenseVoiceSmall ONNX + CTC."""
+        return self.transcribe_pcm_rich(pcm_16k_f32, language=language, use_itn=use_itn).text
 
     def run_encoder_and_projector(
         self, lookback_window_pcm: np.ndarray, current_slice_samples: int

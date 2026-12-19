@@ -19,7 +19,10 @@ from rwkv_duplex.core.pid_gate import PIDSilenceGate
 from rwkv_duplex.core.rwkv_backend import RWKVBackend
 from rwkv_duplex.core.state_ring_buffer import RollbackResult, StateRingBuffer
 from rwkv_duplex.perception.asr import NullOrInjectedASR, StreamingASR
-from rwkv_duplex.perception.audio_encoder import ContinuousAudioFrontend
+from rwkv_duplex.perception.audio_encoder import (
+    ContinuousAudioFrontend,
+    SenseVoiceRichResult,
+)
 from rwkv_duplex.perception.vad import VADBackend
 from rwkv_duplex.protocol.events import (
     FlushAudioEvent,
@@ -91,6 +94,7 @@ class _TurnContext:
     started_at_ms: float = 0.0
     first_audio_sent: bool = False
     was_interrupted: bool = False
+    preferred_tts_lang: str | None = None
     tts_queue: asyncio.Queue[tuple[str, int, str] | None] | None = None
     gen_task: asyncio.Task[None] | None = None
     tts_task: asyncio.Task[None] | None = None
@@ -817,7 +821,13 @@ class DuplexOrchestrator:
     # Assistant Generation & Streaming TTS Pipeline
     # ------------------------------------------------------------------
 
-    async def _trigger_assistant_turn(self, user_text: str) -> None:
+    async def _trigger_assistant_turn(
+        self,
+        user_text: str,
+        *,
+        llm_user_text: str | None = None,
+        preferred_tts_lang: str | None = None,
+    ) -> None:
         if self._active_turn is not None:
             await self._cancel_active_turn("superseded_by_new_turn")
 
@@ -841,14 +851,16 @@ class DuplexOrchestrator:
             turn_id=turn_id,
             cancel_event=asyncio.Event(),
             started_at_ms=time.perf_counter() * 1000.0,
+            preferred_tts_lang=preferred_tts_lang,
             tts_queue=asyncio.Queue(),
         )
         self._active_turn = turn
         self._fsm.transition(DuplexState.SPEAKING, f"assistant_turn_{turn_id}")
 
+        prompt_user_text = (llm_user_text or user_text).strip()
         turn.tts_task = asyncio.create_task(self._tts_worker(turn))
         turn.gen_task = asyncio.create_task(
-            self._generate_turn(turn, user_text, interrupted_prev, pre_assistant_cont)
+            self._generate_turn(turn, prompt_user_text, interrupted_prev, pre_assistant_cont)
         )
 
     async def _generate_turn(
@@ -1016,7 +1028,9 @@ class DuplexOrchestrator:
 
                 async def _run_synth() -> None:
                     nonlocal first_start_pts, last_end_pts
-                    async for chunk in self._tts.synthesize_stream(clause_text):
+                    async for chunk in self._tts.synthesize_stream(
+                        clause_text, language=turn.preferred_tts_lang
+                    ):
                         if turn.cancel_event.is_set():
                             break
                         start_pts, end_pts = self._sink.enqueue_audio(
@@ -1138,16 +1152,25 @@ class DuplexOrchestrator:
         except asyncio.CancelledError:
             raise
 
-    async def _transcribe_l2_pcm(self, pcm_16k_f32: np.ndarray) -> str:
-        """Run local zero-PyTorch SenseVoiceSmall CTC ASR (or browser caption fallback)."""
+    async def _transcribe_l2_pcm_rich(self, pcm_16k_f32: np.ndarray) -> SenseVoiceRichResult:
+        """Run local SenseVoiceSmall CTC returning text + `[lang, emotion, event, itn]` headers."""
         fe = self._audio_frontend
         if fe is not None and getattr(fe, "has_ctc_asr", False):
             lang = self._cfg.duplex.phase2_asr_language
             pcm_copy = pcm_16k_f32.copy()
-            return await asyncio.to_thread(
+            if hasattr(fe, "transcribe_pcm_rich"):
+                return await asyncio.to_thread(
+                    lambda: fe.transcribe_pcm_rich(pcm_copy, language=lang, use_itn=True)  # type: ignore[attr-defined]
+                )
+            txt = await asyncio.to_thread(
                 lambda: fe.transcribe_pcm(pcm_copy, language=lang, use_itn=True)  # type: ignore[attr-defined]
             )
-        return self._l2_browser_caption.strip()
+            return SenseVoiceRichResult(text=txt)
+        return SenseVoiceRichResult(text=self._l2_browser_caption.strip())
+
+    async def _transcribe_l2_pcm(self, pcm_16k_f32: np.ndarray) -> str:
+        """Run local zero-PyTorch SenseVoiceSmall CTC ASR (or browser caption fallback)."""
+        return (await self._transcribe_l2_pcm_rich(pcm_16k_f32)).text
 
     async def _process_phase2_hybrid_audio_frame(
         self,
@@ -1239,14 +1262,23 @@ class DuplexOrchestrator:
                     self._l2_post_silence_slices = 0
                     self._l2_partial_counter = 0
 
-                    transcript = await self._transcribe_l2_pcm(utt_pcm)
+                    rich = await self._transcribe_l2_pcm_rich(utt_pcm)
                     self._l2_browser_caption = ""
                     await self._run_gpu(lambda: self._l2_engine.reset(self._l2_ctrl_state))  # type: ignore[union-attr]
 
-                    if not transcript or not _PUNCT_ONLY_RE.sub("", transcript):
+                    use_rich = self._cfg.duplex.phase2_use_rich_tags
+                    if use_rich and rich.is_non_speech_noise:
+                        self._fsm.transition(DuplexState.IDLE, f"l2_non_speech:{rich.event}")
+                    elif not rich.text or not _PUNCT_ONLY_RE.sub("", rich.text):
                         self._fsm.transition(DuplexState.IDLE, "l2_empty_utterance")
                     else:
-                        await self._trigger_assistant_turn(transcript)
+                        llm_text = rich.format_llm_prompt_text(enable_emotion_tags=use_rich)
+                        tts_lang = rich.lang_code if use_rich else None
+                        await self._trigger_assistant_turn(
+                            rich.text,
+                            llm_user_text=llm_text,
+                            preferred_tts_lang=tts_lang,
+                        )
                     break
             return
 
@@ -1294,7 +1326,15 @@ class DuplexOrchestrator:
 
                 if dec.control_token == ControlToken.INCOMPLETE:
                     self._l2_overlap_inc_slices += 1
-                    overlap_text = await self._transcribe_l2_pcm(self._l2_overlap_pcm)
+                    rich_ov = await self._transcribe_l2_pcm_rich(self._l2_overlap_pcm)
+                    # Noise-event anti-interrupt shield: ignore cough / sneeze / BGM / applause / laughter-only
+                    if self._cfg.duplex.phase2_use_rich_tags and rich_ov.is_non_speech_noise:
+                        self._l2_overlap_pcm = np.empty((0,), dtype=np.float32)
+                        self._l2_pcm_buf = np.empty((0,), dtype=np.float32)
+                        self._l2_overlap_inc_slices = 0
+                        break
+
+                    overlap_text = rich_ov.text
                     clean_overlap = _PUNCT_ONLY_RE.sub("", overlap_text)
                     res = self._arbitrator.evaluate_overlap(
                         speech_duration_ms=self._l2_overlap_pcm.size / 16.0,

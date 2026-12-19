@@ -265,7 +265,8 @@ class DuplexConfig(BaseModel):
     snapshot_interval_chars: int = 4
     phase2_bundle_dir: str = "checkpoints/g1n-2.9b-l2/local_bundle"
     phase2_mode: Literal["hybrid", "pure_l2"] = "hybrid"
-    phase2_asr_language: str = "zh"
+    phase2_asr_language: str = "auto"
+    phase2_use_rich_tags: bool = True
     phase2_response_threshold: float = 0.45
     phase2_max_tokens_per_slice: int = 8
     system_prompt: str = (
@@ -287,6 +288,7 @@ class SpeechConfig(BaseModel):
     tts_backend: Literal["kokoro", "edge", "tone", "auto"] = "auto"
     kokoro_model_dir: str = "models/kokoro-v1.1-zh"
     edge_tts_voice: str = "zh-CN-XiaoxiaoNeural"
+    edge_tts_voice_en: str = "en-US-AriaNeural"
 
 
 class ServerConfig(BaseModel):
