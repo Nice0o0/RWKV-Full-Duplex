@@ -4,14 +4,58 @@
 
 This guide documents the complete reproducible pipeline for **RWKV-7 G1n 2.9B** Phase 2 L2 Full-Duplex: from SmoothConv dual-channel audio preprocessing and 3-stage Colab L4/A100 fine-tuning, to zero-PyTorch local LoRA merging, W8A16 quantization, and real-time inference on a consumer RTX GPU.
 
-> **Skip Training — Download Pre-trained Weights Directly**: 🤗 **[Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex](https://huggingface.co/Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex)** (W8A16 `.rwkvq`, unquantized BF16 `.pth`, standalone LoRA `l2_delta.npz`, and `local_bundle/`):
+> **Skip Training — Download Pre-trained Weights / 44 MB Hot-Pluggable Plugin Directly**: 🤗 **[Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex](https://huggingface.co/Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex)**
 > ```bash
+> # ★ Recommended: 44 MB Hot-Pluggable Plugin + SenseVoice ONNX/CTC (works on ANY unmodified official RWKV-7 2.9B .rwkvq)
+> python scripts/setup.py --config configs/phase2_plugin.yaml --download-l2 --l2-variant plugin
+>
+> # Or download the merged LoRA W8A16 all-in-one weights (~3.3 GB)
 > python scripts/setup.py --config configs/phase2_l2.yaml --download-l2
 > ```
 
 ---
 
-## 1. Architecture & 360ms Time-Slice Protocol
+## 0. Track A (Recommended): 44 MB Hot-Pluggable L2 Control Plugin (Frozen Backbone + State Tuning)
+
+If you want **zero modifications to official RWKV-7 2.9B weights** (0 LoRA, 0 vocab slots, 0 `.pth` merging, 0.00% text intelligence degradation, and cross-version drop-in portability), use the single-stage plugin training pipeline:
+
+### 0.1 Architecture (100% Training–Inference Parity)
+- **100% Frozen Official Backbone**: trains only `14.17M` lightweight plugin parameters (`44.06 MB` on disk):
+  1. **`CausalAudioProjector(include_rich_ctx=True)` (`34.04 MB`)**: fuses strictly causal `6×512` speech frames with SenseVoice header embeddings `[enc[1], enc[2]]` (`[emo_vec, event_vec]` `1024d` emotion + acoustic-event context) via a zero-initialized residual projection → `3×2560` embeddings per 360ms slice.
+  2. **`ctrl_init_state` (`10.01 MB` BF16, `[32, 40, 64, 64]`)**: RWKV-7 State Tuning initial recurrent state reprogramming the frozen 2.9B backbone into a turn-taking brain (`+12.9%` unseen accuracy lift in ablation).
+  3. **`ctrl_head` (`15 KB`, `Linear(2560 → 3)`)**: classifies post-`ln_out` hidden state (`d_hidden_out`) at every 3rd audio embedding, bypassing the 65,536-vocab `lm_head` matmul and reducing GPU per-slice latency to **`8.83 ms`**.
+- **Automatic State-Layout Orientation Probe**: at startup `train_l2_plugin.py` runs an analytical 1-step identity probe on `fla.ops.rwkv7.chunk_rwkv7`, confirming `fla` uses `[K, V]` and automatically transposing to BlinkDL `[V, K]` on export so `RWKV-Infer4CUDA`'s `load_state_from_pth` matches BF16 `FLA` at **`cos = 0.99994`**.
+
+### 0.2 Single-Stage Colab L4 Training (~7 CU, 13.8 GB Peak VRAM)
+
+```bash
+python scripts/colab_l2_plugin_job.py \
+  --mode all \
+  --max-clips 450 \
+  --max-slices 160 \
+  --steps 1200 \
+  --micro-batch 4 \
+  --grad-accum 4 \
+  --lr-projector 3e-4 \
+  --lr-head 5e-4 \
+  --lr-state 5e-3 \
+  --response-weight 3.0 \
+  --pid-weight 0.2 \
+  --run-name plugin_v1
+```
+
+Place exported files into `checkpoints/g1n-2.9b-l2-plugin/local_bundle/` and verify on your local RTX GPU:
+
+```bash
+python scripts/eval_l2_plugin_local.py \
+  --model /path/to/g1n-2.9b-w8a16.rwkvq \
+  --plugin-dir checkpoints/g1n-2.9b-l2-plugin/local_bundle \
+  --sensevoice-dir checkpoints/g1n-2.9b-l2-plugin/local_bundle
+```
+
+---
+
+## 1. Track B: Merged 3-Stage LoRA Architecture & Time-Slice Protocol
 
 Phase 2 L2 uses an identical **360 ms interleaved time-slice protocol** across training and inference (defined in `src/rwkv_duplex/protocol/timeslice.py`):
 

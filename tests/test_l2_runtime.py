@@ -350,6 +350,12 @@ def test_setup_l2_download_variants() -> None:
     fp16 = mod.get_l2_download_files("fp16")
     assert "rwkv7_l2_duplex_merged.pth" in fp16
 
+    plugin = mod.get_l2_download_files("plugin")
+    assert "plugin_v1/ctrl_head.npz" in plugin
+    assert "plugin_v1/ctrl_init_state.pth" in plugin
+    assert "plugin_v1/audio_projector.npz" in plugin
+    assert "local_bundle/sensevoice_ctc.npz" in plugin
+
 
 def test_sensevoice_rich_header_decoding_and_noise_shield() -> None:
     """Verify 4-header extraction (`lang/emo/event/itn`), EMO_UNKNOWN masking, and prompt formatting."""
@@ -507,3 +513,163 @@ def test_hybrid_l2_rich_emotion_injection_and_cough_shield() -> None:
         backend.close()
 
     asyncio.run(_run())
+
+
+def test_numpy_control_head_and_rich_projector(tmp_path: Path) -> None:
+    """Verify 15 KB NumpyControlHead and rich-context conditioned NumpyCausalAudioProjector."""
+    from rwkv_duplex.core.l2_runtime import NumpyControlHead
+
+    rng = np.random.default_rng(7)
+    d_enc, d_rwkv, k = 16, 32, 2
+
+    # 1. NumpyControlHead save/load/predict
+    w = rng.normal(0, 0.2, (3, d_rwkv)).astype(np.float32)
+    b = np.array([0.1, -0.2, 0.3], dtype=np.float32)
+    head_npz = tmp_path / "ctrl_head.npz"
+    np.savez(str(head_npz), weight=w.astype(np.float16), bias=b)
+    head = NumpyControlHead.from_npz(head_npz)
+    assert head.hidden_size == d_rwkv
+    h = rng.normal(0, 1.0, (d_rwkv,)).astype(np.float32)
+    logits = head.predict(h)
+    assert logits.shape == (3,)
+    np.testing.assert_allclose(logits, w.astype(np.float16).astype(np.float32) @ h + b, atol=1e-4)
+
+    # 2. NumpyCausalAudioProjector with include_rich_ctx=True + prompt_4_auto
+    cfg = {
+        "encoder_dim": d_enc,
+        "rwkv_dim": d_rwkv,
+        "downsample_stride": k,
+        "mlp_hidden_dim": d_rwkv,
+        "dropout": 0.0,
+        "include_rich_ctx": True,
+    }
+    prompt_4 = rng.normal(0, 0.5, (4, 560)).astype(np.float32)
+    proj_npz = tmp_path / "audio_projector.npz"
+    np.savez(
+        str(proj_npz),
+        config_json=np.array(json.dumps(cfg)),
+        prompt_4_auto=prompt_4,
+        **{
+            "conv.weight": rng.normal(0, 0.1, (d_enc, d_enc, k)).astype(np.float32),
+            "conv.bias": np.zeros((d_enc,), dtype=np.float32),
+            "rich_proj.weight": rng.normal(0, 0.2, (d_enc, 2 * d_enc)).astype(np.float32),
+            "rich_proj.bias": np.zeros((d_enc,), dtype=np.float32),
+            "in_norm.weight": np.ones((d_enc,), dtype=np.float32),
+            "in_norm.bias": np.zeros((d_enc,), dtype=np.float32),
+            "fc1.weight": rng.normal(0, 0.1, (d_rwkv, d_enc)).astype(np.float32),
+            "fc1.bias": np.zeros((d_rwkv,), dtype=np.float32),
+            "fc2.weight": rng.normal(0, 0.1, (d_rwkv, d_rwkv)).astype(np.float32),
+            "fc2.bias": np.zeros((d_rwkv,), dtype=np.float32),
+            "out_scale": np.array(0.15, dtype=np.float32),
+        },
+    )
+    proj = NumpyCausalAudioProjector.from_npz(proj_npz)
+    assert proj.include_rich_ctx is True
+    assert proj.prompt_4_auto is not None and proj.prompt_4_auto.shape == (4, 560)
+
+    x = rng.normal(0, 1.0, (6, d_enc)).astype(np.float32)
+    rich_a = rng.normal(0, 1.0, (2 * d_enc,)).astype(np.float32)
+    rich_b = rng.normal(0, 1.0, (2 * d_enc,)).astype(np.float32)
+    y_a = proj.project(x, rich_ctx=rich_a)
+    y_b = proj.project(x, rich_ctx=rich_b)
+    assert y_a.shape == (3, d_rwkv) and y_a.dtype == np.float16
+    assert not np.allclose(y_a, y_b)
+
+
+def test_l2_plugin_mode_engine_and_orchestrator(tmp_path: Path) -> None:
+    """Verify zero-vocab L2 Plugin Mode: 3 embeds -> post-ln_out hidden -> 15 KB ctrl_head + State Tuning."""
+    from rwkv_duplex.core.l2_runtime import NumpyControlHead
+
+    d = 128
+    backend = MockRWKVBackend(vocab_size=65536, hidden_size=d)
+    frontend = ChunkedLookbackAudioFrontend(rwkv_hidden_size=d)
+
+    # Bias strongly toward RESPONSE (index 2)
+    head = NumpyControlHead(
+        weight=np.zeros((3, d), dtype=np.float32),
+        bias=np.array([-2.0, -1.0, 5.0], dtype=np.float32),
+    )
+    # Non-zero init state simulating State Tuning
+    init_state = backend.create_state()
+    backend.forward_decode(init_state, 42)
+    assert backend.get_elapsed(init_state) == 1
+
+    engine = L2TimeSliceEngine(
+        backend,
+        frontend,
+        ctrl_head=head,
+        ctrl_init_state=init_state,
+    )
+    assert engine.uses_plugin_head is True
+
+    state = backend.create_state()
+    engine.reset(state)
+    # Reset must restore from ctrl_init_state via D2D copy!
+    assert backend.get_elapsed(state) == 1
+
+    pcm_360ms = np.zeros((5760,), dtype=np.float32)
+    # In Plugin Mode, step_control_only feeds ONLY 3 audio embeddings (no <|a_start|>/<|a_end|>/<ctrl> tokens!)
+    dec = engine.step_control_only(state, pcm_360ms, allow_new_response=True)
+    assert backend.get_elapsed(state) == 4  # 1 (init) + 3 (audio embeds)
+    assert dec.control_token == ControlToken.RESPONSE
+    assert dec.control_probs["response"] > 0.9
+
+    # Also verify orchestrator loads plugin ctrl_head + reports [L2-Plugin]
+    class _PluginStubFrontend(ChunkedLookbackAudioFrontend):
+        has_ctc_asr = True
+
+        def transcribe_pcm_rich(
+            self, pcm_16k_f32: np.ndarray, *, language: str = "auto", use_itn: bool = True
+        ) -> SenseVoiceRichResult:
+            del pcm_16k_f32, language, use_itn
+            return SenseVoiceRichResult(text="测试热插拔插件", language="<|zh|>", emotion="<|NEUTRAL|>", event="<|Speech|>")
+
+    async def _run_orch() -> None:
+        cfg = AppConfig()
+        cfg.rwkv.backend = "mock"
+        cfg.duplex.phase = 2
+        cfg.duplex.phase2_mode = "hybrid"
+        cfg.duplex.turn_taking.rms_speech_threshold = 0.02
+        cfg.duplex.turn_taking.nearfield_rms_threshold = 0.02
+        cfg.duplex.turn_taking.end_of_turn_silence_ms = 360
+
+        events: list[TelemetryEvent] = []
+        orch = DuplexOrchestrator(
+            config=cfg,
+            backend=backend,
+            vad=RMSVad(rms_threshold=0.02),
+            asr=NullOrInjectedASR(),
+            tts=ToneTestTTS(),
+            audio_sink=NullAudioOutputSink(),
+            emit_event=events.append,
+            audio_frontend=_PluginStubFrontend(rwkv_hidden_size=d),
+            ctrl_head=head,
+        )
+        await orch.initialize()
+        assert orch._l2_engine is not None and orch._l2_engine.uses_plugin_head
+        from rwkv_duplex.protocol.events import SessionInfoEvent
+        session_infos = [e for e in events if isinstance(e, SessionInfoEvent)]
+        assert session_infos and "[L2-Plugin]" in session_infos[-1].backend
+
+        t = np.arange(320, dtype=np.float32) / 16000.0
+        voiced = (0.15 * np.sin(2.0 * math.pi * 220.0 * t)).astype(np.float32)
+        silence = np.zeros((320,), dtype=np.float32)
+        for _ in range(30):
+            await orch.process_audio_frame(voiced, sample_rate=16000)
+        for _ in range(40):
+            await orch.process_audio_frame(silence, sample_rate=16000)
+        for _ in range(40):
+            if any(isinstance(e, TranscriptEvent) and e.role == "assistant" and e.is_final for e in events):
+                break
+            await asyncio.sleep(0.05)
+
+        user_finals = [e for e in events if isinstance(e, TranscriptEvent) and e.role == "user" and e.is_final]
+        asst_finals = [e for e in events if isinstance(e, TranscriptEvent) and e.role == "assistant" and e.is_final]
+        assert len(user_finals) == 1 and user_finals[0].committed_text == "测试热插拔插件"
+        assert len(asst_finals) == 1 and len(asst_finals[0].committed_text) > 0
+        await orch.close()
+
+    asyncio.run(_run_orch())
+    backend.destroy_state(state)
+    backend.destroy_state(init_state)
+    backend.close()

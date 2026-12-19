@@ -56,6 +56,7 @@ struct RwkvStateHandle {
   rwkv7_server::DeviceLogits logits;
   rwkv7_server::SamplerPenaltyState penalties;
   rwkv7_fast_v4::DeviceBuffer<half> embed_staging;
+  rwkv7_fast_v4::DeviceBuffer<half> hidden_staging;
   std::vector<float> host_logits_scratch;
   bool has_logits = false;
 };
@@ -470,6 +471,53 @@ RWKV_DUPLEX_API int32_t rwkv_duplex_forward_embeds_host_f16(
         state->logits,
         nullptr,
         nullptr);
+    state->has_logits = true;
+    return 0;
+  } catch (const std::exception& e) {
+    set_error(e.what());
+    return -1;
+  }
+}
+
+RWKV_DUPLEX_API int32_t rwkv_duplex_forward_embeds_hidden_host_f16(
+    const RwkvEngineHandle* engine,
+    RwkvStateHandle* state,
+    const uint16_t* host_embeds_f16,
+    int32_t seq_len,
+    int32_t apply_ln0,
+    uint16_t* out_host_hidden_f16) {
+  clear_error();
+  try {
+    if (!engine || !state || !host_embeds_f16 || !out_host_hidden_f16 || seq_len <= 0) {
+      throw std::runtime_error("invalid arguments to rwkv_duplex_forward_embeds_hidden_host_f16");
+    }
+    const std::size_t hidden = static_cast<std::size_t>(engine->model->hidden_size());
+    const std::size_t elems = static_cast<std::size_t>(seq_len) * hidden;
+    state->embed_staging.resize(elems, "alloc host embeds staging");
+    state->hidden_staging.resize(hidden, "alloc hidden out staging");
+    require_cuda_ok(
+        cudaMemcpy(
+            state->embed_staging.p,
+            host_embeds_f16,
+            elems * sizeof(uint16_t),
+            cudaMemcpyHostToDevice),
+        "upload host embeds H2D");
+    engine->model->forward_embeds(
+        state->embed_staging.p,
+        1,
+        seq_len,
+        apply_ln0 != 0,
+        state->gen_state,
+        state->logits,
+        state->hidden_staging.p,
+        nullptr);
+    require_cuda_ok(
+        cudaMemcpy(
+            out_host_hidden_f16,
+            state->hidden_staging.p,
+            hidden * sizeof(uint16_t),
+            cudaMemcpyDeviceToHost),
+        "copy post-ln_out hidden D2H");
     state->has_logits = true;
     return 0;
   } catch (const std::exception& e) {

@@ -26,6 +26,7 @@ from OpenSSL import SSL
 from OpenSSL._util import lib as _openssl_lib
 
 from rwkv_duplex.config import AppConfig, resolve_bundle_dir
+from rwkv_duplex.core.l2_runtime import NumpyControlHead
 from rwkv_duplex.core.orchestrator import DuplexOrchestrator
 from rwkv_duplex.core.rwkv_backend import RWKVBackend
 from rwkv_duplex.perception.asr import create_asr
@@ -219,19 +220,29 @@ class WebRTCSession:
         asr = create_asr(config.speech)
         tts = create_tts(config.speech)
         audio_frontend = None
+        ctrl_head = None
+        ctrl_init_state_pth: str | None = None
         if config.duplex.phase == 2:
             bundle_dir = resolve_bundle_dir(config.duplex.phase2_bundle_dir)
             enc_onnx = bundle_dir / "sensevoice_encoder.onnx"
             fe_npz = bundle_dir / "sensevoice_frontend.npz"
             proj_npz = bundle_dir / "audio_projector.npz"
+            head_npz = bundle_dir / "ctrl_head.npz"
+            init_state = bundle_dir / "ctrl_init_state.pth"
             if enc_onnx.exists() and fe_npz.exists() and proj_npz.exists():
                 audio_frontend = OnnxSenseVoiceAudioFrontend(enc_onnx, fe_npz, proj_npz)
+                if head_npz.exists():
+                    ctrl_head = NumpyControlHead.from_npz(head_npz)
+                if init_state.exists():
+                    ctrl_init_state_pth = str(init_state)
                 logger.info(
-                    "[%s] Loaded Phase 2 L2 audio frontend from %s (mode=%s, ctc_asr=%s)",
+                    "[%s] Loaded Phase 2 L2 frontend from %s (mode=%s, ctc_asr=%s, plugin_head=%s, state_tuning=%s)",
                     self.session_id,
                     bundle_dir,
                     config.duplex.phase2_mode,
                     audio_frontend.has_ctc_asr,
+                    ctrl_head is not None,
+                    ctrl_init_state_pth is not None,
                 )
             else:
                 logger.warning(
@@ -248,6 +259,8 @@ class WebRTCSession:
             audio_sink=self._out_track,
             emit_event=self._send_telemetry,
             audio_frontend=audio_frontend,
+            ctrl_head=ctrl_head,
+            ctrl_init_state_pth=ctrl_init_state_pth,
         )
 
         self._pc.addTrack(self._out_track)

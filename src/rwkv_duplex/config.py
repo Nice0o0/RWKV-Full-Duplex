@@ -66,9 +66,9 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
     return merged
 
 
-def resolve_path(path_str: str, base_dir: Path | None = None) -> Path:
+def resolve_path(path_str: str | Path, base_dir: Path | None = None) -> Path:
     """Expand env vars / `~` and resolve relative paths against the repository root."""
-    cleaned = expand_env_vars(path_str)
+    cleaned = expand_env_vars(os.fspath(path_str))
     p = Path(cleaned)
     if p.is_absolute():
         return p

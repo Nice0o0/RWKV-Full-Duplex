@@ -12,7 +12,8 @@ Usage:
   # 3. Interactive wizard (asks for paths with auto-detected defaults & writes local override):
   python scripts/setup.py
 
-  # 4. Download pre-trained Phase 2 L2 weights + local_bundle directly from HuggingFace:
+  # 4. Download pre-trained Phase 2 L2 weights or 44MB Hot-Pluggable Plugin from HuggingFace:
+  python scripts/setup.py --config configs/phase2_plugin.yaml --download-l2 --l2-variant plugin
   python scripts/setup.py --config configs/phase2_l2.yaml --download-l2
   python scripts/setup.py --config configs/phase2_l2.yaml --download-l2 --l2-variant lora
 
@@ -33,18 +34,28 @@ from typing import Any
 import yaml
 
 DEFAULT_HF_L2_REPO = "Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex"
-L2_BUNDLE_FILES = [
-    "summary.json",
-    "local_bundle/audio_projector.npz",
+L2_SENSEVOICE_FILES = [
     "local_bundle/sensevoice_frontend.npz",
     "local_bundle/sensevoice_encoder.onnx",
     "local_bundle/sensevoice_ctc.npz",
 ]
+L2_BUNDLE_FILES = [
+    "summary.json",
+    "local_bundle/audio_projector.npz",
+] + L2_SENSEVOICE_FILES
+L2_PLUGIN_FILES = [
+    "plugin_v1/summary.json",
+    "plugin_v1/audio_projector.npz",
+    "plugin_v1/ctrl_head.npz",
+    "plugin_v1/ctrl_init_state.pth",
+] + L2_SENSEVOICE_FILES
 
 
 def get_l2_download_files(variant: str = "w8a16") -> list[str]:
     """Return exact HuggingFace repo relative paths for each L2 download variant."""
     v = variant.strip().lower()
+    if v == "plugin":
+        return list(L2_PLUGIN_FILES)
     if v == "w8a16":
         return ["rwkv7-g1n-2.9b-l2-w8a16.rwkvq"] + L2_BUNDLE_FILES
     if v == "lora":
@@ -57,8 +68,14 @@ def get_l2_download_files(variant: str = "w8a16") -> list[str]:
             "rwkv7_l2_duplex_merged.pth",
             "l2_delta.npz",
             "audio_projector.pt",
-        ] + L2_BUNDLE_FILES
-    raise ValueError(f"Unknown --l2-variant: {variant!r} (expected w8a16|lora|fp16|all)")
+        ] + L2_BUNDLE_FILES + [
+            "plugin_v1/summary.json",
+            "plugin_v1/audio_projector.npz",
+            "plugin_v1/audio_projector.pt",
+            "plugin_v1/ctrl_head.npz",
+            "plugin_v1/ctrl_init_state.pth",
+        ]
+    raise ValueError(f"Unknown --l2-variant: {variant!r} (expected plugin|w8a16|lora|fp16|all)")
 
 
 def _download_hf_file(repo_id: str, rel_path: str, dst: Path, endpoint: str = "") -> None:
@@ -121,7 +138,17 @@ def download_l2_weights(
     files = get_l2_download_files(variant)
     print(f"[setup] Downloading Phase 2 L2 weights ({variant}) from {repo_id} -> {target_dir}")
     for rel in files:
-        _download_hf_file(repo_id, rel, target_dir / rel, endpoint=endpoint)
+        if variant.strip().lower() == "plugin":
+            # Stage all 6 runtime files directly into <target_dir>/local_bundle/ for phase2_plugin.yaml
+            if rel == "plugin_v1/summary.json":
+                dst = target_dir / "summary.json"
+            elif rel.startswith("plugin_v1/"):
+                dst = target_dir / "local_bundle" / Path(rel).name
+            else:
+                dst = target_dir / rel
+        else:
+            dst = target_dir / rel
+        _download_hf_file(repo_id, rel, dst, endpoint=endpoint)
     print(f"[setup] Completed Phase 2 L2 download ({variant}) into {target_dir}")
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -175,6 +202,9 @@ def run_check(config_path: str) -> bool:
         fe_ok = (bundle / "sensevoice_frontend.npz").exists()
         proj_ok = (bundle / "audio_projector.npz").exists()
         ctc_ok = (bundle / "sensevoice_ctc.npz").exists()
+        head_ok = (bundle / "ctrl_head.npz").exists()
+        state_ok = (bundle / "ctrl_init_state.pth").exists()
+        is_plugin_profile = "plugin" in str(config_path).lower()
         rows.extend(
             [
                 (enc_ok, True, "L2 SenseVoice Encoder ONNX", str(bundle / "sensevoice_encoder.onnx")),
@@ -186,6 +216,8 @@ def run_check(config_path: str) -> bool:
                     "L2 SenseVoice CTC ASR Head",
                     str(bundle / "sensevoice_ctc.npz"),
                 ),
+                (head_ok, is_plugin_profile, "L2-Plugin Control Head (15KB)", str(bundle / "ctrl_head.npz")),
+                (state_ok, is_plugin_profile, "L2-Plugin State Tuning (10MB)", str(bundle / "ctrl_init_state.pth")),
             ]
         )
 
@@ -266,9 +298,9 @@ def main() -> None:
     parser.add_argument(
         "--l2-variant",
         type=str,
-        default="w8a16",
-        choices=["w8a16", "lora", "fp16", "all"],
-        help="Which L2 package to download: w8a16 (~3.3GB, default), lora (~378MB), fp16 (~5.9GB), or all",
+        default="auto",
+        choices=["auto", "plugin", "w8a16", "lora", "fp16", "all"],
+        help="Which L2 package to download: plugin (~284MB incl. SenseVoice; 44MB plugin itself for any official 2.9B), w8a16 (~3.3GB), lora (~378MB), fp16 (~5.9GB), all, or auto (infers from --config)",
     )
     parser.add_argument("--hf-repo", type=str, default=DEFAULT_HF_L2_REPO, help="HuggingFace model repo ID")
     parser.add_argument("--hf-endpoint", type=str, default="", help="Optional HF mirror URL (e.g. https://hf-mirror.com)")
@@ -282,10 +314,13 @@ def main() -> None:
     shared_local = REPO_ROOT / "configs" / "local.yaml"
 
     if args.download_l2:
-        l2_dir = REPO_ROOT / "checkpoints" / "g1n-2.9b-l2"
+        variant = args.l2_variant
+        if variant == "auto":
+            variant = "plugin" if "plugin" in str(args.config).lower() else "w8a16"
+        l2_dir = REPO_ROOT / "checkpoints" / ("g1n-2.9b-l2-plugin" if variant == "plugin" else "g1n-2.9b-l2")
         download_l2_weights(
             l2_dir,
-            variant=args.l2_variant,
+            variant=variant,
             repo_id=args.hf_repo,
             endpoint=args.hf_endpoint,
         )

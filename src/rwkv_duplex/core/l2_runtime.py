@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -37,8 +38,46 @@ class L2SliceDecision:
     rwkv_step_ms: float
 
 
+class NumpyControlHead:
+    """15 KB pure-NumPy 3-way control classifier `Linear(C -> 3)` over post-ln_out hidden state.
+
+    Class index order strictly matches `Phase2ControlTokenArbitrator`:
+      0 = <|incomplete|>, 1 = <|ignore|>, 2 = <|response|>.
+    """
+
+    def __init__(self, weight: np.ndarray, bias: np.ndarray) -> None:
+        w = np.asarray(weight, dtype=np.float32)
+        b = np.asarray(bias, dtype=np.float32).reshape(-1)
+        if w.ndim != 2 or w.shape[0] != 3 or b.shape != (3,):
+            raise ValueError(f"Expected ctrl_head weight [3, C] & bias [3], got {w.shape}, {b.shape}")
+        self._w_t = np.ascontiguousarray(w.T)  # [C, 3]
+        self._b = b
+
+    @property
+    def hidden_size(self) -> int:
+        return int(self._w_t.shape[0])
+
+    @classmethod
+    def from_npz(cls, npz_path: str | Path) -> "NumpyControlHead":
+        d = np.load(str(npz_path), allow_pickle=False)
+        return cls(weight=d["weight"], bias=d["bias"])
+
+    def predict(self, hidden_f32: np.ndarray) -> np.ndarray:
+        """Compute 3-class logits `[incomplete, ignore, response]` from `[C]` hidden vector."""
+        h = np.asarray(hidden_f32, dtype=np.float32).reshape(-1)
+        return (h @ self._w_t + self._b).astype(np.float32)
+
+
 class L2TimeSliceEngine:
-    """Native L2 single-backbone full-duplex engine over `RWKVBackend`."""
+    """Native L2 single-backbone full-duplex engine over `RWKVBackend`.
+
+    Supports both:
+      1. Hot-pluggable Plugin Mode (`ctrl_head != None`): runs directly on ANY unmodified
+         official RWKV-7 `.rwkvq` backbone using `forward_embeds_hidden_f16` + 15 KB
+         `NumpyControlHead` + optional `ctrl_init_state` (State Tuning).
+      2. Vocabulary Control Mode (`ctrl_head == None`): uses merged L2 weights with control
+         tokens `65530..65535` (`<|a_start|>`, `<|a_end|>`, `<|incomplete|>`, `<|ignore|>`, `<|response|>`).
+    """
 
     def __init__(
         self,
@@ -49,6 +88,8 @@ class L2TimeSliceEngine:
         response_threshold: float = 0.45,
         max_tokens_per_slice: int = 8,
         interrupt_prob_threshold: float = 0.35,
+        ctrl_head: NumpyControlHead | None = None,
+        ctrl_init_state: Any | None = None,
     ) -> None:
         self._backend = backend
         self._frontend = frontend
@@ -62,6 +103,8 @@ class L2TimeSliceEngine:
         )
         self._max_tokens_per_slice = max_tokens_per_slice
         self._interrupt_prob_threshold = float(interrupt_prob_threshold)
+        self._ctrl_head = ctrl_head
+        self._ctrl_init_state = ctrl_init_state
         self._arbitrator = Phase2ControlTokenArbitrator(
             incomplete_id=int(ControlTokenId.INCOMPLETE),
             ignore_id=int(ControlTokenId.IGNORE),
@@ -69,7 +112,7 @@ class L2TimeSliceEngine:
             response_threshold=response_threshold,
         )
 
-        # Pre-cache raw (pre-ln0) boundary embeddings for <|a_start|> and <|a_end|>
+        # Pre-cache raw (pre-ln0) boundary embeddings for <|a_start|> and <|a_end|> (vocab mode)
         bounds = self._backend.lookup_raw_embeds_f16(
             [int(ControlTokenId.AUDIO_START), int(ControlTokenId.AUDIO_END)]
         )
@@ -81,12 +124,18 @@ class L2TimeSliceEngine:
         self._pending_utf8_ids: list[int] = []
 
     @property
+    def uses_plugin_head(self) -> bool:
+        return self._ctrl_head is not None
+
+    @property
     def assistant_speaking(self) -> bool:
         return self._assistant_speaking
 
     def reset(self, state: Any) -> None:
         self._frontend.reset()
         self._backend.reset_state(state)
+        if self._ctrl_init_state is not None:
+            self._backend.copy_state_d2d(self._ctrl_init_state, state)
         self._slice_index = 0
         self._assistant_speaking = False
         self._pending_utf8_ids.clear()
@@ -246,13 +295,20 @@ class L2TimeSliceEngine:
         fe_ms = (time.perf_counter() - t_fe0) * 1000.0
 
         t_rw0 = time.perf_counter()
-        slice_embeds = np.concatenate(
-            [self._a_start_emb, audio_embeds, self._a_end_emb], axis=0
-        )  # [5, C] FP16
-        self._backend.forward_embeds_f16(state, slice_embeds, apply_ln0=True)
+        if self._ctrl_head is not None:
+            # Hot-pluggable Plugin Mode: only 3 audio embeddings -> post-ln_out hidden [C] -> 15 KB Linear(C->3)
+            hidden_f32 = self._backend.forward_embeds_hidden_f16(
+                state, audio_embeds, apply_ln0=True
+            )
+            ctrl_logits = self._ctrl_head.predict(hidden_f32)
+        else:
+            slice_embeds = np.concatenate(
+                [self._a_start_emb, audio_embeds, self._a_end_emb], axis=0
+            )  # [5, C] FP16
+            self._backend.forward_embeds_f16(state, slice_embeds, apply_ln0=True)
+            ctrl_ids = self._arbitrator.control_token_ids
+            ctrl_logits = self._backend.get_token_logits_f32(state, ctrl_ids)
 
-        ctrl_ids = self._arbitrator.control_token_ids
-        ctrl_logits = self._backend.get_token_logits_f32(state, ctrl_ids)
         shifted = ctrl_logits.astype(np.float64) - np.max(ctrl_logits)
         probs = np.exp(shifted)
         probs /= np.sum(probs)
@@ -276,7 +332,8 @@ class L2TimeSliceEngine:
                 ControlToken.RESPONSE: ControlTokenId.RESPONSE,
             }[ctrl_tok]
         )
-        self._backend.forward_decode(state, ctrl_id)
+        if self._ctrl_head is None:
+            self._backend.forward_decode(state, ctrl_id)
         rw_ms = (time.perf_counter() - t_rw0) * 1000.0
 
         interrupted = bool(assistant_speaking and ctrl_tok == ControlToken.INCOMPLETE)

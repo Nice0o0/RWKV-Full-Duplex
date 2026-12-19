@@ -2,80 +2,96 @@
 
 [简体中文](README.md) | [English](README_EN.md)
 
-基于 **RWKV-7 ("Goose")** 与 **[RWKV-Infer4CUDA](https://github.com/Nice0o0/RWKV-Infer4CUDA)** 的单卡消费级 GPU 实时全双工语音交互系统（**零 PyTorch 本地推理** + 浏览器 WebRTC 原生 AEC + **Phase 2 L2 原生控制脑 & L2-Hybrid 融合架构**）。
+基于 **RWKV-7 ("Goose")** 与 **[RWKV-Infer4CUDA](https://github.com/Nice0o0/RWKV-Infer4CUDA)** 的单卡消费级 GPU 实时全双工语音交互系统（**零 PyTorch 本地推理** + 浏览器 WebRTC 原生 AEC + **44 MB 热插拔 L2 控制插件 / L2-Hybrid 双状态融合** + **SenseVoice 四头富感知情绪/事件/语种路由**）。
 
-> **预训练权重已开源至 HuggingFace**：🤗 **[Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex](https://huggingface.co/Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex)**（含 W8A16 `.rwkvq`、无损 BF16 `.pth`、独立 LoRA `l2_delta.npz` 及完整 `local_bundle/` 零 PyTorch 音频前端）。
+> **预训练权重与 44 MB 热插拔插件已开源至 HuggingFace**：🤗 **[Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex](https://huggingface.co/Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex)**  
+> 包含全新 **`plugin_v1/`（仅 44 MB，直接热插拔到任意官方原版 RWKV-7 2.9B `.rwkvq`，0 底座改动、0 文本智力损失）**，以及合并版 W8A16 `.rwkvq`、BF16 `.pth`、独立 LoRA `l2_delta.npz` 与完整零 PyTorch `local_bundle/` 音频前端。
 
 ---
 
 ## 核心特性
 
-- **原生 C++/CUDA 推理桥接（`native/rwkv_duplex_bridge.dll`）**
-  - 通过 C ABI 直连 `RWKV-Infer4CUDA` 的 `rwkv::backend`，原生支持 **W8A16 `.rwkvq`** 量化权重（RWKV-7 2.9B 权重仅占 **2.92 GB VRAM**）、`RWKV_CUDA_GRAPH=1`、State Tuning `.pth` 加载与 Phase 2 连续音频 Embedding 输入（`forward_embeds_f16` / `lookup_raw_embeds_f16`）。
-  - 本地推理端 **零 PyTorch 依赖**，单卡 RTX 5070 Ti Laptop GPU（12 GB VRAM）实测整卡显存仅 **~5.3 GB**。
-- **Phase 2 L2 原生 360ms 时间片控制脑 + L2-Hybrid 双状态融合**
-  - 在真实双声道中文全双工数据集 **SmoothConv（40h 双视角）** 上完成三阶段微调（Stage 2.1 投影层对齐 → Stage 2.2 LoRA `r=32` 全双工控制与回复 → Stage 2.3 `L_PID` 静音稳定正则）。
-  - **L2-Hybrid 双状态架构（默认推荐）**：在同一份 2.9B W8A16 权重上仅额外开辟 **10.81 MB** 的独立控制状态 `_l2_ctrl_state` 负责 360ms 原生听/停/抢话/附和仲裁；复用本地已加载的 `SenseVoiceSmall` ONNX 编码器 + **25.3 MB 纯 NumPy CTC 线性头**实现离线中文/英文实时转写（CPU 70–145 ms，0 MB 额外显存），同时由主状态 `_state` 释放完整的 2.9B 通用中文智力。
-  - 同时保留 `phase2_mode: "pure_l2"` 开关，随时切换纯端到端音频直通模式，便于后续接入更大规模音频-语义预对齐权重。
+- **全新 · 44 MB 热插拔 L2 控制插件（`[L2-Plugin]`，推荐默认）**
+  - **100% 冻结官方 RWKV-7 2.9B 底座**（零 LoRA、零词表改动、零 `.pth` 合并、零上游 `RWKV-Infer4CUDA` 代码修改），仅通过外挂 **`44.06 MB`** 轻量插件即可为任意官方 RWKV-7 2.9B 赋予原生全双工轮次/打断控制能力：
+    1. `audio_projector.npz`（`34.04 MB`）：因果卷积 + SenseVoice `[emo_vec, event_vec]` `1024d` 情绪/事件隐向量残差融合；
+    2. `ctrl_init_state.pth`（`10.01 MB` BF16）：**RWKV-7 State Tuning** 初始隐状态（实测消融带来 **`+12.9%`** 真实盲测绝对提升，`FLA` ↔ `RWKV-Infer4CUDA` 数值一致性 **`cos = 0.99994`**）；
+    3. `ctrl_head.npz`（**`15 KB`**）：直接读取 post-`ln_out` 隐状态（`d_hidden_out`）输出 3 路控制 logits，GPU 单切片步耗降至 **`8.83 ms`**（提速近 2×）。
+  - **跨版本零样本热插拔验证**：在 `G1n` 上训练的 44 MB 插件直接挂接到从未见过的官方旧版 **`g1m-2.9b-w8a16.rwkvq`** 上，盲测精度 **`77.1% / 63.6%` 完全零掉点**，未来升级 `G1o / G1p` 官方底座无需重训！
+- **全新 · SenseVoice 四头富感知（零额外推理耗时）**
+  - 单次本地 `SenseVoiceSmall` ONNX + CTC 前向零成本同步提取 `[lang, emotion, event, itn]` 四个富信息头：
+    - **非人声防误打断护盾**：自动过滤咳嗽 `<|Cough|>`、打喷嚏 `<|Sneeze|>`、叹气 `<|Breath|>`、背景音乐 `<|BGM|>`、掌声 `<|Applause|>` 与纯笑声 `<|Laughter|>`；
+    - **无感共情提示注入**：非中性情绪与事件（如 `[情绪:生气]`、`[情绪:开心]`、`[笑声]`、`[哭泣]`）仅注入 RWKV-7 隐藏状态引导共情回复，前端对话气泡保持干净原文；
+    - **多语种自动音色切换**：根据 `lang` 头自动在中文 / 英文 / 粤语 / 日语 / 韩语 `Edge-TTS` 音色间无缝切换。
+- **原生 C++/CUDA 推理桥接（`native/rwkv_duplex_bridge.dll` / `.so`）**
+  - 通过 C ABI 直连 `RWKV-Infer4CUDA`（上游仓库 **0 行修改**），原生支持 **W8A16 `.rwkvq`**（2.9B 权重仅占 **2.92 GB VRAM**）、`RWKV_CUDA_GRAPH=1`、State Tuning `.pth` 加载与 `forward_embeds_hidden_f16` 隐状态导出。
+  - 本地推理端 **零 PyTorch 依赖**，单卡 RTX 5070 Ti Laptop GPU（12 GB VRAM）整卡显存仅 **~5.3 GB**。
 - **Zero-VRAM Pinned CPU RAM State Ring Buffer & 播放时间轴精准回滚**
-  - 利用 CUDA `cudaHostAlloc` 页锁定内存与非阻塞 Copy Stream 保存 64 槽位完整 RWKV-7 状态快照（`10.81 MB/slot`，显存零额外占用），Capture **0.82 ms** / Restore **0.89–1.06 ms**，逐比特无损（`max_abs_diff == 0.0`）。
-  - 快照绑定 TTS 播放时间轴（PTS）与浏览器上报 `client_played_ms`，打断时原子回滚至“用户实际听达的最后一字”。
+  - `cudaHostAlloc` 页锁定内存保存 64 槽位完整 RWKV-7 状态快照（`10.81 MB/slot`，显存零额外占用），Capture **0.82 ms** / Restore **0.89–1.06 ms**，逐比特无损（`max_abs_diff == 0.0`），打断时原子回滚至“用户实际听达的最后一字”。
 - **双重 PID 静音状态保护（工程冻结门控 + 训练侧 `L_PID` 正则）**
-  - 工程侧 `PIDSilenceGate` 在静音期冻结 `S_t = S_{t-1}` 并保留 160 ms Pre-roll 防止吞首字；训练侧引入 `L_PID` 恒等映射约束，实测连续注入 **60 切片（21.6 秒）** 静音后随机验证码依然 **100% 精准召回**。
+  - 工程侧 `PIDSilenceGate` 在静音期冻结 `S_t = S_{t-1}` 并保留 160 ms Pre-roll；训练侧 `L_PID` 正则确保连续 **21.6 秒（60 切片）** 静音后随机验证码依然 **100% 精准召回**。
 - **浏览器 WebRTC 实时调试控制台**
   - 强制开启浏览器原生 AEC/NS/AGC，内置 FSM 状态机、PID 冻结开关、近场抗旁人门限滑块、Committed / Speculative / Rolled-Back 三态字幕、一键附和/打断测试与实时延迟/显存遥测。
 
 ---
 
-## 三种运行模式对比
+## 四种运行模式对比
 
-| 模式 | 配置方式 | 感知与仲裁方式 | 回复生成 | 适用场景 |
+| 模式 | 配置方式 | 底座要求 | 感知与仲裁方式 | 适用场景 |
 | :--- | :--- | :--- | :--- | :--- |
-| **Phase 2 L2-Hybrid**（推荐） | `configs/phase2_l2.yaml` (`phase2_mode: "hybrid"`) | L2 原生 360ms 控制头（`_l2_ctrl_state`）+ 本地离线 `SenseVoiceSmall` CTC 转写 | 同模型 2.9B 主对话状态 + `StateRingBuffer` 精准回滚 | 开箱即用：兼具 L2 原生轮次/打断控制、实时用户字幕与完整 2.9B 智能长答 |
-| **Phase 2 L2-Pure** | `configs/phase2_l2.yaml` (`phase2_mode: "pure_l2"`) | 360ms 原始音频 → SenseVoice ONNX + NumPy Projector → RWKV-7 单流直通 | 直接由音频嵌入流生成控制 Token 与文本（零 ASR） | 纯端到端 L2 研究验证与大规模音频-语义对齐训练验收 |
-| **Phase 1 工程基座** | `configs/default.yaml` (`phase: 1`) | Silero VAD + 流式 Zipformer / 浏览器 ASR + 轻量仲裁器 | RWKV-7 2.9B + `StateRingBuffer` 回滚 | 无 L2 权重时的轻量基线部署 |
+| **Phase 2 L2-Plugin**（强烈推荐） | `configs/phase2_plugin.yaml` | **任意官方原版 RWKV-7 2.9B `.rwkvq`**（0 修改） | 44 MB 热插拔插件（富上下文 Projector + 10 MB State Tuning + 15 KB `ctrl_head`，`8.83 ms`）+ 本地 SenseVoice CTC 四头富感知 | **首选生产模式**：0 智力损失、跨版本热插拔、情绪/防咳嗽护盾、完整 2.9B 对话能力 |
+| **Phase 2 L2-Hybrid** | `configs/phase2_l2.yaml` (`phase2_mode: "hybrid"`) | LoRA 合并版 L2 2.9B `.rwkvq` | L2 词表控制头（`_l2_ctrl_state`）+ 本地离线 `SenseVoiceSmall` CTC 转写 | 已下载合并版 L2 权重时的双状态融合模式 |
+| **Phase 2 L2-Pure** | `configs/phase2_l2.yaml` (`phase2_mode: "pure_l2"`) | LoRA 合并版 L2 2.9B `.rwkvq` | 360ms 原始音频 → SenseVoice ONNX + Projector → RWKV-7 单流直通（零 ASR） | 纯端到端 L2 研究验证与大规模音频-语义对齐验收 |
+| **Phase 1 工程基座** | `configs/default.yaml` (`phase: 1`) | 任意官方 RWKV-7 1.5B / 2.9B | Silero VAD + 流式 Zipformer / 浏览器 ASR + 轻量仲裁器 | 无 Phase 2 音频包时的轻量基线部署 |
 
-### L2-Hybrid 实时数据流
+### L2-Plugin 热插拔实时数据流
 
 ```mermaid
 flowchart LR
     Mic["浏览器 WebRTC 麦克风 (AEC 16kHz)"] --> VAD["Silero VAD + 近场门控 + PID Gate"]
-    VAD -->|"360ms 切片 (含 160ms Pre-roll)"| SV["SenseVoiceSmall ONNX (CPU INT8)"]
-    SV -->|"512d 特征 → NumPy CausalProjector"| Ctrl["RWKV-7 控制状态 _l2_ctrl_state (10.8MB)"]
-    Ctrl -->|"<|incomplete|> / <|ignore|> / <|response|>"| Orch["DuplexOrchestrator 全双工编排器"]
-    SV -->|"4-Prompt + 25MB NumPy CTC 头"| ASR["本地离线中文/英文实时字幕 (70-145ms)"]
-    ASR --> Orch
-    Orch -->|"主对话状态 _state (同份 2.9B W8A16)"| Chat["RWKV-7 2.9B 流式生成 + StateRingBuffer (0.8ms DMA)"]
-    Chat -->|"短句流式切分"| TTS["Kokoro / Edge-TTS → WebRTC 48kHz 播放"]
-    Ctrl -.->|"说话中实质抢话 → 毫秒级回滚"| Chat
+    VAD -->|"360ms 切片 (1.80s 左窗口)"| SV["SenseVoiceSmall ONNX (CPU INT8)"]
+    SV -->|"6x512 声学帧 + [emo, event] 1024d"| Proj["NumPy CausalProjector (34MB) -> 3x2560"]
+    Proj -->|"3 步 forward_embeds_hidden_f16 (8.8ms)"| Ctrl["冻结官方 2.9B + 10MB State Tuning (_l2_ctrl_state)"]
+    Ctrl -->|"post-ln_out -> 15KB ctrl_head"| Orch["DuplexOrchestrator 全双工编排器"]
+    SV -->|"4-Prompt + 25MB NumPy CTC"| Rich["字幕 + 语种 + 情绪/事件护盾 (70-145ms)"]
+    Rich --> Orch
+    Orch -->|"同份官方 2.9B 主对话状态 _state (0% 智力损失)"| Chat["RWKV-7 2.9B 流式生成 + StateRingBuffer (0.8ms DMA)"]
+    Chat -->|"多语种音色路由"| TTS["Kokoro / Edge-TTS (ZH/EN/JA/KO/YUE) -> WebRTC 48kHz"]
+    Ctrl -.->|"实质抢话 -> 1ms 精准回滚"| Chat
 ```
 
 ---
 
 ## 实测基准（RTX 5070 Ti Laptop 12 GB + Colab L4 训练）
 
-### 1. Phase 2 L2 三阶段训练进展（Colab L4, SmoothConv 39.32h 双视角）
+### 1. 热插拔 L2-Plugin 盲测 & 跨版本零样本迁移（`unseen_test_clip.wav`，零 PyTorch）
+
+训练：Colab L4 单阶段冻结 2.9B 底座，450 条 SmoothConv 双声道对话（双视角 `35.6h` / `340,524` 切片，`1200` 步，`~6.98 CU`）。
+
+| 评测组合（全部为官方原版底座，0 改动） | Overall Acc | Macro-F1 | `incomplete` (说话/打断) | `ignore` (静音/附和过滤) | GPU 单切片步耗 | 文本智力损失 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **官方 `g1n-2.9b-w8a16.rwkvq` + 44MB 插件（含 State Tuning）** | **77.1%** | **63.6%** | **R 90.9% / F1 84.9%** | **R 89.9% / F1 86.4%** | **`8.83 ms`** | **0.00%** |
+| 消融：同一插件 **关闭 State Tuning（零初始状态）** | 64.2% | 59.2% | — | — | `8.83 ms` | 0.00% |
+| **零样本跨版本热插拔**：官方旧版 **`g1m-2.9b-w8a16.rwkvq`** + 同一 44MB 插件 | **77.1%** | **63.6%** | **R 90.9% / F1 84.9%** | **R 89.9% / F1 86.4%** | **`8.93 ms`** | **0.00%** |
+
+> 端到端数值对齐验证：Colab BF16 `FLA` 与本地 RTX 5070 Ti W8A16 `RWKV-Infer4CUDA` 加载 `ctrl_init_state.pth` 后的隐状态余弦相似度达 **`0.99988 – 0.99994`**，多轮实时通话与 `1.4 ms` 抢话回滚全部一次通过。
+
+### 2. 三阶段 LoRA L2 合并版基线（Colab L4, SmoothConv 39.32h 双视角）
 
 | 阶段 / 版本 | 训练数据 | Val CE Loss | `<\|incomplete\|>` | `<\|ignore\|>` | `<\|response\|>` | `<\|interrupted\|>` | 3 分类总准确率 |
 | :--- | :--- |---:|---:|---:|---:|---:|---:|
-| v1 快速验证（100 clips） | 8.0h（729 窗口） | 2.0125 | 91.1% | 82.0% | 67.2% | 70.7% | 83.6% |
-| Full Stage 2.1（冻结主干 300 步） | 39.32h（3,435 窗口） | 2.3048 | 92.5% | 88.0% | 50.9% | 86.7% | 86.1% |
+| Full Stage 2.1（冻结主干 300 步） | 39.32h | 2.3048 | 92.5% | 88.0% | 50.9% | 86.7% | 86.1% |
 | Full Stage 2.2（LoRA `r=32`, 600 步） | 39.32h | 1.6078 | 96.8% | 89.5% | 67.9% | 88.0% | 90.4% |
 | **Full Stage 2.3（+ `L_PID`, 300 步）** | 39.32h | **1.5580** | **96.7%** | **88.9%** | **70.1%** | **82.7%** | **90.3%** |
 
-### 2. 本地 RTX 5070 Ti（12 GB, `sm_120`）端到端量化实测（零 PyTorch）
-
-模型：`rwkv7-g1n-2.9b-l2-w8a16.rwkvq`（2.99 GB） + INT8 `sensevoice_encoder.onnx`（214 MB）+ `audio_projector.npz`（32 MB）+ `sensevoice_ctc.npz`（25 MB）
+### 3. 本地 RTX 5070 Ti（12 GB, `sm_120`）通用系统性能指标（零 PyTorch）
 
 | 测试维度 | 实测指标 | 说明 |
 | :--- | :--- | :--- |
-| **模型权重显存 / 整卡占用** | **2,924 MiB 权重 / ~5.32 GB 整卡** | 含 GPU Emb（320 MiB）与 10.8 MB/slot 状态 |
-| **单 360ms 时间片总延迟** | **100.2 – 102.8 ms**（预算 360 ms） | CPU INT8 SenseVoice `~84 ms` + GPU RWKV 步进 `15.0 – 19.1 ms`（**3.5× 实时余量**） |
-| **未见双声道对话 3 分类准确率（量化后端）** | **85.4%**（205 / 240 切片） | `<\|incomplete\|> 99.0%`、`<\|ignore\|> 78.8%`、`<\|response\|> 69.0%` |
-| **本地 SenseVoice CTC 离线转写耗时** | **70 – 145 ms（CPU）** | 复用同一 ONNX 编码器，0 MB 额外 VRAM，自带标点与 ITN |
-| **L2-Hybrid 真实语音多轮 TTFA** | **80.7 – 89.2 ms** | 2s 静音（关闭门控）0 误触发，多轮指代问答流畅 |
+| **模型权重显存 / 整卡占用** | **2,924 MiB 权重 / ~5.3 GB 整卡** | 含 GPU Emb（320 MiB）与 10.8 MB/slot 状态 |
+| **单 360ms 时间片总延迟** | **101.0 ms（L2-Plugin）/ 100–103 ms（L2-Hybrid）** | CPU INT8 SenseVoice `~92 ms` + GPU **`8.83 ms`**（**3.5× 实时余量**） |
+| **本地 SenseVoice 四头富感知 + CTC** | **70 – 145 ms（CPU）** | 同步产出字幕 + 语种 + 情绪 + 声学事件，0 MB 额外 VRAM |
 | **State Ring Buffer Capture / Restore** | **0.82 ms / 0.89–1.06 ms** | 64 槽位 Pinned CPU RAM，回滚 logits 差值严格 `0.0` |
-| **`L_PID` 长静音记忆保持** | **10.8s & 21.6s 静音均 100% 召回 `936418`** | 通用算术 / 知识问答 / Python 编码无灾难性遗忘 |
+| **`L_PID` 长静音记忆保持** | **10.8s & 21.6s 静音均 100% 召回 `936418`** | `L2-Plugin` 底座完全冻结，文本智力零退化 |
 
 ---
 
@@ -86,36 +102,38 @@ RWKV-Full-Duplex/
 ├── assets/
 │   └── rwkv_vocab_v20230424.txt      # 内置 RWKV World 词表（开箱即用）
 ├── configs/
+│   ├── phase2_plugin.yaml            # ★ Phase 2 44MB 热插拔插件便携配置（推荐，适配任意官方 2.9B）
+│   ├── phase2_l2.yaml                # Phase 2 LoRA 合并版 L2-Hybrid / L2-Pure 便携配置
 │   ├── default.yaml                  # Phase 1 通用便携配置（支持 ${ENV:-default}）
-│   ├── phase2_l2.yaml                # Phase 2 L2-Hybrid / L2-Pure 通用便携配置
 │   └── local.example.yaml            # 本机私有路径覆盖模板（复制为 local.yaml，gitignored）
 ├── docs/
-│   ├── ARCHITECTURE.md / _EN.md      # 系统架构设计、双阶段协议与真卡实测基线（中/英）
-│   └── PHASE2_L2_GUIDE.md / _EN.md   # Phase 2 L2 云端训练、零 PyTorch 合并量化与本地部署手册（中/英）
-├── native/                           # 链接 RWKV-Infer4CUDA 的 C++/CUDA 动态库
+│   ├── ARCHITECTURE.md / _EN.md      # 系统架构设计、富感知护盾、热插拔插件原理与真卡基线（中/英）
+│   └── PHASE2_L2_GUIDE.md / _EN.md   # 热插拔插件训练 / LoRA 三阶段微调 / 量化与本地部署手册（中/英）
+├── native/                           # 链接 RWKV-Infer4CUDA 的 C++/CUDA 动态库（上游 0 修改）
 │   ├── CMakeLists.txt
-│   ├── rwkv_duplex_bridge.h
+│   ├── rwkv_duplex_bridge.h          # 暴露 forward_embeds_hidden_host_f16 / load_state_pth 等 C ABI
 │   └── rwkv_duplex_bridge.cpp
 ├── scripts/
-│   ├── setup.py                      # 跨平台配置向导、环境体检（--check）与模型一键拉取
-│   ├── run_server.ps1                # Windows 一键启动脚本（支持 -Config / -Model / -Mock）
-│   ├── run_server.sh                 # Linux 一键启动脚本
+│   ├── setup.py                      # 跨平台配置向导、环境体检（--check）与 HF 一键拉取（支持 plugin/w8a16/lora/fp16）
+│   ├── run_server.ps1 / run_server.sh# Windows / Linux 一键启动脚本
+│   ├── colab_l2_plugin_job.py        # ★ Colab L4 单阶段 44MB 热插拔插件训练脚本（State Tuning + 富上下文）
+│   ├── eval_l2_plugin_local.py       # ★ 本地 RTX GPU 插件盲测、State Tuning 消融与跨版本热插拔评测
+│   ├── colab_l2_job.py               # Colab L4/A100 三阶段 LoRA L2 训练脚本
+│   ├── merge_l2_delta_to_pth.py      # 零 PyTorch Memmap 合并 LoRA Delta 至 BlinkDL .pth
 │   ├── extract_sensevoice_ctc.py     # HTTP Range 零 PyTorch 提取 SenseVoiceSmall 25MB CTC 头
 │   ├── download_speech_models.py     # 可选下载 Silero VAD / Sherpa Zipformer / Kokoro TTS
-│   ├── colab_l2_job.py               # Colab L4/A100 端到端 L2 特征提取 + 三阶段训练 + 导出
-│   ├── merge_l2_delta_to_pth.py      # 零 PyTorch Memmap 合并 LoRA Delta 至 BlinkDL .pth
-│   ├── test_l2_local_gpu.py          # 本地 RTX GPU 360ms 延迟与 L_PID 静音召回基准
-│   ├── eval_l2_local_gt.py           # 未见双声道 Ground-Truth 控制准确率与智力保持评测
+│   ├── test_l2_local_gpu.py          # 本地 GPU 360ms 延迟与 L_PID 静音召回基准
+│   ├── eval_l2_local_gt.py           # LoRA 合并版未见双声道 Ground-Truth 控制准确率评测
 │   └── test_hybrid_l2_e2e.py         # L2-Hybrid 真实语音多轮对话端到端验证
 ├── src/rwkv_duplex/
-│   ├── config.py                     # Pydantic 配置模型
-│   ├── core/                         # NativeRWKVBackend / L2TimeSliceEngine / StateRingBuffer / PIDGate / Orchestrator
-│   ├── perception/                   # Silero VAD / Sherpa ASR / KaldiLfr + ONNX SenseVoice + NumPy Projector + CTC Decoder
-│   ├── protocol/                     # TimeSlice 协议 (360ms / 65530..65535 控制 Token) & DataChannel 事件
-│   ├── speech/                       # StreamingTextChunker / Kokoro / Edge-TTS / ToneTestTTS
-│   ├── server/                       # FastAPI 信令 + aiortc WebRTC 会话与可中断音频轨
-│   └── training/                     # SmoothConv 预处理 / CausalAudioProjector / L_PID / train_l2 / ONNX 导出
-├── tests/                            # 21 项单元测试 + GPU 真卡基准测试
+│   ├── config.py                     # 便携 Pydantic 配置、环境变量展开与模型自动发现
+│   ├── core/                         # NativeRWKVBackend / L2TimeSliceEngine / NumpyControlHead / StateRingBuffer / PIDGate / Orchestrator
+│   ├── perception/                   # Silero VAD / Sherpa ASR / KaldiLfr + ONNX SenseVoice + Rich Projector + 四头 CTC 解码器
+│   ├── protocol/                     # TimeSlice 协议 (360ms) & DataChannel 事件
+│   ├── speech/                       # StreamingTextChunker / Kokoro / 多语种 Edge-TTS / ToneTestTTS
+│   ├── server/                       # FastAPI 信令 + aiortc WebRTC 会话与插件自动发现
+│   └── training/                     # SmoothConv 富上下文预处理 / CausalAudioProjector / L_PID / train_l2_plugin / train_l2
+├── tests/                            # 35 项单元测试 + GPU 真卡基准测试（全部通过）
 ├── web/                              # 浏览器 WebRTC 实时通话与遥测调试控制台
 └── pyproject.toml
 ```
@@ -142,7 +160,7 @@ python -m venv .venv
 
 ### 第 2 步：编译原生 C++/CUDA 推理桥接库
 
-先克隆你的底层推理引擎 [RWKV-Infer4CUDA](https://github.com/Nice0o0/RWKV-Infer4CUDA)，再编译本项目 `native/`（配置文件里 `dll_path: "auto"` 会自动定位生成好的 `.dll` / `.so`）：
+先克隆底层推理引擎 [RWKV-Infer4CUDA](https://github.com/Nice0o0/RWKV-Infer4CUDA)（**无需改动上游任何一行代码**），再编译本项目 `native/`（配置文件里 `dll_path: "auto"` 会自动定位生成好的 `.dll` / `.so`）：
 
 ```bash
 # Linux（生成 native/build/librwkv_duplex_bridge.so）
@@ -157,39 +175,25 @@ cmake -S native -B native/build -G "Visual Studio 17 2022" -A x64 \
 cmake --build native/build --config Release --parallel
 ```
 
-### 第 3 步：模型文件放在哪 & 路径怎么配？
+### 第 3 步：下载 44 MB 热插拔插件 & 指向你的官方 RWKV-7 模型
 
-先看清需要准备哪些文件（**未放可选文件时系统全部自动回退，不会报错**）：
-
-| 文件 / 目录 | 默认发现位置 | 必选？ | 获取方式 / 未放时的自动回退 |
-| :--- | :--- | :---: | :--- |
-| **RWKV-7 L2 权重**（`.rwkvq` 推荐，或 `.pth`） | `checkpoints/g1n-2.9b-l2/` 或 `models/`（自动发现） | **必选** | 一键拉取 HuggingFace 预训练权重：`python scripts/setup.py --config configs/phase2_l2.yaml --download-l2`（含完整 `local_bundle/`）；或仅拉独立 LoRA：`--l2-variant lora` |
-| **RWKV 词表** | `assets/rwkv_vocab_v20230424.txt` | **已内置** | 随仓库自带，无需手动下载或配置 |
-| **Phase 2 音频包 + CTC 头**（`local_bundle/`） | `checkpoints/g1n-2.9b-l2/local_bundle/` 或 `models/l2_bundle/` | Phase 2 必选 | 执行上面的 `--download-l2` 会自动一并拉齐（`sensevoice_encoder.onnx` + `audio_projector.npz` + `sensevoice_frontend.npz` + `sensevoice_ctc.npz`） |
-| **Silero VAD / Zipformer / Kokoro TTS** | `models/` | 可选 | 一键下载：`python scripts/setup.py --download-vad`（或 `--download-speech`）；不下载自动回退 `RMS-VAD` + `Edge-TTS` + 浏览器 ASR |
-
-**模型获取与路径配置方式（任选其一，无需修改仓库里被 Git 跟踪的 YAML）：**
-
-- **方式 A · 一条命令从 HuggingFace 拉齐开箱即用（最推荐）**
+- **方式 A · 44 MB 热插拔 L2-Plugin 模式（最推荐，适配你已有的任意官方 RWKV-7 2.9B `.rwkvq`）**
   ```bash
-  # 自动下载 W8A16 量化模型 (2.99GB) + 完整音频前端 & CTC 头 (~3.3GB 总计) 到 checkpoints/g1n-2.9b-l2/
-  python scripts/setup.py --config configs/phase2_l2.yaml --download-l2
+  # 1. 一键从 HuggingFace 拉取 44MB 插件 + SenseVoice ONNX/CTC（总计约 284MB，含镜像参数 --hf-endpoint https://hf-mirror.com）
+  python scripts/setup.py --config configs/phase2_plugin.yaml --download-l2 --l2-variant plugin
 
-  # 国内网络可加镜像参数：--hf-endpoint https://hf-mirror.com
-  # 如只需下载独立 LoRA (90MB) + 音频前端 (~378MB)：--l2-variant lora
-  # 如需下载未量化 BF16 整权重 (5.49GB)：--l2-variant fp16
+  # 2. 指向你本机任意官方原版 RWKV-7 2.9B W8A16 (.rwkvq) 或直接丢进 models/ 自动发现：
+  python scripts/setup.py --config configs/phase2_plugin.yaml --model /path/to/g1n-2.9b-w8a16.rwkvq
   ```
-- **方式 B · 零配置自动发现（本地已有 `.rwkvq` / `.pth`）**
-  直接把任意名称的 RWKV-7 `.rwkvq` 或 `.pth` 文件丢进 `models/` 目录（Phase 2 模型丢进 `checkpoints/g1n-2.9b-l2/`），程序启动时会自动扫描并优先加载 `.rwkvq`，**一行配置都不用改**。
-- **方式 C · 指定本机其他盘符路径 / 环境变量 / 命令行覆盖**
-  运行跨平台配置向导 `scripts/setup.py`，自动写入被 `.gitignore` 忽略的 `configs/<profile>.local.yaml` 和 `configs/local.yaml`：
+- **方式 B · 直接拉取 LoRA 合并版完整 L2 W8A16 权重（~3.3 GB，无需自备底座）**
   ```bash
-  # 指定外部模型路径并做全项环境体检
-  python scripts/setup.py --model /path/to/rwkv7-2.9b-w8a16.rwkvq
-  python scripts/setup.py --check --config configs/phase2_l2.yaml
-
-  # 或命令行 / 环境变量直传（优先级最高）
-  python -m rwkv_duplex.server.app --config configs/phase2_l2.yaml --model /path/to/model.rwkvq
+  python scripts/setup.py --config configs/phase2_l2.yaml --download-l2
+  # 仅拉独立 LoRA (90MB) + 音频前端：--l2-variant lora
+  # 拉取未量化 BF16 整权重 (5.49GB)：--l2-variant fp16
+  ```
+- **环境体检与命令行 / 环境变量覆盖**
+  ```bash
+  python scripts/setup.py --check --config configs/phase2_plugin.yaml
   # 支持环境变量：RWKV_MODEL_PATH / RWKV_VOCAB_PATH / RWKV_BRIDGE_LIB / RWKV_TUNE_CACHE / RWKV_TUNE_CACHE_DIR / RWKV_PHASE2_BUNDLE_DIR
   ```
 
@@ -197,39 +201,35 @@ cmake --build native/build --config Release --parallel
 
 ```bash
 # Windows
-.\scripts\run_server.ps1 -Config configs/phase2_l2.yaml   # Phase 2 L2-Hybrid（推荐）
-.\scripts\run_server.ps1                                   # Phase 1
-.\scripts\run_server.ps1 -Mock                             # 无 GPU 界面演示
+.\scripts\run_server.ps1 -Config configs/phase2_plugin.yaml  # ★ Phase 2 44MB 热插拔插件（推荐）
+.\scripts\run_server.ps1 -Config configs/phase2_l2.yaml      # Phase 2 LoRA 合并版 L2-Hybrid
+.\scripts\run_server.ps1                                     # Phase 1 工程基座
+.\scripts\run_server.ps1 -Mock                               # 无 GPU 界面演示
 
 # Linux
+./scripts/run_server.sh --config configs/phase2_plugin.yaml
 ./scripts/run_server.sh --config configs/phase2_l2.yaml
-./scripts/run_server.sh --config configs/default.yaml
 ./scripts/run_server.sh --mock
 ```
 
-启动后浏览器打开 `http://127.0.0.1:8765`，点击 **开始 WebRTC 通话 (AEC)** 即可直接语音对话。
+启动后浏览器打开 `http://127.0.0.1:8765`，点击 **开始 WebRTC 通话 (AEC)** 即可直接语音对话（顶部状态栏将显示 `[L2-Plugin]`）。
 
 ### 第 5 步：运行测试与 GPU 基准
 
 ```bash
-# 运行 23 项离线单元测试（FSM / 回滚 / 协议 / 自动发现与便携配置 / L2 运行时 / Hybrid 编排器）
+# 运行 30 项离线单元测试（或直接 pytest tests/ 跑含真机 GPU 的全部 35 项测试）
 pytest -q tests/test_l2_runtime.py tests/test_l2_training_pipeline.py tests/test_protocol_and_fsm.py tests/test_orchestrator_mock.py
 
-# 本地 GPU 360ms 实时性与 L_PID 静音召回基准
-python scripts/test_l2_local_gpu.py \
-  --model checkpoints/g1n-2.9b-l2/rwkv7-g1n-2.9b-l2-w8a16.rwkvq \
-  --bundle-dir checkpoints/g1n-2.9b-l2/local_bundle
-
-# L2-Hybrid 真实语音多轮端到端验收
-python scripts/test_hybrid_l2_e2e.py
+# 本地 RTX GPU 44MB 插件盲测 + State Tuning 消融 + 原版智力检验
+python scripts/eval_l2_plugin_local.py \
+  --model /path/to/g1n-2.9b-w8a16.rwkvq \
+  --plugin-dir checkpoints/g1n-2.9b-l2-plugin/local_bundle \
+  --sensevoice-dir checkpoints/g1n-2.9b-l2-plugin/local_bundle
 ```
 
 ---
 
-## Phase 2 L2 训练与后续演进
+## 训练与架构文档
 
-完整的 Colab L4/A100 训练流程、零 PyTorch 本地 LoRA 合并（`merge_l2_delta_to_pth.py`）与 W8A16 量化步骤详见 **[docs/PHASE2_L2_GUIDE.md](docs/PHASE2_L2_GUIDE.md)**，底层架构与设计推导详见 **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**。
-
-### 已知边界与下一步规划
-- **当前 40h SmoothConv 权重的能力边界**：40h 自然闲聊微调已将 **L2 原生全双工轮次/打断控制脑**（99% 语音中检测、85–90% 三分类控制、21.6s 静音不遗忘）训稳，但不足以支撑 `pure_l2` 模式下无 ASR 的复杂开放域长答；因此当前生产默认使用 **L2-Hybrid**（L2 控制脑 + 本地 SenseVoice CTC + 2.9B 主对话大脑）。
-- **后续 Pure-L2 升级路径**：新增 **Stage 2.1b 大规模语音-语义对齐**（150h–500h 中文 ASR 转写 + 语音问答指令对），再与高频附和降采样后的 SmoothConv 混训，即可直接复用现有 `pure_l2` 零 PyTorch 运行时无缝升级。
+- 完整云端单阶段插件训练（`train_l2_plugin.py`）、三阶段 LoRA 微调与量化部署手册详见 **[docs/PHASE2_L2_GUIDE.md](docs/PHASE2_L2_GUIDE.md)**。
+- 底层系统架构、四头富感知护盾、RWKV-7 State Tuning 布局对齐原理与真卡实测基线详见 **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**。

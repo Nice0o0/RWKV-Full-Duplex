@@ -121,6 +121,25 @@ class NumpyCausalAudioProjector:
         self._fc2_b = weights["fc2.bias"].astype(np.float32)
         self._out_scale = float(np.asarray(weights["out_scale"]).reshape(-1)[0])
 
+        self.include_rich_ctx = bool(
+            config.get("include_rich_ctx", False) and "rich_proj.weight" in weights
+        )
+        self._rich_w_t: np.ndarray | None = (
+            np.ascontiguousarray(weights["rich_proj.weight"].astype(np.float32).T)
+            if self.include_rich_ctx
+            else None
+        )
+        self._rich_b: np.ndarray | None = (
+            weights["rich_proj.bias"].astype(np.float32)
+            if self.include_rich_ctx
+            else None
+        )
+        self.prompt_4_auto: np.ndarray | None = (
+            weights["prompt_4_auto"].astype(np.float32)
+            if "prompt_4_auto" in weights
+            else None
+        )
+
     @classmethod
     def from_npz(cls, npz_path: str | Path) -> "NumpyCausalAudioProjector":
         data = np.load(str(npz_path), allow_pickle=False)
@@ -128,7 +147,11 @@ class NumpyCausalAudioProjector:
         weights = {k: data[k] for k in data.files if k != "config_json"}
         return cls(weights, cfg)
 
-    def project(self, encoder_frames: np.ndarray) -> np.ndarray:
+    def project(
+        self,
+        encoder_frames: np.ndarray,
+        rich_ctx: np.ndarray | None = None,
+    ) -> np.ndarray:
         """Project `[T_raw, D_enc]` -> `[T_raw // stride, D_rwkv]` FP16 embeddings."""
         x = np.asarray(encoder_frames, dtype=np.float32)
         if x.ndim == 3:
@@ -140,8 +163,12 @@ class NumpyCausalAudioProjector:
             x = np.pad(x, ((0, s - rem), (0, 0)), mode="constant")
         t_out = x.shape[0] // s
         # Causal stride-k conv: stack [t_out, k * d_enc] @ [k * d_enc, d_enc]
-        # Note: transpose(2, 1, 0) puts kernel pos k first, matching [t_out, k, d_enc] -> reshape(t_out, k*d_enc)
         x = x.reshape(t_out, s * d_enc) @ self._conv_mat + self._conv_bias
+        if self._rich_w_t is not None and self._rich_b is not None and rich_ctx is not None:
+            ctx = np.asarray(rich_ctx, dtype=np.float32)
+            if ctx.ndim == 1:
+                ctx = ctx[None, :]  # [1, 2*D_enc] broadcasts across t_out
+            x = x + (ctx @ self._rich_w_t + self._rich_b)
 
         # LayerNorm (eps=1e-5 matching PyTorch default)
         mean = x.mean(axis=-1, keepdims=True)
@@ -547,13 +574,40 @@ class OnnxSenseVoiceAudioFrontend(ChunkedLookbackAudioFrontend):
     ) -> np.ndarray:
         del current_slice_samples
         lfr = self._frontend.extract(lookback_window_pcm)  # [T_lfr, 560]
-        feats = lfr[None, :, :].astype(np.float32, copy=False)
-        feats_len = np.array([lfr.shape[0]], dtype=np.int32)
-        with self._ort_lock:
-            enc_out = self._sess.run(
-                ["encoder_out"],
-                {"feats": feats, "feats_len": feats_len},
-            )[0][0]  # [T_lfr, 512]
+
+        rich_ctx: np.ndarray | None = None
+        if self._projector.include_rich_ctx:
+            prompt_4 = self._projector.prompt_4_auto
+            if prompt_4 is None and self._ctc is not None:
+                prompt_4 = self._ctc.build_prompt_embeds(language="auto", use_itn=True)
+            if prompt_4 is not None:
+                feats = np.concatenate([prompt_4, lfr], axis=0)[None, :, :].astype(
+                    np.float32, copy=False
+                )
+                feats_len = np.array([feats.shape[1]], dtype=np.int32)
+                with self._ort_lock:
+                    enc_full = self._sess.run(
+                        ["encoder_out"],
+                        {"feats": feats, "feats_len": feats_len},
+                    )[0][0]  # [4 + T_lfr, 512]
+                rich_ctx = np.concatenate([enc_full[1], enc_full[2]], axis=0)  # [1024] emo + event
+                enc_out = enc_full[4:]
+            else:
+                feats = lfr[None, :, :].astype(np.float32, copy=False)
+                feats_len = np.array([lfr.shape[0]], dtype=np.int32)
+                with self._ort_lock:
+                    enc_out = self._sess.run(
+                        ["encoder_out"],
+                        {"feats": feats, "feats_len": feats_len},
+                    )[0][0]
+        else:
+            feats = lfr[None, :, :].astype(np.float32, copy=False)
+            feats_len = np.array([lfr.shape[0]], dtype=np.int32)
+            with self._ort_lock:
+                enc_out = self._sess.run(
+                    ["encoder_out"],
+                    {"feats": feats, "feats_len": feats_len},
+                )[0][0]  # [T_lfr, 512]
 
         if enc_out.shape[0] >= self._frames_per_slice:
             tail = enc_out[-self._frames_per_slice :]
@@ -563,4 +617,4 @@ class OnnxSenseVoiceAudioFrontend(ChunkedLookbackAudioFrontend):
                 dtype=np.float32,
             )
             tail = np.concatenate([pad, enc_out], axis=0)
-        return self._projector.project(tail)
+        return self._projector.project(tail, rich_ctx=rich_ctx)

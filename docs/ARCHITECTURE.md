@@ -571,3 +571,27 @@ class StateRingBuffer(Protocol):
   - 主状态 `_state` 承接本地 `SenseVoiceSmall` CTC 转写文本与完整 2.9B 中文对话能力，并配合 `StateRingBuffer` 实现播放进度对齐的 **< 1 ms** 打断回滚与附和免疫；
   - 实测 RTX 5070 Ti 端到端多轮真实语音对话 `TTFA = 80.7 – 89.2 ms`，静音期 `0` 误触发，`L_PID` 21.6 秒连续静音后随机验证码 `936418` 依然 100% 召回，全部 21 项单元测试通过。
 
+---
+
+## 12. 架构升级：SenseVoice 四头富感知与 44 MB 热插拔 L2 控制插件（v0.3）
+
+在不改动上游 `RWKV-Infer4CUDA` 任何一行代码（保持与 `Alic-Li/rwkv_lightning_cuda` 同步零冲突）的前提下，v0.3 完成了两项关键升级：
+
+### 12.1 零额外耗时 SenseVoice 四头富感知（Step 1）
+- 在 `SenseVoiceCtcDecoder.decode_full` 中利用原有 `[4 + T_lfr, 512]` 编码输出的前 4 帧同步解码 `[lang, emotion, event, itn]`（屏蔽 `<|EMO_UNKNOWN|>` 25009 防止情绪头坍缩）：
+  - **非人声防误打断护盾**：在 `DuplexOrchestrator` 中拦截 `<|Cough|>`、`<|Sneeze|>`、`<|Breath|>`、`<|BGM|>`、`<|Applause|>` 与无文本 `<|Laughter|>`；
+  - **无感共情提示注入**：非中性情绪（生气/开心/低落/紧张/惊讶等）与笑声/哭泣事件仅作为 `[情绪:...]` 前缀注入 RWKV-7 递归状态，UI 气泡保留干净原文；
+  - **多语种音色自动切换**：`EdgeStreamingTTS.select_voice` 依据 `lang` 头自动切换 ZH / EN / YUE / JA / KO 语音。
+
+### 12.2 44 MB 热插拔 L2 控制插件（Step 2，零底座修改）
+- **零上游冲突的隐状态导出**：直接复用 `RWKV-Infer4CUDA` `forward.cu` 原生支持的 `embed_in->d_hidden_out`，仅在仓库自有 `native/rwkv_duplex_bridge.cpp` 中封装 `rwkv_duplex_forward_embeds_hidden_host_f16`，跳过 `65536` 词表 `lm_head` 计算，将 3 步音频嵌入的 GPU 单切片推理降至 **`8.83 ms`**。
+- **三合一轻量插件（总计 `44.06 MB`）**：
+  1. 富上下文 `CausalAudioProjector`（`34.04 MB`）：零初始化残差投影融合 SenseVoice `[emo_vec, event_vec]` `1024d` 隐向量；
+  2. RWKV-7 State Tuning `ctrl_init_state.pth`（`10.01 MB` BF16，`[32, 40, 64, 64]`）：经 `[K,V] → [V,K]` 数学探针自动对齐，Colab BF16 `FLA` ↔ 本地 RTX 5070 Ti W8A16 `RWKV-Infer4CUDA` 实测余弦相似度 **`cos = 0.99994`**；
+  3. 纯 NumPy 3 路控制头 `ctrl_head.npz`（**`15 KB`**，`Linear(2560 → 3)`）。
+- **真机实测与消融（RTX 5070 Ti + 官方原版 `.rwkvq`）**：
+  - 未见双声道盲测：`overall = 77.1%`、`macro_f1 = 63.6%`（`incomplete R=90.9%/F1=84.9%`、`ignore R=89.9%/F1=86.4%`），**关闭 State Tuning 消融降至 `64.2% / 59.2%`**（实证 10 MB 初始状态带来 **`+12.9%`** 绝对增益）；
+  - **零样本跨版本热插拔**：将 `G1n` 训练的 44 MB 插件直接插到从未见过的官方旧版 **`g1m-2.9b-w8a16.rwkvq`** 上，盲测结果 **`77.1% / 63.6%` 完全零掉点**；
+  - 真实多轮语音打断回滚耗时 `1.4 ms`，全套 **`35 / 35` 项测试**（含全部真机 GPU 测试）通过。
+
+

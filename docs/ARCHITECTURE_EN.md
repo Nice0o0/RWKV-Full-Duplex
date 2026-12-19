@@ -350,3 +350,27 @@ To pair our strong 40h native L2 turn-taking controller with full open-domain 2.
 - `_l2_ctrl_state` runs the trained 360ms audio control protocol (`100–103 ms / 360 ms` budget, **3.5× real-time margin**, **85.4%** unseen stereo quantized 3-way accuracy with **99.0%** `<|incomplete|>` accuracy).
 - `_state` handles local SenseVoice CTC transcripts and multi-turn Chinese/English generation with **< 1 ms** `StateRingBuffer` playback-PTS rollback and backchannel immunity.
 - Verified end-to-end on RTX 5070 Ti: live multi-turn `TTFA = 80.7 – 89.2 ms`, `0` phantom turns during idle silence even with PID gate disabled, **100% exact recall (`936418`) after 21.6 s continuous silence**, and 24/24 unit tests passing.
+
+---
+
+## 12. Architecture Upgrade (v0.3): SenseVoice 4-Header Rich Perception & 44 MB Hot-Pluggable L2 Plugin
+
+Keeping upstream `RWKV-Infer4CUDA` **100% untouched (0 lines modified)** for conflict-free syncs with `Alic-Li/rwkv_lightning_cuda`, v0.3 introduces two major upgrades:
+
+### 12.1 Zero-Overhead SenseVoice 4-Header Rich Perception (Step 1)
+- `SenseVoiceCtcDecoder.decode_full` decodes `[lang, emotion, event, itn]` from frames `0..3` of the same `[4 + T_lfr, 512]` encoder pass (masking `<|EMO_UNKNOWN|>` token `25009`):
+  - **Non-Speech Noise Shield**: filters `<|Cough|>`, `<|Sneeze|>`, `<|Breath|>`, `<|BGM|>`, `<|Applause|>`, and textless `<|Laughter|>` before triggering turns or interruptions;
+  - **Stealth Empathy Cue Injection**: prepends non-neutral cues (e.g. `[情绪:生气]`, `[笑声]`) strictly to RWKV-7 state prompts while keeping browser UI bubbles clean;
+  - **Multilingual TTS Routing**: `EdgeStreamingTTS.select_voice` dynamically switches voices across ZH / EN / YUE / JA / KO.
+
+### 12.2 44 MB Hot-Pluggable L2 Control Plugin (Step 2, Frozen Official Backbone)
+- **Zero-Upstream-Diff Hidden Extraction**: leverages `RWKV-Infer4CUDA`'s native `embed_in->d_hidden_out` inside our local bridge `native/rwkv_duplex_bridge.cpp` (`rwkv_duplex_forward_embeds_hidden_host_f16`), skipping the 65,536-vocab `lm_head` matmul and cutting 3-embed GPU slice latency to **`8.83 ms`**.
+- **Compact 3-Part Plugin (`44.06 MB` total)**:
+  1. Rich-context `CausalAudioProjector` (`34.04 MB`): zero-init residual fusion of SenseVoice `[emo_vec, event_vec]` `1024d` vectors;
+  2. RWKV-7 State Tuning `ctrl_init_state.pth` (`10.01 MB` BF16, `[32, 40, 64, 64]`): exported with automatic `[K,V] → [V,K]` layout probe, achieving **`cos = 0.99994`** parity between Colab BF16 `FLA` and local RTX 5070 Ti W8A16 `RWKV-Infer4CUDA`;
+  3. Pure-NumPy 3-way control head `ctrl_head.npz` (**`15 KB`**, `Linear(2560 → 3)`).
+- **Verified RTX 5070 Ti Results (Unmodified Official Backbones)**:
+  - Unseen stereo benchmark: **`77.1%` overall / `63.6%` Macro-F1** (`incomplete R=90.9%/F1=84.9%`, `ignore R=89.9%/F1=86.4%`), vs. `64.2% / 59.2%` without State Tuning (**`+12.9%` absolute gain from the 10 MB initial state**);
+  - **Zero-Shot Cross-Version Transfer**: plugging the `G1n`-trained 44 MB plugin onto an unseen official **`g1m-2.9b-w8a16.rwkvq`** scores an identical **`77.1% / 63.6%`** (`0.00%` degradation);
+  - Multi-turn real-GPU barge-in rollback verified at `1.4 ms`, with all **`35 / 35` tests** (including full real-GPU suite) passing.
+

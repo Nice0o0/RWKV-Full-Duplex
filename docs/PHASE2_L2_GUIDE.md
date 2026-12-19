@@ -4,14 +4,58 @@
 
 本手册记录 **RWKV-7 G1n 2.9B** 从 SmoothConv 双声道中文对话数据预处理、Colab L4/A100 三阶段微调、零 PyTorch 本地合并量化，到本地 RTX 消费级 GPU 实时运行的完整复现流程。
 
-> **免训练直接下载已训好的权重**：🤗 **[Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex](https://huggingface.co/Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex)**（提供 W8A16 `.rwkvq`、无损 BF16 `.pth`、独立 LoRA `l2_delta.npz` 及 `local_bundle/`）：
+> **免训练直接下载已训好的权重 / 44 MB 热插拔插件**：🤗 **[Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex](https://huggingface.co/Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex)**
 > ```bash
+> # ★ 推荐：仅拉取 44 MB 热插拔插件 + SenseVoice ONNX/CTC（适配任意官方原版 RWKV-7 2.9B .rwkvq）
+> python scripts/setup.py --config configs/phase2_plugin.yaml --download-l2 --l2-variant plugin
+>
+> # 或拉取 LoRA 合并版完整 W8A16 权重 (~3.3 GB)
 > python scripts/setup.py --config configs/phase2_l2.yaml --download-l2
 > ```
 
 ---
 
-## 1. 训练架构与时间片协议
+## 0. 路线 A（推荐）：44 MB 热插拔 L2 控制插件（零底座改动 + RWKV-7 State Tuning）
+
+若希望**完全不改官方 RWKV-7 2.9B 权重**（0 LoRA、0 词表占位、0 `.pth` 合并、0 文本智力损失、跨版本热插拔），直接使用单阶段热插拔插件训练管线：
+
+### 0.1 核心设计（训练与推理 100% 同构）
+- **冻结 100% 官方底座**：仅联合训练三个总计 `14.17M` 参数（导出仅 `44.06 MB`）的轻量插件模块：
+  1. **`CausalAudioProjector(include_rich_ctx=True)`（`34.04 MB`）**：每 360ms 切片接收 `6×512` 因果声学帧 + SenseVoice 前置提示头输出 `[enc[1], enc[2]]`（`[emo_vec, event_vec]` `1024d` 情绪与非人声事件隐向量），经零初始化残差线性层融合后输出 `3×2560` 音频嵌入；
+  2. **`ctrl_init_state`（`10.01 MB` BF16，`[32, 40, 64, 64]`）**：RWKV-7 State Tuning 初始递归状态，在不改任何权重的前提下把冻结的 2.9B 主干编程为全双工控制脑；
+  3. **`ctrl_head`（`15 KB`，`Linear(2560 → 3)`）**：直接读取每第 3 个音频 token 的 post-`ln_out` 隐向量（`d_hidden_out`），跳过 `65536` 词表 `lm_head` 矩阵乘，GPU 单切片延迟从 `~15 ms` 降至 **`8.83 ms`**。
+- **State Tuning 矩阵朝向自动探针**：`train_l2_plugin.py` 启动时在 `fla.ops.rwkv7.chunk_rwkv7` 上运行单步恒等矩阵探针，实证确认 `fla` 使用 `[K, V]`，并在导出 `ctrl_init_state.pth` 时自动转置为 BlinkDL `[V, K]`（与 `RWKV-Infer4CUDA` `load_state_from_pth` 的 `transpose_time_state_for_runtime` 严格对齐，实测跨引擎余弦相似度 **`cos = 0.99994`**）。
+
+### 0.2 Colab L4 一键单阶段训练（约 7 CU，峰值显存 13.8 GB）
+
+```bash
+python scripts/colab_l2_plugin_job.py \
+  --mode all \
+  --max-clips 450 \
+  --max-slices 160 \
+  --steps 1200 \
+  --micro-batch 4 \
+  --grad-accum 4 \
+  --lr-projector 3e-4 \
+  --lr-head 5e-4 \
+  --lr-state 5e-3 \
+  --response-weight 3.0 \
+  --pid-weight 0.2 \
+  --run-name plugin_v1
+```
+
+训练完成后导出至 `outputs/plugin_v1/final/`（与 `best/`），放入 `checkpoints/g1n-2.9b-l2-plugin/local_bundle/` 并运行本地真机盲测与 State Tuning 消融：
+
+```bash
+python scripts/eval_l2_plugin_local.py \
+  --model /path/to/g1n-2.9b-w8a16.rwkvq \
+  --plugin-dir checkpoints/g1n-2.9b-l2-plugin/local_bundle \
+  --sensevoice-dir checkpoints/g1n-2.9b-l2-plugin/local_bundle
+```
+
+---
+
+## 1. 路线 B：LoRA 三阶段合并版架构与时间片协议
 
 Phase 2 L2 使用严格一致的 **360 ms 时间片交错协议**（定义于 `src/rwkv_duplex/protocol/timeslice.py`）：
 

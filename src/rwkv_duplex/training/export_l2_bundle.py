@@ -16,18 +16,29 @@ from typing import Any
 import numpy as np
 
 
-def export_projector_npz(projector_pt: str | Path, out_npz: str | Path) -> Path:
-    """Convert PyTorch `audio_projector.pt` to pure-NumPy `.npz`."""
+def export_projector_npz(
+    projector_pt: str | Path,
+    out_npz: str | Path,
+    *,
+    prompt_4_auto: np.ndarray | None = None,
+) -> Path:
+    """Convert PyTorch `audio_projector.pt` to pure-NumPy `.npz` (preserving `prompt_4_auto`)."""
     import torch
 
     ckpt = torch.load(str(projector_pt), map_location="cpu", weights_only=False)
     sd = ckpt["state_dict"]
     cfg = ckpt["config"]
+    extra = ckpt.get("extra", {}) or {}
     arrays: dict[str, Any] = {
         "config_json": np.array(json.dumps(cfg)),
     }
     for k, v in sd.items():
         arrays[k] = v.detach().float().cpu().numpy()
+    p4 = prompt_4_auto
+    if p4 is None and "prompt_4_auto" in extra:
+        p4 = np.asarray(extra["prompt_4_auto"], dtype=np.float32)
+    if p4 is not None:
+        arrays["prompt_4_auto"] = np.asarray(p4, dtype=np.float32)
     out_path = Path(out_npz)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     np.savez(str(out_path), **arrays)

@@ -9,6 +9,7 @@ import numpy as np
 from rwkv_duplex.protocol.timeslice import CONTROL_TOKEN_TO_ID, ControlToken, ControlTokenId
 from rwkv_duplex.training.prepare_smoothconv import (
     SimpleByteTrieTokenizer,
+    build_plugin_windows_from_dialogue,
     build_timeslice_windows_from_dialogue,
     parse_smoothconv_json,
 )
@@ -147,3 +148,63 @@ def test_pure_python_byte_trie_tokenizer_matches_rwkv_vocab() -> None:
     ids = tok.encode(text)
     assert len(ids) > 0
     assert tok.decode(ids) == text
+
+
+def test_build_plugin_windows_from_dialogue() -> None:
+    sample_json = {
+        "instances": [
+            {
+                "channelIndex": 0,
+                "start": 0.4,
+                "end": 1.8,
+                "attributes": {"turn": "complete"},
+                "text": "好上一课我们讲到了电压",
+            },
+            {
+                "channelIndex": 1,
+                "start": 1.9,
+                "end": 3.6,
+                "attributes": {"turn": "complete"},
+                "text": "对的老师我记得这部分内容",
+            },
+            {
+                "channelIndex": 0,
+                "start": 2.4,
+                "end": 2.7,
+                "attributes": {"turn": "backchannel"},
+                "text": "嗯",
+            },
+            {
+                "channelIndex": 0,
+                "start": 2.9,
+                "end": 4.2,
+                "attributes": {"turn": "complete"},
+                "text": "等一下这里有个问题",
+            },
+        ]
+    }
+    spans = parse_smoothconv_json(sample_json)
+    num_slices = 24  # 8.64s
+    speech = np.random.randn(num_slices, 6, 512).astype(np.float16)
+    rich = np.random.randn(num_slices, 1024).astype(np.float16)
+
+    wins = build_plugin_windows_from_dialogue(
+        speech,
+        rich,
+        spans,
+        user_channel=0,
+        assistant_channel=1,
+        source_id="test_plugin_clip",
+        max_slices=160,
+        min_slices=8,
+        rng=random.Random(1),
+    )
+    assert len(wins) == 1
+    w = wins[0]
+    n = w.ctrl_labels.shape[0]
+    assert w.audio_feats.shape == (n, 6, 512)
+    assert w.rich_ctx.shape == (n, 1024)
+    assert w.idle_mask.shape == (n,)
+    assert w.ctrl_labels.dtype == np.int8
+    cls_set = set(w.ctrl_labels.tolist())
+    assert cls_set == {0, 1, 2}  # INCOMPLETE, IGNORE, RESPONSE all represented!

@@ -88,6 +88,12 @@ class RWKVBackend(Protocol):
     def forward_embeds_f16(
         self, state: Any, embeds_f16: np.ndarray, apply_ln0: bool = True
     ) -> None: ...
+
+    def forward_embeds_hidden_f16(
+        self, state: Any, embeds_f16: np.ndarray, apply_ln0: bool = True
+    ) -> np.ndarray:
+        """Feed embeddings `[T, C]` FP16 and return post-ln_out hidden vector `[C]` FP32."""
+        ...
     def forward_embeds_device_ptr(
         self, state: Any, device_ptr: int, seq_len: int, apply_ln0: bool = True
     ) -> None: ...
@@ -317,6 +323,11 @@ class NativeRWKVBackend:
             vp, vp, ctypes.POINTER(u16), i32, i32
         ]
         lib.rwkv_duplex_forward_embeds_host_f16.restype = i32
+        if hasattr(lib, "rwkv_duplex_forward_embeds_hidden_host_f16"):
+            lib.rwkv_duplex_forward_embeds_hidden_host_f16.argtypes = [
+                vp, vp, ctypes.POINTER(u16), i32, i32, ctypes.POINTER(u16)
+            ]
+            lib.rwkv_duplex_forward_embeds_hidden_host_f16.restype = i32
         lib.rwkv_duplex_forward_embeds_device_f16.argtypes = [vp, vp, vp, i32, i32]
         lib.rwkv_duplex_forward_embeds_device_f16.restype = i32
         lib.rwkv_duplex_lookup_raw_embeds_host_f16.argtypes = [
@@ -491,6 +502,32 @@ class NativeRWKVBackend:
             1 if apply_ln0 else 0,
         )
         self._check(rc, "forward_embeds_f16")
+
+    def forward_embeds_hidden_f16(
+        self, state: NativeRWKVState, embeds_f16: np.ndarray, apply_ln0: bool = True
+    ) -> np.ndarray:
+        assert self._lib is not None and self._engine is not None
+        if not hasattr(self._lib, "rwkv_duplex_forward_embeds_hidden_host_f16"):
+            raise RWKVBackendError(
+                "rwkv_duplex_forward_embeds_hidden_host_f16 missing in native bridge; rebuild native/."
+            )
+        arr = np.ascontiguousarray(embeds_f16, dtype=np.float16)
+        if arr.ndim != 2 or arr.shape[1] != self._info.hidden_size:
+            raise ValueError(
+                f"Expected embeds shape [T, {self._info.hidden_size}], got {arr.shape}"
+            )
+        bits = arr.view(np.uint16)
+        out_u16 = np.empty((self._info.hidden_size,), dtype=np.uint16)
+        rc = self._lib.rwkv_duplex_forward_embeds_hidden_host_f16(
+            self._engine,
+            state.ptr,
+            bits.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+            int(arr.shape[0]),
+            1 if apply_ln0 else 0,
+            out_u16.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+        )
+        self._check(rc, "forward_embeds_hidden_f16")
+        return out_u16.view(np.float16).astype(np.float32)
 
     def forward_embeds_device_ptr(
         self, state: NativeRWKVState, device_ptr: int, seq_len: int, apply_ln0: bool = True
@@ -760,6 +797,17 @@ class MockRWKVBackend:
         for row in embeds_f16:
             tok = int(abs(float(np.sum(row))) * 100) % 250 + 1
             self.forward_decode(state, tok)
+
+    def forward_embeds_hidden_f16(
+        self, state: _MockState, embeds_f16: np.ndarray, apply_ln0: bool = True
+    ) -> np.ndarray:
+        self.forward_embeds_f16(state, embeds_f16, apply_ln0=apply_ln0)
+        digest = hashlib.sha256(
+            bytes(t & 0xFF for t in state.history_tokens[-64:])
+        ).digest()
+        seed = int.from_bytes(digest[:4], "little")
+        rng = np.random.default_rng(seed)
+        return (rng.standard_normal(self._hidden).astype(np.float32)) * state.decay_factor
 
     def forward_embeds_device_ptr(
         self, state: _MockState, device_ptr: int, seq_len: int, apply_ln0: bool = True

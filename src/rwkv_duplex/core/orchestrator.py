@@ -14,7 +14,7 @@ import numpy as np
 from rwkv_duplex.config import AppConfig
 from rwkv_duplex.core.arbitrator import ArbitrationVerdict, Phase1Arbitrator
 from rwkv_duplex.core.fsm import DuplexState, TransitionRecord, TurnTakingFSM
-from rwkv_duplex.core.l2_runtime import L2TimeSliceEngine
+from rwkv_duplex.core.l2_runtime import L2TimeSliceEngine, NumpyControlHead
 from rwkv_duplex.core.pid_gate import PIDSilenceGate
 from rwkv_duplex.core.rwkv_backend import RWKVBackend
 from rwkv_duplex.core.state_ring_buffer import RollbackResult, StateRingBuffer
@@ -113,6 +113,8 @@ class DuplexOrchestrator:
         audio_sink: AudioOutputSink,
         emit_event: Callable[[TelemetryEvent], None] | None = None,
         audio_frontend: ContinuousAudioFrontend | None = None,
+        ctrl_head: NumpyControlHead | None = None,
+        ctrl_init_state_pth: str | None = None,
     ) -> None:
         self._cfg = config
         self._backend = backend
@@ -174,6 +176,7 @@ class DuplexOrchestrator:
         self._l2_engine: L2TimeSliceEngine | None = None
         self._l2_hybrid = False
         self._l2_ctrl_state: Any = None
+        self._l2_ctrl_init_state: Any = None
         self._l2_pcm_buf = np.empty((0,), dtype=np.float32)
         self._l2_utt_pcm = np.empty((0,), dtype=np.float32)
         self._l2_overlap_pcm = np.empty((0,), dtype=np.float32)
@@ -192,16 +195,22 @@ class DuplexOrchestrator:
         self._l2_tts_queue: asyncio.Queue[tuple[str, int] | None] | None = None
         self._l2_tts_task: asyncio.Task[None] | None = None
         if config.duplex.phase == 2 and audio_frontend is not None:
+            if ctrl_init_state_pth:
+                self._l2_ctrl_init_state = backend.load_state_pth(ctrl_init_state_pth)
             self._l2_engine = L2TimeSliceEngine(
                 backend=backend,
                 frontend=audio_frontend,
                 sampling=config.sampling,
                 response_threshold=config.duplex.phase2_response_threshold,
                 max_tokens_per_slice=config.duplex.phase2_max_tokens_per_slice,
+                ctrl_head=ctrl_head,
+                ctrl_init_state=self._l2_ctrl_init_state,
             )
             self._l2_hybrid = config.duplex.phase2_mode == "hybrid"
             if self._l2_hybrid:
                 self._l2_ctrl_state = backend.create_state()
+                if self._l2_ctrl_init_state is not None:
+                    backend.copy_state_d2d(self._l2_ctrl_init_state, self._l2_ctrl_state)
 
         self._closed = False
 
@@ -234,11 +243,14 @@ class DuplexOrchestrator:
             if (self._l2_hybrid and has_sv_ctc)
             else self._asr.name
         )
-        backend_label = (
-            f"{self._backend.name} [L2-Hybrid]"
-            if self._l2_hybrid
-            else (f"{self._backend.name} [L2-Pure]" if self._l2_engine is not None else self._backend.name)
-        )
+        if self._l2_hybrid and self._l2_engine is not None and self._l2_engine.uses_plugin_head:
+            backend_label = f"{self._backend.name} [L2-Plugin]"
+        elif self._l2_hybrid:
+            backend_label = f"{self._backend.name} [L2-Hybrid]"
+        elif self._l2_engine is not None:
+            backend_label = f"{self._backend.name} [L2-Pure]"
+        else:
+            backend_label = self._backend.name
         self._emit(
             SessionInfoEvent(
                 backend=backend_label,
@@ -1541,3 +1553,5 @@ class DuplexOrchestrator:
         self._backend.destroy_state(self._shadow_state)
         if self._l2_ctrl_state is not None:
             self._backend.destroy_state(self._l2_ctrl_state)
+        if self._l2_ctrl_init_state is not None:
+            self._backend.destroy_state(self._l2_ctrl_init_state)

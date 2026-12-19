@@ -123,6 +123,14 @@ RWKV_DUPLEX_API int32_t rwkv_duplex_forward_embeds_host_f16(
     int32_t seq_len,
     int32_t apply_ln0);
 
+RWKV_DUPLEX_API int32_t rwkv_duplex_forward_embeds_hidden_host_f16(
+    const RwkvEngineHandle* engine,
+    RwkvStateHandle* state,
+    const uint16_t* host_embeds_f16,
+    int32_t seq_len,
+    int32_t apply_ln0,
+    uint16_t* out_host_hidden_f16);
+
 RWKV_DUPLEX_API int32_t rwkv_duplex_forward_embeds_device_f16(
     const RwkvEngineHandle* engine,
     RwkvStateHandle* state,
