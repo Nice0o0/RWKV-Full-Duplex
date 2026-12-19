@@ -2,7 +2,7 @@
 
 [简体中文](README.md) | [English](README_EN.md)
 
-基于 **RWKV-7 ("Goose")** 与 **[RWKV-Infer4CUDA](https://github.com/Nice0o0/RWKV-Infer4CUDA)** 的单卡消费级 GPU 实时全双工语音交互系统（**零 PyTorch 本地推理** + 浏览器 WebRTC 原生 AEC + **44 MB 热插拔 L2 控制插件 / L2-Hybrid 双状态融合** + **SenseVoice 四头富感知情绪/事件/语种路由**）。
+基于 **RWKV-7 ("Goose")** 与 **[RWKV-Infer4CUDA](https://github.com/Nice0o0/RWKV-Infer4CUDA)** 的单卡消费级 GPU 实时全双工语音交互系统（**全新纯 C++20 零 Python 独立可执行程序** + 浏览器 WebRTC 原生 AEC + **44 MB 热插拔 L2 控制插件 / L2-Hybrid 双状态融合** + **SenseVoice 四头富感知情绪/事件/语种路由**）。
 
 > **预训练权重与 44 MB 热插拔插件已开源至 HuggingFace**：🤗 **[Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex](https://huggingface.co/Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex)**  
 > 包含全新 **`plugin_v1/`（仅 44 MB，直接热插拔到任意官方原版 RWKV-7 2.9B `.rwkvq`，0 底座改动、0 文本智力损失）**，以及合并版 W8A16 `.rwkvq`、BF16 `.pth`、独立 LoRA `l2_delta.npz` 与完整零 PyTorch `local_bundle/` 音频前端。
@@ -11,6 +11,12 @@
 
 ## 核心特性
 
+- **全新 · 纯 C++20 零 Python 跨平台独立引擎（`cpp/` -> `rwkv-duplex.exe` / `rwkv-duplex`，`cpp20` 分支）**
+  - **终端用户彻底告别 Python / PyTorch / CUDA Toolkit / pip / Conda**：仅需一块带官方驱动的 NVIDIA 显卡，解压即跑（内置所有 CUDA/cuBLAS/ONNX Runtime/WebRTC 运行时动态库；已通过清空 `PATH=C:\Windows\System32;C:\Windows` 隔离实测）。
+  - **100% 保留浏览器 WebRTC 原生 AEC / NS / AGC**：基于 `libdatachannel` + `libopus` + `cpp-httplib` 实现完整双工 48kHz Opus 音频轨（含 1ms 高精度定时器、连续跨块防补零帧队列、Clash/VPN `198.18.0.0/15` ICE 候选过滤与有状态 15-tap FIR `Resampler48To16`）。
+  - **内置纯 C++20 保活长连接流式 Edge-TTS 与零 Python 模型下载器**：内置 `Sec-MS-GEC v2`（CS64 + 盐值 SHA-256）+ OpenSSL 保活 WSS 长连接 + 后台异步预热（`warmup_async()`）+ `dr_mp3` 浮点流式解码，热连接首声延迟低至 **`272 – 372 ms`**、句间零停顿；按回复文本脚本自动路由 ZH/EN/YUE/JA/KO 音色；一条 `rwkv-duplex --download-plugin` 零 Python 断点续传拉取 44 MB 插件与 SenseVoice 前端。
+  - **全双工对话鲁棒性增强**：240 ms 全状态持续 Pre-roll（防首字吞音）、短语音防日语误判复核、800 ms 硬静音判停兜底、跨轮衰减重复惩罚（`decay_sampler` 防多轮复读吸引子）、**1:1 跟随真实播放进度的卡拉 OK 级白/蓝字幕同步**，以及前端实时联动回滚的 **`RWKV 原始上下文` 查看器**（直观查看 `System / User / Assistant / [情绪:...]` 原文与大窗复制）。
+  - **直接静态链接上游 `RWKV-Infer4CUDA`**（上游仓库 **0 行修改**，同步上游零冲突），完整兼容已有 Hugging Face 权重（`.rwkvq` / `.pth` / `.onnx` / `.npz` 零重新导出）。
 - **全新 · 44 MB 热插拔 L2 控制插件（`[L2-Plugin]`，推荐默认）**
   - **100% 冻结官方 RWKV-7 2.9B 底座**（零 LoRA、零词表改动、零 `.pth` 合并、零上游 `RWKV-Infer4CUDA` 代码修改），仅通过外挂 **`44.06 MB`** 轻量插件即可为任意官方 RWKV-7 2.9B 赋予原生全双工轮次/打断控制能力：
     1. `audio_projector.npz`（`34.04 MB`）：因果卷积 + SenseVoice `[emo_vec, event_vec]` `1024d` 情绪/事件隐向量残差融合；
@@ -29,8 +35,8 @@
   - `cudaHostAlloc` 页锁定内存保存 64 槽位完整 RWKV-7 状态快照（`10.81 MB/slot`，显存零额外占用），Capture **0.82 ms** / Restore **0.89–1.06 ms**，逐比特无损（`max_abs_diff == 0.0`），打断时原子回滚至“用户实际听达的最后一字”。
 - **双重 PID 静音状态保护（工程冻结门控 + 训练侧 `L_PID` 正则）**
   - 工程侧 `PIDSilenceGate` 在静音期冻结 `S_t = S_{t-1}` 并保留 160 ms Pre-roll；训练侧 `L_PID` 正则确保连续 **21.6 秒（60 切片）** 静音后随机验证码依然 **100% 精准召回**。
-- **浏览器 WebRTC 实时调试控制台**
-  - 强制开启浏览器原生 AEC/NS/AGC，内置 FSM 状态机、PID 冻结开关、近场抗旁人门限滑块、Committed / Speculative / Rolled-Back 三态字幕、一键附和/打断测试与实时延迟/显存遥测。
+- **浏览器 WebRTC 实时调试控制台（`web/`）**
+  - 强制开启浏览器原生 AEC/NS/AGC，内置 FSM 状态机、PID 冻结开关、近场抗旁人门限滑块、播放时间轴 1:1 同步的 Committed / Speculative / Rolled-Back 三态字幕、**`RWKV 原始上下文` 实时查看器（随回滚同步截断 + 全屏放大 + 一键复制）**、一键附和/打断测试与实时延迟/显存遥测。
 
 ---
 
@@ -69,7 +75,8 @@ flowchart LR
 
 | 评测组合（全部为官方原版底座，0 改动） | Overall Acc | Macro-F1 | `incomplete` (说话/打断) | `ignore` (静音/附和过滤) | GPU 单切片步耗 | 文本智力损失 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **官方 `g1n-2.9b-w8a16.rwkvq` + 44MB 插件（含 State Tuning）** | **77.1%** | **63.6%** | **R 90.9% / F1 84.9%** | **R 89.9% / F1 86.4%** | **`8.83 ms`** | **0.00%** |
+| **纯 C++20 零 Python（AVX2 + 官方 `g1n-2.9b-w8a16.rwkvq` + 44MB 插件）** | **78.8%** (`189/240`) | **67.1%** | **R 90.5% / F1 88.4%** | **R 91.4% / F1 83.7%** | **`9.11 ms`** (`fe 92.7ms`) | **0.00%** |
+| **Python + C Bridge（官方 `g1n-2.9b-w8a16.rwkvq` + 44MB 插件）** | **77.1%** | **63.6%** | **R 90.9% / F1 84.9%** | **R 89.9% / F1 86.4%** | **`8.83 ms`** | **0.00%** |
 | 消融：同一插件 **关闭 State Tuning（零初始状态）** | 64.2% | 59.2% | — | — | `8.83 ms` | 0.00% |
 | **零样本跨版本热插拔**：官方旧版 **`g1m-2.9b-w8a16.rwkvq`** + 同一 44MB 插件 | **77.1%** | **63.6%** | **R 90.9% / F1 84.9%** | **R 89.9% / F1 86.4%** | **`8.93 ms`** | **0.00%** |
 
@@ -90,7 +97,9 @@ flowchart LR
 | **模型权重显存 / 整卡占用** | **2,924 MiB 权重 / ~5.3 GB 整卡** | 含 GPU Emb（320 MiB）与 10.8 MB/slot 状态 |
 | **单 360ms 时间片总延迟** | **101.0 ms（L2-Plugin）/ 100–103 ms（L2-Hybrid）** | CPU INT8 SenseVoice `~92 ms` + GPU **`8.83 ms`**（**3.5× 实时余量**） |
 | **本地 SenseVoice 四头富感知 + CTC** | **70 – 145 ms（CPU）** | 同步产出字幕 + 语种 + 情绪 + 声学事件，0 MB 额外 VRAM |
-| **State Ring Buffer Capture / Restore** | **0.82 ms / 0.89–1.06 ms** | 64 槽位 Pinned CPU RAM，回滚 logits 差值严格 `0.0` |
+| **纯 C++20 保活 WSS Edge-TTS 首声延迟（TTFA）** | **`272 – 372 ms`（热连接）** | 后台 `warmup_async()` 预热，连续 6 句 100% 零丢句、句间零卡顿 |
+| **RWKV-7 2.9B 实时生成速度（C++20）** | **`5.46 – 6.82 ms/tok`（~150–183 tok/s）** | `RWKV_CUDA_GRAPH=1` + 跨轮衰减重复惩罚防复读 |
+| **State Ring Buffer Capture / Restore** | **0.81–0.84 ms / 0.84–1.05 ms** | 64 槽位 Pinned CPU RAM，回滚 logits 差值严格 `0.0` |
 | **`L_PID` 长静音记忆保持** | **10.8s & 21.6s 静音均 100% 召回 `936418`** | `L2-Plugin` 底座完全冻结，文本智力零退化 |
 
 ---
@@ -106,6 +115,18 @@ RWKV-Full-Duplex/
 │   ├── phase2_l2.yaml                # Phase 2 LoRA 合并版 L2-Hybrid / L2-Pure 便携配置
 │   ├── default.yaml                  # Phase 1 通用便携配置（支持 ${ENV:-default}）
 │   └── local.example.yaml            # 本机私有路径覆盖模板（复制为 local.yaml，gitignored）
+├── cpp/                              # ★ 纯 C++20 零 Python 跨平台全双工服务器（rwkv-duplex.exe / rwkv-duplex）
+│   ├── CMakeLists.txt                # 静态链接上游 RWKV-Infer4CUDA（0 修改）+ ORT + Eigen3 + libdatachannel + libopus
+│   └── src/
+│       ├── audio/                    # npz_reader / kaldi_lfr / resampler / sensevoice_frontend (4头CTC+富投影) / silero_vad
+│       ├── config/                   # app_config (yaml-cpp) / downloader (零 Python 断点续传 HTTPS 下载器)
+│       ├── duplex/                   # fsm / pid_gate / text_chunker / arbitrator / control_head / state_ring_manager / orchestrator
+│       ├── rwkv/                     # rwkv_engine (直连 ModelBackend + Pinned RAM RingPool)
+│       ├── speech/                   # edge_tts (纯 C++ Sec-MS-GEC v2 + OpenSSL WSS + dr_mp3 流式解码)
+│       ├── server/                   # webrtc_session (libdatachannel + libopus) / http_server (cpp-httplib)
+│       └── main.cpp                  # 零 Python CLI（--download-plugin / --model / --mock / --host / --port）
+├── Dockerfile                        # 多阶段零 Python Linux CUDA Runtime 镜像（仅 ~400 MB）
+├── docker-compose.yml                # Linux 一键 GPU Docker 启动（host 网络低延迟 WebRTC）
 ├── docs/
 │   ├── ARCHITECTURE.md / _EN.md      # 系统架构设计、富感知护盾、热插拔插件原理与真卡基线（中/英）
 │   └── PHASE2_L2_GUIDE.md / _EN.md   # 热插拔插件训练 / LoRA 三阶段微调 / 量化与本地部署手册（中/英）
@@ -140,7 +161,58 @@ RWKV-Full-Duplex/
 
 ---
 
-## 开箱即用：从零拉取到跑起来（Windows & Linux）
+## 开箱即用：方式一 · 纯 C++20 零 Python 部署（最推荐，Windows & Linux）
+
+> **终端用户无需安装 Python、PyTorch、CUDA Toolkit 或 Visual Studio**，只需已安装 NVIDIA 显卡驱动。
+
+### 1. 直接使用绿色便携包 / Docker（终端用户）
+
+- **Windows 便携包**（或本地运行 `.\scripts\package_cpp_win.ps1 -Zip` 打包）：
+  ```powershell
+  # 1. 下载 44 MB L2-Plugin 插件与 SenseVoice ONNX（零 Python，国内可加 --hf-endpoint https://hf-mirror.com）
+  .\rwkv-duplex.exe --download-plugin
+
+  # 2. 启动全双工 WebRTC 服务（指向任意官方原版 RWKV-7 2.9B .rwkvq）
+  .\rwkv-duplex.exe --model D:\models\g1n-2.9b-w8a16.rwkvq
+  # 或双击 start_duplex.bat，随后用 Chrome / Edge 打开 http://127.0.0.1:8765 即可语音通话！
+
+  # （无 GPU 时可加 --mock 先预览 WebRTC 界面与全双工状态机）
+  .\rwkv-duplex.exe --mock
+  ```
+- **Linux Docker 一键启动（零 Python CUDA Runtime 镜像）**：
+  ```bash
+  docker compose up --build
+  # 打开 http://127.0.0.1:8765（模型放入 ./models，插件放入 ./checkpoints）
+  ```
+
+### 2. 从源码编译纯 C++20 引擎（开发者）
+
+仅需先克隆未修改的上游 [RWKV-Infer4CUDA](https://github.com/Nice0o0/RWKV-Infer4CUDA)（0 行改动）与预编译 [ONNX Runtime C++ SDK](https://github.com/microsoft/onnxruntime/releases)：
+
+```powershell
+# Windows (Visual Studio 2022 + vcpkg: eigen3, libdatachannel[core,srtp,ws], opus, nlohmann-json, yaml-cpp, openssl, zlib)
+cmake -S cpp -B cpp/build -G "Visual Studio 17 2022" -A x64 `
+  -DCMAKE_TOOLCHAIN_FILE=G:/vcpkg/scripts/buildsystems/vcpkg.cmake `
+  -DRWKV_INFER_ROOT=G:/RWKV-Infra/RWKV-Infer4CUDA `
+  -DONNXRUNTIME_ROOT=G:/RWKV-Infra/deps/onnxruntime-win-x64-1.20.1
+cmake --build cpp/build --config Release --target rwkv-duplex -j 8
+
+# 一键打包免依赖 Windows 绿色便携包（内置 cudart/cublas/onnxruntime/datachannel/opus 全部 DLL）
+.\scripts\package_cpp_win.ps1 -Zip
+```
+
+```bash
+# Linux (Ubuntu 22.04/24.04)
+cmake -S cpp -B cpp/build -DCMAKE_BUILD_TYPE=Release \
+  -DRWKV_INFER_ROOT=/path/to/RWKV-Infer4CUDA \
+  -DONNXRUNTIME_ROOT=/opt/onnxruntime
+cmake --build cpp/build --target rwkv-duplex -j"$(nproc)"
+bash scripts/package_cpp_linux.sh
+```
+
+---
+
+## 方式二 · Python 开发版与 Colab 训练环境（可选）
 
 > **只想先看 WebRTC 界面和全双工状态机（无需 GPU / 无需模型）？**
 > 安装依赖后直接运行 `python -m rwkv_duplex.server.app --mock`，打开 `http://127.0.0.1:8765` 即可体验。

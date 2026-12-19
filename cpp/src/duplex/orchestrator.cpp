@@ -1,0 +1,1621 @@
+#include "duplex/orchestrator.h"
+#include "server/events_json.h"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <iostream>
+
+namespace rwkv_duplex {
+
+namespace {
+
+constexpr int kTokAudioStart = 65530;
+constexpr int kTokAudioEnd = 65531;
+constexpr int kTokIncomplete = 65532;
+constexpr int kTokIgnore = 65533;
+constexpr int kTokResponse = 65534;
+constexpr int kTokRwkvUser = 24281;  // RWKV World vocab "User"
+
+constexpr const char* kAssistantThinkFastPrefix = "\n\nAssistant: <think>\n</think>\n";
+
+std::string trim_copy(const std::string& s) {
+  size_t a = 0;
+  while (a < s.size() && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
+  size_t b = s.size();
+  while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
+  return s.substr(a, b - a);
+}
+
+std::string format_system_prefix(const std::string& sys_prompt) {
+  std::string clean = trim_copy(sys_prompt);
+  if (clean.empty()) return {};
+  return "System: " + clean;
+}
+
+std::string format_user_only(const std::string& user_text, bool has_prior_context) {
+  std::string clean = trim_copy(user_text);
+  return std::string(has_prior_context ? "\n\n" : "") + "User: " + clean;
+}
+
+std::string format_user_continuation(const std::string& user_text) {
+  return "\n" + trim_copy(user_text);
+}
+
+// Check if byte string ends with an incomplete UTF-8 multi-byte character
+bool is_incomplete_utf8(const std::string& s) {
+  if (s.empty()) return false;
+  // Walk back at most 3 bytes from the end to find the leading byte of the last char
+  size_t n = s.size();
+  size_t check = std::min<size_t>(n, 4);
+  for (size_t back = 1; back <= check; ++back) {
+    unsigned char b = static_cast<unsigned char>(s[n - back]);
+    if ((b & 0xC0) == 0x80) continue;  // continuation byte
+    size_t expected = 1;
+    if ((b & 0x80) == 0x00) expected = 1;
+    else if ((b & 0xE0) == 0xC0) expected = 2;
+    else if ((b & 0xF0) == 0xE0) expected = 3;
+    else if ((b & 0xF8) == 0xF0) expected = 4;
+    else return false;  // invalid lead byte
+    return back < expected;
+  }
+  return true;
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// NullAudioOutputSink
+// ---------------------------------------------------------------------------
+
+std::pair<double, double> NullAudioOutputSink::enqueue_audio(
+    const float* /*pcm_f32*/, size_t n, int sample_rate, int turn_id, int snapshot_id) {
+  std::lock_guard<std::mutex> lk(mu_);
+  double dur_ms = (sample_rate > 0) ? (static_cast<double>(n) / static_cast<double>(sample_rate)) * 1000.0 : 0.0;
+  double start = pts_ms_;
+  double end = start + dur_ms;
+  pts_ms_ = end;
+  chunks_.push_back({turn_id, snapshot_id, start, end, n, sample_rate});
+  return {start, end};
+}
+
+void NullAudioOutputSink::flush(int turn_id, const std::string& reason) {
+  std::lock_guard<std::mutex> lk(mu_);
+  playing_ = false;
+  flushes_.emplace_back(turn_id, reason);
+}
+
+double NullAudioOutputSink::get_sent_pts_ms() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return pts_ms_;
+}
+
+bool NullAudioOutputSink::is_playing() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return playing_;
+}
+
+void NullAudioOutputSink::set_playing(bool playing) {
+  std::lock_guard<std::mutex> lk(mu_);
+  playing_ = playing;
+}
+
+std::vector<NullAudioOutputSink::EnqueuedChunk> NullAudioOutputSink::chunks() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return chunks_;
+}
+
+std::vector<std::pair<int, std::string>> NullAudioOutputSink::flushes() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return flushes_;
+}
+
+// ---------------------------------------------------------------------------
+// DuplexOrchestrator
+// ---------------------------------------------------------------------------
+
+double DuplexOrchestrator::steady_now_ms() {
+  return std::chrono::duration<double, std::milli>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+DuplexOrchestrator::DuplexOrchestrator(
+    const AppConfig& config,
+    const RwkvEngine& engine,
+    std::unique_ptr<VadEngine> vad,
+    std::unique_ptr<TtsBackend> tts,
+    AudioOutputSink& audio_sink,
+    TelemetryCallback emit_json_cb,
+    std::shared_ptr<SenseVoiceFrontend> audio_frontend,
+    std::shared_ptr<ControlHead> ctrl_head,
+    const std::filesystem::path& ctrl_init_state_pth)
+    : cfg_(config),
+      engine_(engine),
+      vad_(std::move(vad)),
+      tts_(std::move(tts)),
+      sink_(audio_sink),
+      emit_(std::move(emit_json_cb)),
+      ring_(engine, config.duplex.ring_buffer_capacity),
+      pid_gate_(config.duplex.pid_gate, 20.0),
+      arbitrator_(config.duplex.turn_taking),
+      fsm_([this](const TransitionRecord& rec) { handle_fsm_transition(rec); }),
+      frontend_(std::move(audio_frontend)),
+      ctrl_head_(std::move(ctrl_head)) {
+  // Start dedicated GPU worker thread
+  gpu_thread_ = std::thread([this]() { gpu_worker_loop(); });
+
+  l2_hybrid_ = (cfg_.duplex.phase == 2 && frontend_ != nullptr);
+  run_gpu([&]() {
+    state_ = engine_.create_state();
+    if (l2_hybrid_) {
+      l2_ctrl_state_ = engine_.create_state();
+      if (!ctrl_init_state_pth.empty() && std::filesystem::exists(ctrl_init_state_pth)) {
+        l2_ctrl_init_state_ = engine_.load_state_pth(ctrl_init_state_pth);
+      }
+      a_start_embed_f16_ = engine_.lookup_raw_embeds_f16({kTokAudioStart});
+      a_end_embed_f16_ = engine_.lookup_raw_embeds_f16({kTokAudioEnd});
+      reset_l2_ctrl_state_gpu();
+    }
+  });
+}
+
+DuplexOrchestrator::~DuplexOrchestrator() {
+  close();
+}
+
+void DuplexOrchestrator::gpu_worker_loop() {
+  while (true) {
+    std::function<void()> task;
+    {
+      std::unique_lock<std::mutex> lk(gpu_mu_);
+      gpu_cv_.wait(lk, [&]() { return gpu_stop_ || !gpu_tasks_.empty(); });
+      if (gpu_stop_ && gpu_tasks_.empty()) break;
+      task = std::move(gpu_tasks_.front());
+      gpu_tasks_.pop_front();
+    }
+    task();
+  }
+}
+
+void DuplexOrchestrator::initialize() {
+  run_gpu([this]() { prefill_system_gpu(); });
+  if (tts_) tts_->warmup_async();
+  emit_session_info();
+}
+
+void DuplexOrchestrator::prefill_system_gpu() {
+  engine_.reset_state(*state_);
+  ring_.clear();
+  std::string sys_text = format_system_prefix(cfg_.duplex.system_prompt);
+  if (!sys_text.empty()) {
+    auto ids = engine_.encode(sys_text);
+    engine_.forward_prefill(*state_, ids, cfg_.rwkv.prefill_chunk_size);
+    has_system_prefilled_ = true;
+  } else {
+    has_system_prefilled_ = false;
+  }
+  const int elapsed = engine_.get_elapsed(*state_);
+  {
+    std::lock_guard<std::mutex> lk(ctrl_mu_);
+    rwkv_context_ = sys_text;
+    rwkv_elapsed_tokens_ = elapsed;
+  }
+  ring_.capture(*state_, 0, elapsed, "", true, false, sys_text);
+}
+
+void DuplexOrchestrator::reset_l2_ctrl_state_gpu() {
+  if (!l2_ctrl_state_) return;
+  // Invariant: always reset_state before copy_state_d2d to avoid incompatible adapter state
+  engine_.reset_state(*l2_ctrl_state_);
+  if (l2_ctrl_init_state_) {
+    engine_.copy_state_d2d(*l2_ctrl_init_state_, *l2_ctrl_state_);
+  }
+  if (frontend_) {
+    frontend_->reset();
+  }
+}
+
+void DuplexOrchestrator::emit_json(const std::string& payload) {
+  if (emit_ && !payload.empty()) {
+    emit_(payload);
+  }
+}
+
+void DuplexOrchestrator::emit_session_info() {
+  auto info = engine_.info();
+  bool has_sv_ctc = (frontend_ != nullptr && frontend_->has_ctc_asr());
+  std::string asr_label = (l2_hybrid_ && has_sv_ctc)
+                              ? "SenseVoiceSmall-CTC-ONNX (Local C++)"
+                              : "Browser/Injected-ASR";
+  std::string backend_label = engine_.name();
+  if (is_l2_plugin()) {
+    backend_label += " [L2-Plugin C++]";
+  } else if (l2_hybrid_) {
+    backend_label += " [L2-Hybrid C++]";
+  } else {
+    backend_label += " [C++]";
+  }
+  emit_json(make_session_info_json(
+      backend_label,
+      info.vocab_size,
+      info.hidden_size,
+      info.num_layers,
+      ring_.bytes_per_slot(),
+      vad_ ? vad_->name() : "None",
+      asr_label,
+      tts_ ? tts_->name() : "None",
+      pid_gate_.enabled(),
+      cfg_.duplex.timeslice_ms,
+      cfg_.duplex.turn_taking.nearfield_rms_threshold));
+
+  std::string ctx_copy;
+  int tok_cnt = 0;
+  int tid = 0;
+  {
+    std::lock_guard<std::mutex> lk(ctrl_mu_);
+    ctx_copy = rwkv_context_;
+    tok_cnt = rwkv_elapsed_tokens_;
+    tid = turn_counter_;
+  }
+  emit_json(make_context_snapshot_json(tid, tok_cnt, ctx_copy, "session_info"));
+}
+
+void DuplexOrchestrator::handle_fsm_transition(const TransitionRecord& rec) {
+  emit_json(make_state_transition_json(
+      duplex_state_str(rec.prev_state),
+      duplex_state_str(rec.new_state),
+      rec.reason,
+      pid_gate_.frozen(),
+      pid_gate_.skipped_silence_frames()));
+}
+
+DuplexState DuplexOrchestrator::fsm_state() const {
+  std::lock_guard<std::mutex> lk(ctrl_mu_);
+  return fsm_.state();
+}
+
+void DuplexOrchestrator::update_client_played_ms(double played_ms) {
+  std::lock_guard<std::mutex> lk(played_mu_);
+  client_played_ms_ = played_ms;
+  client_played_updated_ms_ = steady_now_ms();
+}
+
+double DuplexOrchestrator::get_effective_played_ms() const {
+  double sent_pts = sink_.get_sent_pts_ms();
+  double jitter = cfg_.duplex.turn_taking.playback_jitter_compensation_ms;
+  double server_est = std::max(0.0, sent_pts - jitter);
+  double now = steady_now_ms();
+  std::lock_guard<std::mutex> lk(played_mu_);
+  if (client_played_ms_.has_value() && (now - client_played_updated_ms_) < 500.0) {
+    return std::min(sent_pts, std::max(0.0, *client_played_ms_));
+  }
+  return server_est;
+}
+
+void DuplexOrchestrator::set_pid_gate_enabled(bool enabled) {
+  {
+    std::lock_guard<std::mutex> lk(ctrl_mu_);
+    pid_gate_.set_enabled(enabled);
+  }
+  emit_session_info();
+}
+
+void DuplexOrchestrator::set_nearfield_rms_threshold(float threshold) {
+  {
+    std::lock_guard<std::mutex> lk(ctrl_mu_);
+    cfg_.duplex.turn_taking.nearfield_rms_threshold = std::clamp(threshold, 0.0f, 0.25f);
+  }
+  emit_session_info();
+}
+
+void DuplexOrchestrator::clear_browser_partial_state() {
+  browser_partial_text_.clear();
+  browser_partial_updated_ms_ = 0.0;
+  browser_listening_started_ms_ = 0.0;
+}
+
+bool DuplexOrchestrator::has_recent_nearfield_speech(double now_ms, double window_ms) const {
+  if (audio_frames_received_ == 0) return true;
+  return (now_ms - last_nearfield_speech_ms_) <= window_ms;
+}
+
+void DuplexOrchestrator::reset_session() {
+  cancel_active_turn("session_reset");
+  {
+    std::lock_guard<std::mutex> lk(ctrl_mu_);
+    if (vad_) vad_->reset();
+    pid_gate_.reset();
+    pending_interrupted_prefix_ = false;
+    pending_pre_assistant_continuation_ = false;
+    turn_counter_ = 0;
+    last_assistant_opening_tokens_.clear();
+    clear_browser_partial_state();
+    l2_pcm_buf_.clear();
+    l2_utt_pcm_.clear();
+    l2_overlap_pcm_.clear();
+    recent_pcm_16k_.clear();
+    l2_overlap_silence_ms_ = 0.0;
+    l2_overlap_inc_slices_ = 0;
+    l2_speech_slices_ = 0;
+    l2_post_silence_slices_ = 0;
+    l2_partial_counter_ = 0;
+    l2_user_spoke_in_turn_ = false;
+    l2_browser_caption_.clear();
+    l2_user_bubble_turn_id_.reset();
+  }
+  {
+    std::lock_guard<std::mutex> lk(played_mu_);
+    client_played_ms_.reset();
+  }
+  run_gpu([this]() {
+    prefill_system_gpu();
+    if (l2_hybrid_) reset_l2_ctrl_state_gpu();
+  });
+  std::string ctx_copy;
+  int tok_cnt = 0;
+  {
+    std::lock_guard<std::mutex> lk(ctrl_mu_);
+    fsm_.reset();
+    ctx_copy = rwkv_context_;
+    tok_cnt = rwkv_elapsed_tokens_;
+  }
+  emit_json(make_context_snapshot_json(0, tok_cnt, ctx_copy, "session_reset"));
+}
+
+// ---------------------------------------------------------------------------
+// L2-Plugin / L2-Hybrid 360ms Control Step
+// ---------------------------------------------------------------------------
+
+DuplexOrchestrator::L2StepDecision DuplexOrchestrator::step_l2_control_slice(
+    const float* pcm_slice, size_t n, bool assistant_speaking, bool allow_new_response) {
+  L2StepDecision dec;
+  if (!frontend_ || !l2_ctrl_state_) return dec;
+
+  const double t0 = steady_now_ms();
+  auto audio_embeds = frontend_->encode_timeslice_f16(pcm_slice, n);
+  const double t1 = steady_now_ms();
+  dec.frontend_ms = t1 - t0;
+
+  const int rwkv_dim = frontend_->rwkv_dim();
+  const int n_audio_toks = static_cast<int>(audio_embeds.size()) / rwkv_dim;
+  const int seq_len = 1 + n_audio_toks + 1;  // <|a_start|> + 3 audio tokens + <|a_end|>
+
+  std::vector<uint16_t> seq_embeds;
+  seq_embeds.reserve(static_cast<size_t>(seq_len) * static_cast<size_t>(rwkv_dim));
+  seq_embeds.insert(seq_embeds.end(), a_start_embed_f16_.begin(), a_start_embed_f16_.end());
+  seq_embeds.insert(seq_embeds.end(), audio_embeds.begin(), audio_embeds.end());
+  seq_embeds.insert(seq_embeds.end(), a_end_embed_f16_.begin(), a_end_embed_f16_.end());
+
+  const double t2 = steady_now_ms();
+  std::array<float, 3> logits{0.0f, 0.0f, 0.0f};
+  if (ctrl_head_ && ctrl_head_->loaded()) {
+    auto hidden = run_gpu([&]() {
+      return engine_.forward_embeds_hidden_f16(*l2_ctrl_state_, seq_embeds.data(), seq_len, true);
+    });
+    logits = ctrl_head_->predict(hidden.data());
+  } else {
+    auto v = run_gpu([&]() {
+      engine_.forward_embeds_f16(*l2_ctrl_state_, seq_embeds.data(), seq_len, true);
+      return engine_.get_token_logits_f32(*l2_ctrl_state_, {kTokIncomplete, kTokIgnore, kTokResponse});
+    });
+    if (v.size() >= 3) logits = {v[0], v[1], v[2]};
+  }
+  dec.rwkv_ms = steady_now_ms() - t2;
+
+  dec.token = ControlHead::arbitrate(logits, cfg_.duplex.phase2_response_threshold, dec.probs);
+  if (!assistant_speaking && !allow_new_response && dec.token == ControlToken::Response) {
+    dec.token = ControlToken::Ignore;
+  }
+  return dec;
+}
+
+// ---------------------------------------------------------------------------
+// Real-Time 20ms Audio Frame Loop
+// ---------------------------------------------------------------------------
+
+void DuplexOrchestrator::process_audio_frame(const float* pcm_16k_f32, size_t n, int sample_rate) {
+  if (closed_.load() || n == 0 || !pcm_16k_f32) return;
+
+  const double frame_ms = (static_cast<double>(n) / static_cast<double>(sample_rate)) * 1000.0;
+  const double now = steady_now_ms();
+
+  VadResult vad_res = vad_ ? vad_->process_frame(pcm_16k_f32, n, sample_rate) : VadResult{};
+  GateDecision gate_res;
+  bool is_nearfield_speech = false;
+  bool emit_vad = false;
+  DuplexState cur_state = DuplexState::IDLE;
+
+  {
+    std::lock_guard<std::mutex> lk(ctrl_mu_);
+    audio_frames_received_ += 1;
+    const float nf_thresh = cfg_.duplex.turn_taking.nearfield_rms_threshold;
+    is_nearfield_speech = (vad_res.is_speech && vad_res.rms >= nf_thresh);
+    if (is_nearfield_speech) {
+      last_nearfield_speech_ms_ = now;
+      nearfield_silence_ms_ = 0.0;
+    } else {
+      nearfield_silence_ms_ += frame_ms;
+    }
+
+    cur_state = fsm_.state();
+    bool assistant_speaking = (cur_state == DuplexState::SPEAKING || cur_state == DuplexState::ARBITRATING);
+    gate_res = pid_gate_.update(pcm_16k_f32, n, is_nearfield_speech, assistant_speaking);
+
+    if (now - last_vad_emit_ms_ >= 200.0) {
+      last_vad_emit_ms_ = now;
+      emit_vad = true;
+    }
+
+    if (!gate_res.should_step_rwkv && cur_state == DuplexState::IDLE) {
+      // Keep continuous 240ms rolling pre-roll updated even during frozen silence!
+      recent_pcm_16k_.insert(recent_pcm_16k_.end(), pcm_16k_f32, pcm_16k_f32 + n);
+      while (recent_pcm_16k_.size() > kRecentPreRollSamples) recent_pcm_16k_.pop_front();
+      if (emit_vad) {
+        emit_json(make_vad_telemetry_json(
+            is_nearfield_speech, vad_res.prob, vad_res.rms,
+            gate_res.frozen, gate_res.silence_ms, gate_res.skipped_silence_frames));
+      }
+      return;
+    }
+  }
+
+  if (emit_vad) {
+    emit_json(make_vad_telemetry_json(
+        is_nearfield_speech, vad_res.prob, vad_res.rms,
+        gate_res.frozen, gate_res.silence_ms, gate_res.skipped_silence_frames));
+  }
+
+  // Grab the continuous 240ms pre-roll BEFORE appending the current frame so speech onset
+  // NEVER loses its initial consonant ("不", "分", "停") in either IDLE or SPEAKING!
+  std::vector<float> rolling_pre_roll;
+  {
+    std::lock_guard<std::mutex> lk(ctrl_mu_);
+    rolling_pre_roll.assign(recent_pcm_16k_.begin(), recent_pcm_16k_.end());
+    recent_pcm_16k_.insert(recent_pcm_16k_.end(), pcm_16k_f32, pcm_16k_f32 + n);
+    while (recent_pcm_16k_.size() > kRecentPreRollSamples) recent_pcm_16k_.pop_front();
+  }
+
+  // Phase 2 L2-Hybrid / L2-Plugin path
+  if (l2_hybrid_) {
+    process_phase2_hybrid_audio_frame(
+        pcm_16k_f32, n, frame_ms, now, vad_res.prob, vad_res.rms,
+        is_nearfield_speech, rolling_pre_roll);
+    return;
+  }
+
+  // Phase 1 Browser ASR auto-endpointing & playback completion check
+  std::shared_ptr<TurnContext> finished_turn;
+  {
+    std::lock_guard<std::mutex> lk(ctrl_mu_);
+    if (fsm_.state() == DuplexState::SPEAKING && active_turn_ != nullptr &&
+        active_turn_->gen_done.load() && active_turn_->tts_done.load() && !sink_.is_playing()) {
+      finished_turn = std::move(active_turn_);
+      fsm_.transition(DuplexState::IDLE, "playback_completed");
+    } else if (fsm_.state() == DuplexState::LISTENING) {
+      check_browser_listening_endpoint(now);
+    }
+  }
+  if (finished_turn) {
+    if (finished_turn->gen_thread.joinable()) finished_turn->gen_thread.join();
+    if (finished_turn->tts_thread.joinable()) finished_turn->tts_thread.join();
+    if (finished_turn->progress_thread.joinable()) finished_turn->progress_thread.join();
+  }
+}
+
+void DuplexOrchestrator::process_phase2_hybrid_audio_frame(
+    const float* pcm_16k,
+    size_t n,
+    double frame_ms,
+    double now_ms,
+    float vad_prob,
+    float vad_rms,
+    bool is_nearfield_speech,
+    const std::vector<float>& pre_roll_pcm) {
+  const auto tt = cfg_.duplex.turn_taking;
+  const size_t slice_samples = static_cast<size_t>(std::llround(16000.0 * cfg_.duplex.timeslice_ms / 1000.0));
+  const size_t max_utt_samples =
+      static_cast<size_t>(std::llround(16000.0 * std::max(12.0, tt.max_listening_ms / 1000.0)));
+
+  DuplexState st = fsm_state();
+
+  // 1. IDLE: remain silent until near-field user speech begins
+  if (st == DuplexState::IDLE) {
+    if (!is_nearfield_speech) return;
+    std::lock_guard<std::mutex> lk(ctrl_mu_);
+    l2_user_spoke_in_turn_ = true;
+    l2_speech_slices_ = 0;
+    l2_post_silence_slices_ = 0;
+    l2_partial_counter_ = 0;
+    l2_browser_caption_.clear();
+    l2_pcm_buf_.clear();
+    if (!pre_roll_pcm.empty()) {
+      l2_pcm_buf_.insert(l2_pcm_buf_.end(), pre_roll_pcm.begin(), pre_roll_pcm.end());
+    }
+    l2_pcm_buf_.insert(l2_pcm_buf_.end(), pcm_16k, pcm_16k + n);
+    l2_utt_pcm_ = l2_pcm_buf_;
+    fsm_.transition(DuplexState::LISTENING, "l2_user_speech");
+    if (tts_) tts_->warmup_async();
+    return;
+  }
+
+  // 2. LISTENING: stream 360ms slices through L2 control brain + live SenseVoice 4-header CTC
+  if (st == DuplexState::LISTENING) {
+    std::vector<std::vector<float>> ready_slices;
+    {
+      std::lock_guard<std::mutex> lk(ctrl_mu_);
+      l2_pcm_buf_.insert(l2_pcm_buf_.end(), pcm_16k, pcm_16k + n);
+      // Only append up to ~450ms of trailing silence into CTC utterance buffer (prevents silent drift)
+      if (nearfield_silence_ms_ <= 450.0 && l2_utt_pcm_.size() < max_utt_samples) {
+        l2_utt_pcm_.insert(l2_utt_pcm_.end(), pcm_16k, pcm_16k + n);
+      }
+      while (l2_pcm_buf_.size() >= slice_samples) {
+        ready_slices.emplace_back(l2_pcm_buf_.begin(), l2_pcm_buf_.begin() + static_cast<std::ptrdiff_t>(slice_samples));
+        l2_pcm_buf_.erase(l2_pcm_buf_.begin(), l2_pcm_buf_.begin() + static_cast<std::ptrdiff_t>(slice_samples));
+      }
+    }
+
+    for (const auto& chunk : ready_slices) {
+      bool allow_resp = false;
+      {
+        std::lock_guard<std::mutex> lk(ctrl_mu_);
+        if (fsm_.state() != DuplexState::LISTENING) break;
+        allow_resp = l2_user_spoke_in_turn_;
+      }
+
+      auto dec = step_l2_control_slice(chunk.data(), chunk.size(), false, allow_resp);
+
+      bool vad_hard_silence = false;
+      bool hit_cap = false;
+      {
+        std::lock_guard<std::mutex> lk(ctrl_mu_);
+        vad_hard_silence =
+            (!is_nearfield_speech && nearfield_silence_ms_ >= std::max(tt.end_of_turn_silence_ms + 300.0, 800.0));
+        hit_cap = (l2_utt_pcm_.size() >= max_utt_samples);
+      }
+
+      if (!vad_hard_silence && !hit_cap && (dec.token == ControlToken::Incomplete || is_nearfield_speech)) {
+        std::vector<float> utt_copy;
+        int bubble_tid = 0;
+        {
+          std::lock_guard<std::mutex> lk(ctrl_mu_);
+          l2_speech_slices_ += 1;
+          l2_post_silence_slices_ = 0;
+          l2_partial_counter_ += 1;
+          // Only refresh partial CTC while user is actively speaking (silence < 400ms) to prevent word flickering
+          if (nearfield_silence_ms_ < 400.0 && l2_partial_counter_ % 2 == 0 &&
+              l2_utt_pcm_.size() >= 4800 && frontend_->has_ctc_asr()) {
+            utt_copy = l2_utt_pcm_;
+            bubble_tid = turn_counter_ + 1;
+          }
+        }
+        if (!utt_copy.empty()) {
+          auto rich = frontend_->transcribe_pcm_rich(
+              utt_copy.data(), utt_copy.size(), cfg_.duplex.phase2_asr_language, true);
+          std::string clean = rich.clean_text();
+          if (!clean.empty() && StreamingTextChunker::has_speakable_content(clean)) {
+            emit_json(make_transcript_json("user", bubble_tid, false, clean));
+          }
+        }
+        continue;
+      }
+
+      bool should_eot = false;
+      std::vector<float> utt_pcm;
+      {
+        std::lock_guard<std::mutex> lk(ctrl_mu_);
+        l2_post_silence_slices_ += 1;
+        bool l2_eot = (dec.token == ControlToken::Response && nearfield_silence_ms_ >= 220.0);
+        bool silence_eot = (l2_post_silence_slices_ >= 2 && nearfield_silence_ms_ >= tt.end_of_turn_silence_ms);
+        if (l2_eot || silence_eot || vad_hard_silence || hit_cap) {
+          should_eot = true;
+          utt_pcm = std::move(l2_utt_pcm_);
+          l2_utt_pcm_.clear();
+          l2_pcm_buf_.clear();
+          l2_user_spoke_in_turn_ = false;
+          l2_speech_slices_ = 0;
+          l2_post_silence_slices_ = 0;
+          l2_partial_counter_ = 0;
+        }
+      }
+
+      if (should_eot) {
+        SenseVoiceRichResult rich;
+        if (frontend_->has_ctc_asr()) {
+          rich = frontend_->transcribe_pcm_rich(
+              utt_pcm.data(), utt_pcm.size(), cfg_.duplex.phase2_asr_language, true);
+        } else {
+          std::lock_guard<std::mutex> lk(ctrl_mu_);
+          rich.text = l2_browser_caption_;
+        }
+        {
+          std::lock_guard<std::mutex> lk(ctrl_mu_);
+          l2_browser_caption_.clear();
+        }
+        run_gpu([this]() { reset_l2_ctrl_state_gpu(); });
+
+        const bool use_rich = cfg_.duplex.phase2_use_rich_tags;
+        const std::string clean = rich.clean_text();
+        if (use_rich && rich.is_non_speech_noise()) {
+          std::lock_guard<std::mutex> lk(ctrl_mu_);
+          fsm_.transition(DuplexState::IDLE, "l2_non_speech:" + rich.event);
+        } else if (clean.empty() || !StreamingTextChunker::has_speakable_content(clean)) {
+          std::lock_guard<std::mutex> lk(ctrl_mu_);
+          fsm_.transition(DuplexState::IDLE, "l2_empty_utterance");
+        } else {
+          std::string llm_text = rich.format_llm_prompt_text(use_rich);
+          // Only trust SenseVoice auto-LID for TTS routing on substantive utterances (>= 4 chars)
+          std::string tts_lang =
+              (use_rich && StreamingTextChunker::utf8_char_count(clean) >= 4) ? rich.lang_code() : "";
+          trigger_assistant_turn(clean, llm_text, tts_lang);
+        }
+        break;
+      }
+    }
+    return;
+  }
+
+  // 3. SPEAKING: native L2 barge-in & backchannel monitoring while 2.9B speaks
+  if (st == DuplexState::SPEAKING) {
+    // High threshold triggers overlap onset; normal nearfield threshold tracks continuation cleanly
+    bool is_barge_onset = (vad_prob >= tt.barge_in_vad_threshold && vad_rms >= tt.nearfield_rms_threshold);
+    bool is_barge_cont = (is_barge_onset || is_nearfield_speech);
+    std::vector<std::vector<float>> ready_slices;
+    bool evaluate_short_burst = false;
+    {
+      std::lock_guard<std::mutex> lk(ctrl_mu_);
+      if (!is_barge_onset && l2_overlap_pcm_.empty()) return;
+
+      if (l2_overlap_pcm_.empty()) {
+        arbitrate_start_wall_ms_ = now_ms;
+        l2_overlap_silence_ms_ = 0.0;
+        l2_overlap_inc_slices_ = 0;
+        l2_overlap_pcm_.clear();
+        if (!pre_roll_pcm.empty()) {
+          l2_overlap_pcm_.insert(l2_overlap_pcm_.end(), pre_roll_pcm.begin(), pre_roll_pcm.end());
+        }
+        l2_overlap_pcm_.insert(l2_overlap_pcm_.end(), pcm_16k, pcm_16k + n);
+        l2_pcm_buf_ = l2_overlap_pcm_;
+      } else {
+        l2_overlap_pcm_.insert(l2_overlap_pcm_.end(), pcm_16k, pcm_16k + n);
+        l2_pcm_buf_.insert(l2_pcm_buf_.end(), pcm_16k, pcm_16k + n);
+        if (is_barge_cont) {
+          l2_overlap_silence_ms_ = 0.0;
+        } else {
+          l2_overlap_silence_ms_ += frame_ms;
+          // Evaluate crisp short commands (e.g. "不用了", "停") immediately once user stops speaking
+          if (l2_overlap_silence_ms_ >= 200.0 && l2_overlap_inc_slices_ == 0 && l2_overlap_pcm_.size() >= 4800) {
+            evaluate_short_burst = true;
+          } else if (l2_overlap_silence_ms_ >= 480.0 && l2_overlap_inc_slices_ == 0) {
+            l2_overlap_pcm_.clear();
+            l2_pcm_buf_.clear();
+            return;
+          }
+        }
+      }
+
+      while (l2_pcm_buf_.size() >= slice_samples) {
+        ready_slices.emplace_back(l2_pcm_buf_.begin(), l2_pcm_buf_.begin() + static_cast<std::ptrdiff_t>(slice_samples));
+        l2_pcm_buf_.erase(l2_pcm_buf_.begin(), l2_pcm_buf_.begin() + static_cast<std::ptrdiff_t>(slice_samples));
+      }
+    }
+
+    if (evaluate_short_burst && ready_slices.empty()) {
+      std::vector<float> ov_copy;
+      double ov_sil = 0.0;
+      {
+        std::lock_guard<std::mutex> lk(ctrl_mu_);
+        ov_copy = l2_overlap_pcm_;
+        ov_sil = l2_overlap_silence_ms_;
+      }
+      SenseVoiceRichResult rich_ov;
+      if (frontend_->has_ctc_asr()) {
+        rich_ov = frontend_->transcribe_pcm_rich(
+            ov_copy.data(), ov_copy.size(), cfg_.duplex.phase2_asr_language, true);
+      }
+      if (!rich_ov.is_non_speech_noise()) {
+        const std::string overlap_text = rich_ov.clean_text();
+        auto res = arbitrator_.evaluate_overlap(
+            static_cast<double>(ov_copy.size()) / 16.0, ov_sil, overlap_text);
+        if (res.verdict == ArbitrationVerdict::BARGE_IN) {
+          std::vector<float> carried;
+          {
+            std::lock_guard<std::mutex> lk(ctrl_mu_);
+            carried = std::move(l2_overlap_pcm_);
+            l2_overlap_pcm_.clear();
+            l2_pcm_buf_.clear();
+            l2_overlap_inc_slices_ = 0;
+          }
+          execute_barge_in_rollback("l2_barge_in:" + res.reason);
+          run_gpu([this]() { reset_l2_ctrl_state_gpu(); });
+          std::string llm_text = rich_ov.format_llm_prompt_text(cfg_.duplex.phase2_use_rich_tags);
+          std::string tts_lang = (cfg_.duplex.phase2_use_rich_tags &&
+                                  StreamingTextChunker::utf8_char_count(overlap_text) >= 4)
+                                     ? rich_ov.lang_code()
+                                     : "";
+          trigger_assistant_turn(overlap_text, llm_text, tts_lang);
+          return;
+        }
+      }
+      std::lock_guard<std::mutex> lk(ctrl_mu_);
+      l2_overlap_pcm_.clear();
+      l2_pcm_buf_.clear();
+      return;
+    }
+
+    for (const auto& chunk : ready_slices) {
+      auto dec = step_l2_control_slice(chunk.data(), chunk.size(), true, false);
+      if (dec.token == ControlToken::Incomplete) {
+        std::vector<float> ov_copy;
+        double ov_sil = 0.0;
+        int inc_slices = 0;
+        {
+          std::lock_guard<std::mutex> lk(ctrl_mu_);
+          l2_overlap_inc_slices_ += 1;
+          inc_slices = l2_overlap_inc_slices_;
+          ov_copy = l2_overlap_pcm_;
+          ov_sil = l2_overlap_silence_ms_;
+        }
+
+        SenseVoiceRichResult rich_ov;
+        if (frontend_->has_ctc_asr()) {
+          rich_ov = frontend_->transcribe_pcm_rich(
+              ov_copy.data(), ov_copy.size(), cfg_.duplex.phase2_asr_language, true);
+        }
+
+        // Anti-interrupt shield for cough / sneeze / BGM / applause / laughter-only
+        if (cfg_.duplex.phase2_use_rich_tags && rich_ov.is_non_speech_noise()) {
+          std::lock_guard<std::mutex> lk(ctrl_mu_);
+          l2_overlap_pcm_.clear();
+          l2_pcm_buf_.clear();
+          l2_overlap_inc_slices_ = 0;
+          break;
+        }
+
+        const std::string overlap_text = rich_ov.clean_text();
+        const std::string clean_norm = Phase1Arbitrator::normalize_text(overlap_text);
+        auto res = arbitrator_.evaluate_overlap(
+            static_cast<double>(ov_copy.size()) / 16.0, ov_sil, overlap_text);
+
+        if (res.verdict == ArbitrationVerdict::BACKCHANNEL && inc_slices < 2) {
+          int cur_tid = 0;
+          {
+            std::lock_guard<std::mutex> lk(ctrl_mu_);
+            cur_tid = turn_counter_;
+            l2_overlap_pcm_.clear();
+            l2_pcm_buf_.clear();
+            l2_overlap_inc_slices_ = 0;
+          }
+          if (!clean_norm.empty()) {
+            emit_json(make_transcript_json("user", cur_tid, true, "[附和已忽略] " + overlap_text));
+          }
+          break;
+        }
+
+        if (res.verdict == ArbitrationVerdict::BARGE_IN ||
+            (inc_slices >= 2 && StreamingTextChunker::utf8_char_count(clean_norm) >= 2)) {
+          std::vector<float> carried;
+          {
+            std::lock_guard<std::mutex> lk(ctrl_mu_);
+            carried = std::move(l2_overlap_pcm_);
+            l2_overlap_pcm_.clear();
+            l2_pcm_buf_.clear();
+            l2_overlap_inc_slices_ = 0;
+          }
+          execute_barge_in_rollback("l2_barge_in:" + res.reason);
+          // Reset L2 control state back to fresh ctrl_init_state so post-barge-in LISTENING never drifts
+          run_gpu([this]() { reset_l2_ctrl_state_gpu(); });
+          int next_tid = 0;
+          {
+            std::lock_guard<std::mutex> lk(ctrl_mu_);
+            l2_utt_pcm_ = std::move(carried);
+            l2_user_spoke_in_turn_ = true;
+            l2_speech_slices_ = 1;
+            l2_post_silence_slices_ = 0;
+            l2_partial_counter_ = 0;
+            next_tid = turn_counter_ + 1;
+            fsm_.transition(DuplexState::LISTENING, "l2_barge_in_listening");
+          }
+          if (!clean_norm.empty()) {
+            emit_json(make_transcript_json("user", next_tid, false, overlap_text));
+          }
+          break;
+        }
+      } else {
+        std::lock_guard<std::mutex> lk(ctrl_mu_);
+        if (l2_overlap_silence_ms_ >= 360.0) {
+          l2_overlap_pcm_.clear();
+          l2_pcm_buf_.clear();
+          l2_overlap_inc_slices_ = 0;
+          break;
+        }
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Browser ASR / Direct Text / Manual Barge-In APIs
+// ---------------------------------------------------------------------------
+
+void DuplexOrchestrator::check_browser_listening_endpoint(double now_ms) {
+  // Caller holds ctrl_mu_
+  const auto& tt = cfg_.duplex.turn_taking;
+  double since_partial = (browser_partial_updated_ms_ > 0.0) ? (now_ms - browser_partial_updated_ms_) : 0.0;
+  double since_start = (browser_listening_started_ms_ > 0.0) ? (now_ms - browser_listening_started_ms_) : 0.0;
+
+  bool nearfield_ended = (nearfield_silence_ms_ >= tt.browser_endpoint_silence_ms && since_partial >= 350.0);
+  bool partial_stalled = (since_partial >= tt.browser_partial_timeout_ms);
+  bool hit_cap = (since_start >= tt.max_listening_ms);
+  if (!(nearfield_ended || partial_stalled || hit_cap)) return;
+
+  std::string pending = trim_copy(browser_partial_text_);
+  clear_browser_partial_state();
+  if (!pending.empty() && has_recent_nearfield_speech(now_ms, 4000.0)) {
+    last_auto_committed_text_ = pending;
+    last_auto_committed_ms_ = now_ms;
+    ctrl_mu_.unlock();
+    trigger_assistant_turn(pending);
+    ctrl_mu_.lock();
+  } else {
+    fsm_.transition(DuplexState::IDLE, "browser_listening_timeout_bystander");
+  }
+}
+
+void DuplexOrchestrator::handle_text_turn(const std::string& text) {
+  handle_browser_asr_transcript(text, true, false);
+}
+
+void DuplexOrchestrator::handle_browser_asr_transcript(
+    const std::string& text, bool is_final, bool from_mic_asr) {
+  std::string clean = trim_copy(text);
+  if (clean.empty()) return;
+
+  if (l2_hybrid_ && from_mic_asr) {
+    if (frontend_ && frontend_->has_ctc_asr()) return;
+    int tid = 0;
+    {
+      std::lock_guard<std::mutex> lk(ctrl_mu_);
+      l2_browser_caption_ = clean;
+      if (!l2_user_bubble_turn_id_.has_value()) {
+        l2_user_bubble_turn_id_ = turn_counter_ + 1;
+      }
+      tid = *l2_user_bubble_turn_id_;
+    }
+    emit_json(make_transcript_json("user", tid, is_final, clean));
+    return;
+  }
+
+  const double now = steady_now_ms();
+  DuplexState st = DuplexState::IDLE;
+  {
+    std::lock_guard<std::mutex> lk(ctrl_mu_);
+    if (from_mic_asr && is_final && !last_auto_committed_text_.empty() &&
+        (now - last_auto_committed_ms_) < 4000.0 &&
+        (clean == last_auto_committed_text_ ||
+         clean.rfind(last_auto_committed_text_, 0) == 0 ||
+         last_auto_committed_text_.rfind(clean, 0) == 0)) {
+      last_auto_committed_text_.clear();
+      return;
+    }
+
+    if (from_mic_asr && !has_recent_nearfield_speech(now, 1200.0)) {
+      if (fsm_.state() == DuplexState::LISTENING && browser_partial_text_.empty()) {
+        fsm_.transition(DuplexState::IDLE, "bystander_murmur_ignored");
+      }
+      return;
+    }
+
+    if (from_mic_asr && !is_final && fsm_.state() == DuplexState::LISTENING &&
+        audio_frames_received_ > 0 && nearfield_silence_ms_ >= 450.0 &&
+        !browser_partial_text_.empty()) {
+      return;
+    }
+
+    st = fsm_.state();
+  }
+
+  if (st == DuplexState::SPEAKING || st == DuplexState::ARBITRATING) {
+    auto res = arbitrator_.evaluate_overlap(is_final ? 420.0 : 220.0, is_final ? 200.0 : 0.0, clean);
+    if (res.verdict == ArbitrationVerdict::BACKCHANNEL) {
+      int cur_tid = 0;
+      {
+        std::lock_guard<std::mutex> lk(ctrl_mu_);
+        cur_tid = turn_counter_;
+      }
+      emit_json(make_transcript_json("user", cur_tid, true, "[附和已忽略] " + clean));
+      return;
+    }
+    if (res.verdict == ArbitrationVerdict::BARGE_IN || is_final) {
+      {
+        std::lock_guard<std::mutex> lk(ctrl_mu_);
+        arbitrate_start_wall_ms_ = now;
+        clear_browser_partial_state();
+      }
+      execute_barge_in_rollback("browser_barge_in:" + res.reason);
+      if (is_final) {
+        trigger_assistant_turn(clean);
+      } else {
+        std::lock_guard<std::mutex> lk(ctrl_mu_);
+        browser_partial_text_ = clean;
+        browser_partial_updated_ms_ = now;
+        browser_listening_started_ms_ = now;
+        fsm_.transition(DuplexState::LISTENING, "browser_barge_in_partial");
+      }
+      return;
+    }
+  }
+
+  if (is_final) {
+    {
+      std::lock_guard<std::mutex> lk(ctrl_mu_);
+      clear_browser_partial_state();
+    }
+    trigger_assistant_turn(clean);
+  } else {
+    int tid = 0;
+    {
+      std::lock_guard<std::mutex> lk(ctrl_mu_);
+      if (fsm_.state() == DuplexState::IDLE) {
+        browser_listening_started_ms_ = now;
+        fsm_.transition(DuplexState::LISTENING, "browser_partial");
+      }
+      if (clean != browser_partial_text_) {
+        browser_partial_text_ = clean;
+        browser_partial_updated_ms_ = now;
+      }
+      tid = turn_counter_ + 1;
+    }
+    emit_json(make_transcript_json("user", tid, false, clean));
+  }
+}
+
+std::optional<RollbackResult> DuplexOrchestrator::force_barge_in(const std::string& new_user_text) {
+  {
+    std::lock_guard<std::mutex> lk(ctrl_mu_);
+    arbitrate_start_wall_ms_ = steady_now_ms();
+  }
+  auto rb = execute_barge_in_rollback("manual_barge_in");
+  std::string clean = trim_copy(new_user_text);
+  if (!clean.empty()) {
+    trigger_assistant_turn(clean);
+  } else {
+    std::lock_guard<std::mutex> lk(ctrl_mu_);
+    fsm_.transition(DuplexState::IDLE, "manual_barge_in_stopped");
+  }
+  return rb;
+}
+
+// ---------------------------------------------------------------------------
+// Cascade Cancel + Playback-PTS State Rollback
+// ---------------------------------------------------------------------------
+
+std::shared_ptr<DuplexOrchestrator::TurnContext> DuplexOrchestrator::cancel_active_turn(
+    const std::string& reason) {
+  std::shared_ptr<TurnContext> turn;
+  {
+    std::lock_guard<std::mutex> lk(ctrl_mu_);
+    turn = std::move(active_turn_);
+  }
+  if (!turn) return nullptr;
+
+  turn->cancel.store(true);
+  {
+    std::lock_guard<std::mutex> lk(turn->inflight_mu);
+  }
+  turn->inflight_cv.notify_all();
+  {
+    auto end_slot = std::make_shared<PrefetchSlot>();
+    end_slot->is_end = true;
+    std::lock_guard<std::mutex> lk(turn->queue_mu);
+    for (auto& s : turn->tts_queue) {
+      if (s) s->cv.notify_all();
+    }
+    turn->tts_queue.push_back(std::move(end_slot));
+  }
+  turn->queue_cv.notify_all();
+
+  // Only emit FLUSH_AUDIO if the previous turn is actually still running/playing
+  const bool was_still_active =
+      (!turn->gen_done.load() || !turn->tts_done.load() || sink_.is_playing());
+  if (was_still_active) {
+    sink_.flush(turn->turn_id, reason);
+    emit_json(make_flush_audio_json(turn->turn_id, reason));
+  }
+
+  if (turn->gen_thread.joinable()) turn->gen_thread.join();
+  if (turn->tts_thread.joinable()) turn->tts_thread.join();
+  if (turn->progress_thread.joinable()) turn->progress_thread.join();
+  return turn;
+}
+
+std::optional<RollbackResult> DuplexOrchestrator::execute_barge_in_rollback(const std::string& reason) {
+  {
+    std::lock_guard<std::mutex> lk(ctrl_mu_);
+    fsm_.transition(DuplexState::ROLLING_BACK, reason);
+  }
+  const double played_ms = get_effective_played_ms();
+  auto turn = cancel_active_turn(reason);
+
+  int turn_id = 0;
+  std::string full_gen;
+  if (turn) {
+    turn_id = turn->turn_id;
+    std::lock_guard<std::mutex> lk(turn->text_mu);
+    full_gen = turn->full_generated_text;
+  } else {
+    std::lock_guard<std::mutex> lk(ctrl_mu_);
+    turn_id = turn_counter_;
+  }
+
+  auto rb = run_gpu([&]() {
+    return ring_.rollback_to_pts(played_ms, *state_, turn_id, full_gen, true);
+  });
+  if (tts_) tts_->warmup_async();
+
+  if (rb.has_value()) {
+    double barge_in_ms = rb->restore_dma_ms;
+    {
+      std::lock_guard<std::mutex> lk(ctrl_mu_);
+      pending_pre_assistant_continuation_ = rb->target_meta.is_pre_assistant;
+      pending_interrupted_prefix_ = !pending_pre_assistant_continuation_;
+      rwkv_context_ = rb->target_meta.rwkv_context;
+      rwkv_elapsed_tokens_ = rb->target_meta.token_count;
+      if (arbitrate_start_wall_ms_ > 0.0) {
+        barge_in_ms = steady_now_ms() - arbitrate_start_wall_ms_;
+      }
+    }
+    emit_json(make_rollback_json(
+        turn_id, reason, played_ms, rb->target_meta.snapshot_id,
+        rb->restore_dma_ms, rb->kept_text, rb->discarded_text));
+    emit_json(make_transcript_json(
+        "assistant", turn_id, true, rb->kept_text, "", rb->discarded_text));
+    emit_json(make_context_snapshot_json(
+        turn_id, rb->target_meta.token_count, rb->target_meta.rwkv_context,
+        "rollback_snap_#" + std::to_string(rb->target_meta.snapshot_id)));
+    emit_latency_metrics(turn_id, std::nullopt, barge_in_ms, std::nullopt, rb->restore_dma_ms);
+  }
+  return rb;
+}
+
+// ---------------------------------------------------------------------------
+// Assistant Generation & Streaming TTS Pipeline
+// ---------------------------------------------------------------------------
+
+void DuplexOrchestrator::trigger_assistant_turn(
+    const std::string& display_user_text,
+    const std::string& llm_user_text,
+    const std::string& preferred_tts_lang) {
+  cancel_active_turn("superseded_by_new_turn");
+
+  int turn_id = 0;
+  bool interrupted_prev = false;
+  bool pre_assistant_cont = false;
+  auto turn = std::make_shared<TurnContext>();
+
+  {
+    std::lock_guard<std::mutex> lk(ctrl_mu_);
+    turn_counter_ += 1;
+    turn_id = turn_counter_;
+    interrupted_prev = pending_interrupted_prefix_;
+    pre_assistant_cont = pending_pre_assistant_continuation_;
+    pending_interrupted_prefix_ = false;
+    pending_pre_assistant_continuation_ = false;
+
+    turn->turn_id = turn_id;
+    turn->started_at_ms = steady_now_ms();
+    turn->preferred_tts_lang = preferred_tts_lang;
+    active_turn_ = turn;
+  }
+
+  emit_json(make_transcript_json("user", turn_id, true, display_user_text));
+  {
+    std::lock_guard<std::mutex> lk(ctrl_mu_);
+    fsm_.transition(DuplexState::SPEAKING, "assistant_turn_" + std::to_string(turn_id));
+  }
+
+  std::string prompt_text = trim_copy(llm_user_text.empty() ? display_user_text : llm_user_text);
+  turn->tts_thread = std::thread([this, turn]() { tts_turn_worker(turn); });
+  turn->progress_thread = std::thread([this, turn]() {
+    // Sync white ("committed") subtitle strictly to real WebRTC audio playback PTS (not enqueue speed!)
+    auto utf8_prefix = [](const std::string& s, size_t max_chars) -> std::string {
+      size_t i = 0;
+      size_t chars = 0;
+      while (i < s.size() && chars < max_chars) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        size_t len = 1;
+        if ((c & 0x80) == 0) len = 1;
+        else if ((c & 0xE0) == 0xC0) len = 2;
+        else if ((c & 0xF0) == 0xE0) len = 3;
+        else if ((c & 0xF8) == 0xF0) len = 4;
+        i = std::min(s.size(), i + len);
+        ++chars;
+      }
+      return s.substr(0, i);
+    };
+
+    std::string last_emitted_committed;
+    while (!turn->cancel.load() && !closed_.load()) {
+      const double played = get_effective_played_ms();
+      std::string computed_committed;
+      {
+        std::lock_guard<std::mutex> mlk(turn->milestone_mu);
+        for (const auto& m : turn->milestones) {
+          if (played >= m.end_pts_ms) {
+            computed_committed = m.committed_up_to;
+          } else if (played > m.start_pts_ms && m.end_pts_ms > m.start_pts_ms) {
+            // Smooth karaoke-style character sync within the currently spoken clause!
+            double frac = std::clamp((played - m.start_pts_ms) / (m.end_pts_ms - m.start_pts_ms), 0.0, 1.0);
+            if (m.committed_up_to.size() >= m.prev_committed.size() &&
+                m.committed_up_to.compare(0, m.prev_committed.size(), m.prev_committed) == 0) {
+              std::string delta = m.committed_up_to.substr(m.prev_committed.size());
+              size_t total_chars = StreamingTextChunker::utf8_char_count(delta);
+              size_t spoken_chars = static_cast<size_t>(std::floor(frac * static_cast<double>(total_chars)));
+              computed_committed = m.prev_committed + utf8_prefix(delta, spoken_chars);
+            } else {
+              computed_committed = m.prev_committed;
+            }
+            break;
+          } else {
+            break;
+          }
+        }
+      }
+
+      if (computed_committed.size() > last_emitted_committed.size()) {
+        std::string full_now;
+        {
+          std::lock_guard<std::mutex> tlk(turn->text_mu);
+          turn->committed_spoken_text = computed_committed;
+          full_now = turn->full_generated_text;
+        }
+        last_emitted_committed = computed_committed;
+        std::string spec = (full_now.size() >= computed_committed.size())
+                               ? full_now.substr(computed_committed.size())
+                               : std::string{};
+        emit_json(make_transcript_json("assistant", turn->turn_id, false, computed_committed, spec));
+      }
+
+      if (turn->gen_done.load() && turn->tts_done.load() && !sink_.is_playing()) {
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+  });
+  turn->gen_thread = std::thread([this, turn, prompt_text = std::move(prompt_text),
+                                  interrupted_prev, pre_assistant_cont]() mutable {
+    generate_turn_worker(turn, std::move(prompt_text), interrupted_prev, pre_assistant_cont);
+  });
+}
+
+void DuplexOrchestrator::generate_turn_worker(
+    std::shared_ptr<TurnContext> turn,
+    std::string prompt_user_text,
+    bool interrupted_prev,
+    bool pre_assistant_cont) {
+  StreamingTextChunker chunker;
+  const auto sampling = cfg_.sampling;
+
+  std::string user_part;
+  if (pre_assistant_cont) {
+    user_part = format_user_continuation(prompt_user_text);
+  } else if (interrupted_prev) {
+    user_part = format_user_only(prompt_user_text, true);
+  } else {
+    user_part = format_user_only(prompt_user_text, has_system_prefilled_ || turn->turn_id > 1);
+  }
+
+  try {
+    // 1. Decay cross-turn repetition penalties (instead of zeroing!) + lightly penalize previous
+    // turn's opening tokens so RWKV-7 never locks into a multi-turn copy-attractor loop!
+    std::vector<int> prev_open_toks;
+    std::string ctx_before_turn;
+    {
+      std::lock_guard<std::mutex> lk(ctrl_mu_);
+      prev_open_toks = last_assistant_opening_tokens_;
+      ctx_before_turn = rwkv_context_;
+    }
+    const std::string ctx_after_user = ctx_before_turn + user_part;
+    const std::string ctx_after_open = ctx_after_user + kAssistantThinkFastPrefix;
+    int open_elapsed = 0;
+    run_gpu([&]() {
+      engine_.decay_sampler(*state_, 0.65f, prev_open_toks, 0.9f);
+      auto user_ids = engine_.encode(user_part);
+      engine_.forward_prefill(*state_, user_ids, cfg_.rwkv.prefill_chunk_size);
+      ring_.capture(*state_, turn->turn_id, engine_.get_elapsed(*state_), "", true, true, ctx_after_user);
+      auto open_ids = engine_.encode(kAssistantThinkFastPrefix);
+      engine_.forward_prefill(*state_, open_ids, cfg_.rwkv.prefill_chunk_size);
+      open_elapsed = engine_.get_elapsed(*state_);
+    });
+    {
+      std::lock_guard<std::mutex> lk(ctrl_mu_);
+      rwkv_context_ = ctx_after_open;
+      rwkv_elapsed_tokens_ = open_elapsed;
+    }
+    emit_json(make_context_snapshot_json(turn->turn_id, open_elapsed, ctx_after_open, "user_prefill"));
+
+    double decode_ms_total = 0.0;
+    int gen_tokens = 0;
+    std::vector<int> pending_ids;
+    std::vector<int> cur_opening_toks;
+    cur_opening_toks.reserve(20);
+    std::string full_text;
+
+    auto is_stop_tok = [&](int tok) {
+      return std::find(sampling.stop_tokens.begin(), sampling.stop_tokens.end(), tok) !=
+             sampling.stop_tokens.end();
+    };
+
+    auto enqueue_prefetch_clause = [&](std::string clause, int snap_id, std::string snap_text) {
+      auto slot = std::make_shared<PrefetchSlot>();
+      slot->clause = std::move(clause);
+      slot->snapshot_id = snap_id;
+      slot->committed_up_to = std::move(snap_text);
+
+      // Serialize over 1 warm persistent Edge-TTS WebSocket connection (0% Microsoft rate-limit drops,
+      // ~450ms per clause vs 2-4s playback duration -> 0ms inter-clause gap & 100% reliable first clause!)
+      if (tts_) {
+        slot->worker = std::thread([this, turn, slot]() {
+          constexpr int kMaxConcurrentTts = 1;
+          {
+            std::unique_lock<std::mutex> lk(turn->inflight_mu);
+            turn->inflight_cv.wait(lk, [&]() {
+              return turn->cancel.load() || closed_.load() || turn->inflight_tts < kMaxConcurrentTts;
+            });
+            if (turn->cancel.load() || closed_.load()) {
+              std::lock_guard<std::mutex> slk(slot->mu);
+              slot->done = true;
+              slot->cv.notify_all();
+              return;
+            }
+            turn->inflight_tts += 1;
+          }
+
+          try {
+            tts_->synthesize_stream(
+                slot->clause,
+                turn->preferred_tts_lang,
+                turn->cancel,
+                [&](const AudioChunk& chunk) {
+                  if (turn->cancel.load() || chunk.pcm_f32.empty()) return;
+                  {
+                    std::lock_guard<std::mutex> slk(slot->mu);
+                    slot->chunks.push_back(chunk);
+                  }
+                  slot->cv.notify_one();
+                });
+          } catch (const std::exception& exc) {
+            std::cerr << "[DuplexOrchestrator] TTS prefetch error for '" << slot->clause
+                      << "': " << exc.what() << "\n";
+          }
+
+          {
+            std::lock_guard<std::mutex> slk(slot->mu);
+            slot->done = true;
+          }
+          slot->cv.notify_all();
+
+          {
+            std::lock_guard<std::mutex> lk(turn->inflight_mu);
+            turn->inflight_tts -= 1;
+          }
+          turn->inflight_cv.notify_one();
+        });
+      } else {
+        slot->done = true;
+      }
+
+      {
+        std::lock_guard<std::mutex> lk(turn->queue_mu);
+        turn->tts_queue.push_back(std::move(slot));
+      }
+      turn->queue_cv.notify_one();
+    };
+
+    for (int step = 0; step < sampling.max_tokens_per_turn; ++step) {
+      if (turn->cancel.load() || closed_.load()) break;
+      const bool prev_ends_nl = (!full_text.empty() && full_text.back() == '\n');
+
+      struct StepOut {
+        int tok = 0;
+        bool stop = false;
+        double ms = 0.0;
+      };
+      auto out = run_gpu([&]() -> StepOut {
+        const double t0 = steady_now_ms();
+        int tok = engine_.sample(*state_, sampling);
+        if (is_stop_tok(tok) || (prev_ends_nl && tok == kTokRwkvUser)) {
+          return {tok, true, steady_now_ms() - t0};
+        }
+        engine_.forward_decode(*state_, tok);
+        return {tok, false, steady_now_ms() - t0};
+      });
+
+      if (turn->cancel.load() || closed_.load()) break;
+      if (out.stop) {
+        while (!full_text.empty() && full_text.back() == '\n') full_text.pop_back();
+        chunker.strip_role_markers();
+        {
+          std::lock_guard<std::mutex> lk(turn->text_mu);
+          turn->full_generated_text = full_text;
+        }
+        break;
+      }
+
+      gen_tokens += 1;
+      decode_ms_total += out.ms;
+      if (cur_opening_toks.size() < 20) {
+        cur_opening_toks.push_back(out.tok);
+      }
+      pending_ids.push_back(out.tok);
+      std::string piece = engine_.decode(pending_ids);
+      if (is_incomplete_utf8(piece) && pending_ids.size() < 6) {
+        continue;
+      }
+      pending_ids.clear();
+      full_text += piece;
+
+      // Guard against explicit role-turn markers
+      bool role_stop = false;
+      static constexpr std::array<const char*, 5> kRoleMarkers = {
+          "\nUser:", "\nAssistant:", "\nSystem:", "\nUser", "\nAssistant",
+      };
+      for (const char* marker : kRoleMarkers) {
+        auto pos = full_text.find(marker);
+        if (pos != std::string::npos) {
+          full_text.resize(pos);
+          while (!full_text.empty() && full_text.back() == '\n') full_text.pop_back();
+          chunker.strip_role_markers();
+          role_stop = true;
+          break;
+        }
+      }
+
+      std::string committed_now;
+      {
+        std::lock_guard<std::mutex> lk(turn->text_mu);
+        turn->full_generated_text = full_text;
+        committed_now = turn->committed_spoken_text;
+      }
+      if (role_stop) break;
+
+      std::string spec = (full_text.size() >= committed_now.size())
+                             ? full_text.substr(committed_now.size())
+                             : std::string{};
+      emit_json(make_transcript_json("assistant", turn->turn_id, false, committed_now, spec));
+
+      auto clauses = chunker.feed(piece);
+      for (auto& clause : clauses) {
+        if (turn->cancel.load()) break;
+        std::string snap_text = full_text;
+        std::string snap_ctx = ctx_after_open + snap_text;
+        auto snap = run_gpu([&]() {
+          return ring_.capture(*state_, turn->turn_id, engine_.get_elapsed(*state_), snap_text,
+                               false, false, snap_ctx);
+        });
+        {
+          std::lock_guard<std::mutex> lk(ctrl_mu_);
+          rwkv_context_ = snap_ctx;
+          rwkv_elapsed_tokens_ = snap.token_count;
+        }
+        emit_json(make_context_snapshot_json(turn->turn_id, snap.token_count, snap_ctx, "generating"));
+        enqueue_prefetch_clause(std::move(clause), snap.snapshot_id, std::move(snap_text));
+      }
+    }
+
+    if (!turn->cancel.load() && !closed_.load()) {
+      std::string tail = chunker.flush();
+      if (!tail.empty()) {
+        std::string snap_text = full_text;
+        std::string snap_ctx = ctx_after_open + snap_text;
+        auto snap = run_gpu([&]() {
+          return ring_.capture(*state_, turn->turn_id, engine_.get_elapsed(*state_), snap_text,
+                               false, false, snap_ctx);
+        });
+        {
+          std::lock_guard<std::mutex> lk(ctrl_mu_);
+          rwkv_context_ = snap_ctx;
+          rwkv_elapsed_tokens_ = snap.token_count;
+        }
+        emit_json(make_context_snapshot_json(turn->turn_id, snap.token_count, snap_ctx, "turn_complete"));
+        enqueue_prefetch_clause(std::move(tail), snap.snapshot_id, std::move(snap_text));
+      } else {
+        std::string final_ctx = ctx_after_open + full_text;
+        int final_elapsed = run_gpu([&]() { return engine_.get_elapsed(*state_); });
+        {
+          std::lock_guard<std::mutex> lk(ctrl_mu_);
+          rwkv_context_ = final_ctx;
+          rwkv_elapsed_tokens_ = final_elapsed;
+        }
+        emit_json(make_context_snapshot_json(turn->turn_id, final_elapsed, final_ctx, "turn_complete"));
+      }
+      if (gen_tokens > 0) {
+        emit_latency_metrics(turn->turn_id, std::nullopt, std::nullopt, decode_ms_total / gen_tokens);
+      }
+    }
+    if (!cur_opening_toks.empty()) {
+      std::lock_guard<std::mutex> lk(ctrl_mu_);
+      last_assistant_opening_tokens_ = std::move(cur_opening_toks);
+    }
+  } catch (const std::exception& exc) {
+    std::cerr << "[DuplexOrchestrator] generate_turn error: " << exc.what() << "\n";
+  }
+
+  turn->gen_done.store(true);
+  {
+    auto end_slot = std::make_shared<PrefetchSlot>();
+    end_slot->is_end = true;
+    std::lock_guard<std::mutex> lk(turn->queue_mu);
+    turn->tts_queue.push_back(std::move(end_slot));
+  }
+  turn->queue_cv.notify_one();
+}
+
+void DuplexOrchestrator::tts_turn_worker(std::shared_ptr<TurnContext> turn) {
+  auto drain_and_join_remaining = [&]() {
+    std::deque<std::shared_ptr<PrefetchSlot>> leftover;
+    {
+      std::lock_guard<std::mutex> lk(turn->queue_mu);
+      leftover.swap(turn->tts_queue);
+    }
+    for (auto& s : leftover) {
+      if (s) {
+        s->cv.notify_all();
+        if (s->worker.joinable()) s->worker.join();
+      }
+    }
+  };
+
+  while (true) {
+    std::shared_ptr<PrefetchSlot> slot;
+    {
+      std::unique_lock<std::mutex> lk(turn->queue_mu);
+      turn->queue_cv.wait(lk, [&]() { return turn->cancel.load() || !turn->tts_queue.empty(); });
+      if (turn->cancel.load()) break;
+      slot = std::move(turn->tts_queue.front());
+      turn->tts_queue.pop_front();
+    }
+    if (!slot || slot->is_end || turn->cancel.load()) {
+      if (slot && slot->worker.joinable()) slot->worker.join();
+      break;
+    }
+
+    std::optional<double> first_start_pts;
+    std::optional<double> last_end_pts;
+
+    // Stream prefetched chunks in strict order with 0ms inter-clause wait
+    while (true) {
+      AudioChunk chunk;
+      bool got_chunk = false;
+      {
+        std::unique_lock<std::mutex> slk(slot->mu);
+        slot->cv.wait_for(slk, std::chrono::milliseconds(25), [&]() {
+          return turn->cancel.load() || !slot->chunks.empty() || slot->done;
+        });
+        if (turn->cancel.load()) break;
+        if (!slot->chunks.empty()) {
+          chunk = std::move(slot->chunks.front());
+          slot->chunks.pop_front();
+          got_chunk = true;
+        } else if (slot->done) {
+          break;
+        }
+      }
+      if (got_chunk && !chunk.pcm_f32.empty()) {
+        auto [start_pts, end_pts] = sink_.enqueue_audio(
+            chunk.pcm_f32.data(), chunk.pcm_f32.size(), chunk.sample_rate,
+            turn->turn_id, slot->snapshot_id);
+        if (!first_start_pts.has_value()) first_start_pts = start_pts;
+        last_end_pts = end_pts;
+
+        if (!turn->first_audio_sent) {
+          turn->first_audio_sent = true;
+          double ttfa = steady_now_ms() - turn->started_at_ms;
+          emit_latency_metrics(turn->turn_id, ttfa);
+        }
+      }
+    }
+
+    if (slot->worker.joinable()) slot->worker.join();
+    if (turn->cancel.load()) break;
+
+    if (first_start_pts.has_value() && last_end_pts.has_value()) {
+      ring_.bind_audio_pts(slot->snapshot_id, *first_start_pts, *last_end_pts);
+      std::lock_guard<std::mutex> mlk(turn->milestone_mu);
+      std::string prev = turn->milestones.empty() ? std::string{} : turn->milestones.back().committed_up_to;
+      turn->milestones.push_back(SpokenMilestone{
+          *first_start_pts, *last_end_pts, std::move(prev), slot->committed_up_to});
+    }
+  }
+
+  // Always join any remaining queued prefetch threads before exiting (especially after barge-in!)
+  while (!turn->gen_done.load() && turn->cancel.load()) {
+    drain_and_join_remaining();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  drain_and_join_remaining();
+
+  turn->tts_done.store(true);
+
+  if (!turn->cancel.load() && !closed_.load()) {
+    // Wait for outbound WebRTC audio buffer to finish draining BEFORE marking bubble final/all-white!
+    while (!turn->cancel.load() && !closed_.load() && sink_.is_playing()) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    }
+    if (!turn->cancel.load() && !closed_.load()) {
+      std::string full_final;
+      {
+        std::lock_guard<std::mutex> lk(turn->text_mu);
+        turn->committed_spoken_text = turn->full_generated_text;
+        full_final = turn->full_generated_text;
+      }
+      emit_json(make_transcript_json("assistant", turn->turn_id, true, full_final));
+      std::lock_guard<std::mutex> lk(ctrl_mu_);
+      if (active_turn_.get() == turn.get()) {
+        fsm_.transition(DuplexState::IDLE, "playback_completed");
+      }
+    }
+  }
+}
+
+void DuplexOrchestrator::emit_latency_metrics(
+    int turn_id,
+    std::optional<double> ttfa_ms,
+    std::optional<double> barge_in_ms,
+    std::optional<double> rwkv_decode_ms_per_tok,
+    std::optional<double> ring_restore_ms) {
+  auto st = ring_.stats();
+  auto vram = engine_.vram_info_mb();
+  emit_json(make_latency_metrics_json(
+      turn_id,
+      ttfa_ms,
+      barge_in_ms,
+      rwkv_decode_ms_per_tok,
+      st.last_capture_ms,
+      ring_restore_ms.value_or(st.last_restore_ms),
+      st.used_slots,
+      st.capacity,
+      vram ? std::optional<double>(vram->first) : std::nullopt,
+      vram ? std::optional<double>(vram->second) : std::nullopt));
+}
+
+void DuplexOrchestrator::wait_active_turn_done(int timeout_ms) {
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  while (std::chrono::steady_clock::now() < deadline) {
+    std::shared_ptr<TurnContext> t;
+    {
+      std::lock_guard<std::mutex> lk(ctrl_mu_);
+      t = active_turn_;
+    }
+    if (!t || (t->gen_done.load() && t->tts_done.load() && !sink_.is_playing())) {
+      return;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+}
+
+void DuplexOrchestrator::close() {
+  if (closed_.exchange(true)) return;
+  cancel_active_turn("session_closed");
+
+  // Clean up GPU states on GPU worker thread before stopping it
+  if (gpu_thread_.joinable()) {
+    try {
+      run_gpu([this]() {
+        state_.reset();
+        l2_ctrl_state_.reset();
+        l2_ctrl_init_state_.reset();
+      });
+    } catch (...) {
+    }
+    {
+      std::lock_guard<std::mutex> lk(gpu_mu_);
+      gpu_stop_ = true;
+    }
+    gpu_cv_.notify_all();
+    gpu_thread_.join();
+  }
+}
+
+}  // namespace rwkv_duplex

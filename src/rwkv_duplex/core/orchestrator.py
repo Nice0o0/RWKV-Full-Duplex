@@ -1237,11 +1237,25 @@ class DuplexOrchestrator:
                     )
                 )
 
-                if dec.control_token == ControlToken.INCOMPLETE or is_nearfield_speech:
+                vad_hard_silence = (
+                    not is_nearfield_speech
+                    and self._nearfield_silence_ms >= max(tt.end_of_turn_silence_ms + 300.0, 800.0)
+                )
+                hit_cap = self._l2_utt_pcm.size >= max_utt_samples
+
+                if (
+                    not vad_hard_silence
+                    and not hit_cap
+                    and (dec.control_token == ControlToken.INCOMPLETE or is_nearfield_speech)
+                ):
                     self._l2_speech_slices += 1
                     self._l2_post_silence_slices = 0
                     self._l2_partial_counter += 1
-                    if self._l2_partial_counter % 2 == 0 and self._l2_utt_pcm.size >= 4800:
+                    if (
+                        self._nearfield_silence_ms < 400.0
+                        and self._l2_partial_counter % 2 == 0
+                        and self._l2_utt_pcm.size >= 4800
+                    ):
                         partial = await self._transcribe_l2_pcm(self._l2_utt_pcm)
                         if partial and _PUNCT_ONLY_RE.sub("", partial):
                             self._emit(
@@ -1263,9 +1277,8 @@ class DuplexOrchestrator:
                     self._l2_post_silence_slices >= 2
                     and self._nearfield_silence_ms >= tt.end_of_turn_silence_ms
                 )
-                hit_cap = self._l2_utt_pcm.size >= max_utt_samples
 
-                if l2_eot or silence_eot or hit_cap:
+                if l2_eot or silence_eot or vad_hard_silence or hit_cap:
                     utt_pcm = self._l2_utt_pcm
                     self._l2_utt_pcm = np.empty((0,), dtype=np.float32)
                     self._l2_pcm_buf = np.empty((0,), dtype=np.float32)
@@ -1376,6 +1389,7 @@ class DuplexOrchestrator:
                         self._l2_pcm_buf = np.empty((0,), dtype=np.float32)
                         self._l2_overlap_inc_slices = 0
                         await self._execute_barge_in_rollback(reason=f"l2_barge_in:{res.reason}")
+                        await self._run_gpu(lambda: self._l2_engine.reset(self._l2_ctrl_state))  # type: ignore[union-attr]
                         self._l2_utt_pcm = carried_pcm
                         self._l2_user_spoke_in_turn = True
                         self._l2_speech_slices = 1

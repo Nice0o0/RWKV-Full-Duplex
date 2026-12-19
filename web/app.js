@@ -21,6 +21,22 @@
   const btnBackchannel = $("btnBackchannel");
   const btnBargeIn = $("btnBargeIn");
   const btnClearLog = $("btnClearLog");
+  const tabLog = $("tabLog");
+  const tabContext = $("tabContext");
+  const btnCopyCtx = $("btnCopyCtx");
+  const btnExpandCtx = $("btnExpandCtx");
+  const eventLogBox = $("eventLog");
+  const contextView = $("contextView");
+  const ctxPre = $("ctxPre");
+  const ctxMeta = $("ctxMeta");
+  const ctxTokensBadge = $("ctxTokensBadge");
+  const ctxModal = $("ctxModal");
+  const ctxModalPre = $("ctxModalPre");
+  const ctxModalMeta = $("ctxModalMeta");
+  const ctxModalTokens = $("ctxModalTokens");
+  const btnModalCopyCtx = $("btnModalCopyCtx");
+  const btnModalClose = $("btnModalClose");
+  let latestRawContext = "";
   const txtInput = $("txtInput");
   const chkPidGate = $("chkPidGate");
   const chkBrowserAsr = $("chkBrowserAsr");
@@ -114,6 +130,60 @@
     }
   }
 
+  function escapeHtml(s) {
+    return String(s || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;");
+  }
+
+  function highlightRwkvContext(raw) {
+    let html = escapeHtml(raw);
+    html = html.replace(/(^|\n)(System:)/g, '$1<span class="ctx-role-sys">$2</span>');
+    html = html.replace(/(^|\n)(User:)/g, '$1<span class="ctx-role-user">$2</span>');
+    html = html.replace(/(^|\n)(Assistant:)/g, '$1<span class="ctx-role-asst">$2</span>');
+    html = html.replace(/(&lt;think&gt;[\s\S]*?&lt;\/think&gt;)/g, '<span class="ctx-tag-think">$1</span>');
+    html = html.replace(/(\[(?:情绪:[^\]]+|笑声|哭泣|哼唱)\])/g, '<span class="ctx-tag-emo">$1</span>');
+    return html;
+  }
+
+  function renderContextSnapshot(ev) {
+    latestRawContext = ev.raw_context || "";
+    const tokLabel = `${ev.elapsed_tokens || 0} tok`;
+    const note = ev.note ? ` · ${ev.note}` : "";
+    const t = new Date().toLocaleTimeString("zh-CN", { hour12: false });
+    const metaText = `Turn #${ev.turn_id || 0} · ${tokLabel}${note} · 更新于 ${t}`;
+    const highlighted = highlightRwkvContext(latestRawContext || "(空上下文)");
+
+    ctxTokensBadge.textContent = tokLabel;
+    ctxMeta.textContent = metaText;
+    ctxPre.innerHTML = highlighted;
+    ctxPre.scrollTop = ctxPre.scrollHeight;
+
+    ctxModalTokens.textContent = tokLabel;
+    ctxModalMeta.textContent = metaText;
+    ctxModalPre.innerHTML = highlighted;
+    ctxModalPre.scrollTop = ctxModalPre.scrollHeight;
+  }
+
+  function setSideTab(tab) {
+    const isCtx = tab === "context";
+    tabLog.classList.toggle("active", !isCtx);
+    tabContext.classList.toggle("active", isCtx);
+    eventLogBox.classList.toggle("hidden", isCtx);
+    contextView.classList.toggle("hidden", !isCtx);
+    btnClearLog.classList.toggle("hidden", isCtx);
+    btnCopyCtx.classList.toggle("hidden", !isCtx);
+    btnExpandCtx.classList.toggle("hidden", !isCtx);
+  }
+
+  function copyLatestContext() {
+    if (!latestRawContext) return;
+    navigator.clipboard?.writeText(latestRawContext).then(() => {
+      addLog("已复制 RWKV 原始上下文到剪贴板", "info");
+    }).catch(() => {});
+  }
+
   function handleServerEvent(ev) {
     switch (ev.type) {
       case "session_info":
@@ -179,6 +249,10 @@
         if (ev.vram_used_mb != null && ev.vram_total_mb != null) {
           $("mVram").textContent = `${ev.vram_used_mb} / ${ev.vram_total_mb} MB`;
         }
+        break;
+
+      case "context_snapshot":
+        renderContextSnapshot(ev);
         break;
     }
   }
@@ -411,6 +485,18 @@
 
   btnClearLog.addEventListener("click", () => {
     $("eventLog").innerHTML = "";
+  });
+  tabLog.addEventListener("click", () => setSideTab("log"));
+  tabContext.addEventListener("click", () => setSideTab("context"));
+  btnCopyCtx.addEventListener("click", copyLatestContext);
+  btnModalCopyCtx.addEventListener("click", copyLatestContext);
+  btnExpandCtx.addEventListener("click", () => ctxModal.classList.remove("hidden"));
+  btnModalClose.addEventListener("click", () => ctxModal.classList.add("hidden"));
+  ctxModal.addEventListener("click", (e) => {
+    if (e.target === ctxModal) ctxModal.classList.add("hidden");
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") ctxModal.classList.add("hidden");
   });
 
   // Initial backend health check

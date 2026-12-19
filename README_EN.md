@@ -2,7 +2,7 @@
 
 [English](README_EN.md) | [简体中文](README.md)
 
-Real-time full-duplex voice interaction system powered by **RWKV-7 ("Goose")** and **[RWKV-Infer4CUDA](https://github.com/Nice0o0/RWKV-Infer4CUDA)** for a single consumer NVIDIA GPU (**zero-PyTorch local inference** + browser WebRTC native AEC + **44 MB Hot-Pluggable L2 Control Plugin / L2-Hybrid** + **SenseVoice 4-Header Rich Emotion/Event/Language Perception**).
+Real-time full-duplex voice interaction system powered by **RWKV-7 ("Goose")** and **[RWKV-Infer4CUDA](https://github.com/Nice0o0/RWKV-Infer4CUDA)** for a single consumer NVIDIA GPU (**NEW Pure C++20 Zero-Python Standalone Binary** + browser WebRTC native AEC + **44 MB Hot-Pluggable L2 Control Plugin / L2-Hybrid** + **SenseVoice 4-Header Rich Emotion/Event/Language Perception**).
 
 > **Pre-trained Weights & 44 MB Hot-Pluggable Plugin on Hugging Face**: 🤗 **[Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex](https://huggingface.co/Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex)**  
 > Includes the new **`plugin_v1/` (44 MB total — plugs directly onto ANY unmodified official RWKV-7 2.9B `.rwkvq` with 0% text intelligence degradation)** alongside merged W8A16 `.rwkvq`, unquantized BF16 `.pth`, standalone LoRA `l2_delta.npz`, and the complete zero-PyTorch `local_bundle/` audio frontend.
@@ -11,6 +11,12 @@ Real-time full-duplex voice interaction system powered by **RWKV-7 ("Goose")** a
 
 ## Key Features
 
+- **NEW · Pure C++20 Zero-Python Cross-Platform Runtime (`cpp/` -> `rwkv-duplex.exe` / `rwkv-duplex`, `cpp20` branch)**
+  - **Zero Python, Zero PyTorch, Zero CUDA Toolkit, Zero pip/Conda for end users**: requires only an NVIDIA GPU driver. Portable bundles ship all CUDA/cuBLAS/ONNX Runtime/WebRTC shared libraries (verified under stripped `PATH=C:\Windows\System32;C:\Windows`).
+  - **100% Browser-Native WebRTC AEC / NS / AGC Preserved**: bidirectional 48kHz Opus media + JSON DataChannel built on `libdatachannel` + `libopus` + `cpp-httplib`, with 1ms high-res Windows timer pacing, continuous zero-padding-free frame buffering, Clash/VPN `198.18.0.0/15` ICE candidate filtering, and stateful 15-tap FIR `Resampler48To16`.
+  - **Built-In Warm Persistent-WSS Edge-TTS & Zero-Python Downloader**: native `Sec-MS-GEC v2` (CS64 + salted SHA-256) + warm persistent OpenSSL WSS + background `warmup_async()` + streaming `dr_mp3` float decoding (**`272 – 372 ms` warm TTFA**, 0% dropped clauses, script-grounded ZH/EN/YUE/JA/KO voice routing) and resumable `rwkv-duplex --download-plugin` HTTPS fetcher.
+  - **Full-Duplex Conversation Robustness**: continuous 240ms rolling pre-roll across all states (no clipped initial consonants), short-clip anti-Japanese hallucination guard, 800ms hard silence EOT failsafe, cross-turn decayed repetition penalties (`decay_sampler`), **1:1 playback-synced karaoke subtitles**, and a **Live RWKV Raw Context Inspector** (`System / User / Assistant / [情绪:...]` synced atomically with rollback + fullscreen modal).
+  - **Direct Static Link to Unmodified `RWKV-Infer4CUDA`** (**0 upstream edits**, conflict-free sync) with 100% compatibility for existing Hugging Face weights (`.rwkvq` / `.pth` / `.onnx` / `.npz` — zero re-export).
 - **NEW · 44 MB Hot-Pluggable L2 Control Plugin (`[L2-Plugin]`, Recommended Default)**
   - **100% frozen official RWKV-7 2.9B backbone** (zero LoRA, zero vocab changes, zero `.pth` merging, **zero upstream `RWKV-Infer4CUDA` edits**). Attaching just **`44.06 MB`** turns any unmodified official RWKV-7 2.9B `.rwkvq` into a native full-duplex turn-taking controller:
     1. `audio_projector.npz` (`34.04 MB`): causal stride-2 conv + SenseVoice `[emo_vec, event_vec]` `1024d` rich-context residual fusion;
@@ -29,8 +35,8 @@ Real-time full-duplex voice interaction system powered by **RWKV-7 ("Goose")** a
   - CUDA `cudaHostAlloc` pinned host memory retains 64 full RWKV-7 snapshots (`10.81 MB/slot`, 0 extra GPU VRAM) with **0.82 ms** capture / **0.89–1.06 ms** restore (`max_abs_diff == 0.0`), rolling back atomically to the exact word the user actually heard upon barge-in.
 - **Dual PID (Placeholder Idling Decay) Protection**
   - Engineering `PIDSilenceGate` freezes `S_t = S_{t-1}` during silence with 160 ms pre-roll; training-time `L_PID` preserves **100% exact recall (`936418`) after 21.6 s (60 slices) of continuous silence**.
-- **Browser WebRTC Live Console**
-  - Enforces browser-native AEC/NS/AGC with live FSM status, PID freeze toggle, near-field bystander RMS slider, Committed / Speculative / Rolled-Back three-state transcripts, and real-time latency & VRAM telemetry.
+- **Browser WebRTC Live Console (`web/`)**
+  - Enforces browser-native AEC/NS/AGC with live FSM status, PID freeze toggle, near-field bystander RMS slider, playback-PTS-synced Committed / Speculative / Rolled-Back three-state transcripts, **Live RWKV Raw Context Inspector (rollback-synced + fullscreen modal + 1-click copy)**, and real-time latency & VRAM telemetry.
 
 ---
 
@@ -69,7 +75,8 @@ Training: single-stage frozen 2.9B on Colab L4, 450 SmoothConv dual-channel clip
 
 | Configuration (100% Unmodified Official Backbones) | Overall Acc | Macro-F1 | `incomplete` (Speech/Barge-in) | `ignore` (Silence/Backchannel) | GPU Slice Latency | Text Degradation |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Official `g1n-2.9b-w8a16.rwkvq` + 44 MB Plugin (with State Tuning)** | **77.1%** | **63.6%** | **R 90.9% / F1 84.9%** | **R 89.9% / F1 86.4%** | **`8.83 ms`** | **0.00%** |
+| **Pure C++20 Zero-Python (AVX2 + official `g1n-2.9b-w8a16.rwkvq` + 44 MB Plugin)** | **78.8%** (`189/240`) | **67.1%** | **R 90.5% / F1 88.4%** | **R 91.4% / F1 83.7%** | **`9.11 ms`** (`fe 92.7ms`) | **0.00%** |
+| **Python + C Bridge (official `g1n-2.9b-w8a16.rwkvq` + 44 MB Plugin)** | **77.1%** | **63.6%** | **R 90.9% / F1 84.9%** | **R 89.9% / F1 86.4%** | **`8.83 ms`** | **0.00%** |
 | Ablation: Same plugin **WITHOUT State Tuning (zero state)** | 64.2% | 59.2% | — | — | `8.83 ms` | 0.00% |
 | **Zero-Shot Cross-Version**: Unseen official **`g1m-2.9b-w8a16.rwkvq`** + same 44 MB Plugin | **77.1%** | **63.6%** | **R 90.9% / F1 84.9%** | **R 89.9% / F1 86.4%** | **`8.93 ms`** | **0.00%** |
 
@@ -90,7 +97,9 @@ Training: single-stage frozen 2.9B on Colab L4, 450 SmoothConv dual-channel clip
 | **Weight VRAM / Total GPU VRAM** | **2,924 MiB weights / ~5.3 GB total** | Includes GPU embeddings (320 MiB) and 10.8 MB/slot states |
 | **360ms Time-Slice Total Latency** | **101.0 ms (L2-Plugin) / 100–103 ms (L2-Hybrid)** | CPU INT8 SenseVoice `~92 ms` + GPU **`8.83 ms`** (**3.5× real-time margin**) |
 | **Local SenseVoice 4-Header Rich CTC** | **70 – 145 ms (CPU)** | Outputs text + language + emotion + acoustic event, 0 MB extra VRAM |
-| **State Ring Buffer Capture / Restore DMA** | **0.82 ms / 0.89–1.06 ms** | 64 slots in Pinned CPU RAM, bit-exact rollback (`max_abs_diff == 0.0`) |
+| **Pure C++20 Warm-WSS Edge-TTS TTFA** | **`272 – 372 ms` (warm)** | Background `warmup_async()`, 100% clause reliability, 0ms inter-clause gap |
+| **RWKV-7 2.9B Streaming Decode (C++20)** | **`5.46 – 6.82 ms/tok` (~150–183 tok/s)** | `RWKV_CUDA_GRAPH=1` + cross-turn decayed repetition penalty |
+| **State Ring Buffer Capture / Restore DMA** | **0.81–0.84 ms / 0.84–1.05 ms** | 64 slots in Pinned CPU RAM, bit-exact rollback (`max_abs_diff == 0.0`) |
 | **`L_PID` Long-Silence Memory Recall** | **100% recall (`936418`) after 10.8s & 21.6s** | Frozen `L2-Plugin` backbone suffers 0.00% intelligence degradation |
 
 ---
@@ -106,6 +115,18 @@ RWKV-Full-Duplex/
 │   ├── phase2_l2.yaml                # Portable merged-LoRA L2-Hybrid / L2-Pure config
 │   ├── default.yaml                  # Portable Phase 1 config (supports ${ENV:-default})
 │   └── local.example.yaml            # Machine-local override template (copy to local.yaml, gitignored)
+├── cpp/                              # ★ Pure C++20 Zero-Python Cross-Platform Server (rwkv-duplex.exe / rwkv-duplex)
+│   ├── CMakeLists.txt                # Links unmodified RWKV-Infer4CUDA + ORT + Eigen3 + libdatachannel + libopus
+│   └── src/
+│       ├── audio/                    # npz_reader / kaldi_lfr / resampler / sensevoice_frontend (4-header CTC + rich proj) / silero_vad
+│       ├── config/                   # app_config (yaml-cpp) / downloader (zero-Python resumable HTTPS fetcher)
+│       ├── duplex/                   # fsm / pid_gate / text_chunker / arbitrator / control_head / state_ring_manager / orchestrator
+│       ├── rwkv/                     # rwkv_engine (direct ModelBackend + Pinned RAM RingPool)
+│       ├── speech/                   # edge_tts (pure C++ Sec-MS-GEC v2 + OpenSSL WSS + streaming dr_mp3)
+│       ├── server/                   # webrtc_session (libdatachannel + libopus) / http_server (cpp-httplib)
+│       └── main.cpp                  # Zero-Python CLI (--download-plugin / --model / --mock / --host / --port)
+├── Dockerfile                        # Multi-stage zero-Python Linux CUDA Runtime image (~400 MB)
+├── docker-compose.yml                # One-command Linux GPU Docker launch (host network for low-latency WebRTC)
 ├── docs/
 │   ├── ARCHITECTURE.md / _EN.md      # System architecture, rich-tag shield, hot-pluggable plugin & GPU baselines
 │   └── PHASE2_L2_GUIDE.md / _EN.md   # Hot-pluggable plugin training / 3-stage LoRA / quantize & deployment guide
@@ -140,7 +161,58 @@ RWKV-Full-Duplex/
 
 ---
 
-## Clone-and-Run Quickstart (Windows & Linux)
+## Option 1 · Pure C++20 Zero-Python Quickstart (Recommended — Windows & Linux)
+
+> **End users need ZERO Python, ZERO PyTorch, ZERO CUDA Toolkit, and ZERO Visual Studio** — only an NVIDIA GPU driver.
+
+### 1. Run Portable Bundle or Docker (End Users)
+
+- **Windows Portable Bundle** (or package locally via `.\scripts\package_cpp_win.ps1 -Zip`):
+  ```powershell
+  # 1. Fetch the 44 MB L2-Plugin + SenseVoice ONNX with zero Python (mirror supported via --hf-endpoint)
+  .\rwkv-duplex.exe --download-plugin
+
+  # 2. Launch the full-duplex WebRTC server with any unmodified official RWKV-7 2.9B .rwkvq
+  .\rwkv-duplex.exe --model D:\models\g1n-2.9b-w8a16.rwkvq
+  # Or double-click start_duplex.bat, then open http://127.0.0.1:8765 in Chrome / Edge!
+
+  # (No GPU? Preview the WebRTC UI & FSM right away with --mock)
+  .\rwkv-duplex.exe --mock
+  ```
+- **Linux Docker (Zero-Python CUDA Runtime Image)**:
+  ```bash
+  docker compose up --build
+  # Open http://127.0.0.1:8765 (mount weights in ./models and plugin in ./checkpoints)
+  ```
+
+### 2. Build Pure C++20 Server from Source (Developers)
+
+Clone unmodified [RWKV-Infer4CUDA](https://github.com/Nice0o0/RWKV-Infer4CUDA) (**0 edits**) and download the prebuilt [ONNX Runtime C++ SDK](https://github.com/microsoft/onnxruntime/releases):
+
+```powershell
+# Windows (VS 2022 + vcpkg: eigen3, libdatachannel[core,srtp,ws], opus, nlohmann-json, yaml-cpp, openssl, zlib)
+cmake -S cpp -B cpp/build -G "Visual Studio 17 2022" -A x64 `
+  -DCMAKE_TOOLCHAIN_FILE=G:/vcpkg/scripts/buildsystems/vcpkg.cmake `
+  -DRWKV_INFER_ROOT=G:/RWKV-Infra/RWKV-Infer4CUDA `
+  -DONNXRUNTIME_ROOT=G:/RWKV-Infra/deps/onnxruntime-win-x64-1.20.1
+cmake --build cpp/build --config Release --target rwkv-duplex -j 8
+
+# Package self-contained portable folder/ZIP (bundles cudart/cublas/onnxruntime/datachannel/opus DLLs)
+.\scripts\package_cpp_win.ps1 -Zip
+```
+
+```bash
+# Linux (Ubuntu 22.04/24.04)
+cmake -S cpp -B cpp/build -DCMAKE_BUILD_TYPE=Release \
+  -DRWKV_INFER_ROOT=/path/to/RWKV-Infer4CUDA \
+  -DONNXRUNTIME_ROOT=/opt/onnxruntime
+cmake --build cpp/build --target rwkv-duplex -j"$(nproc)"
+bash scripts/package_cpp_linux.sh
+```
+
+---
+
+## Option 2 · Python Developer & Colab Training Setup (Optional)
 
 > **Want to preview the WebRTC UI & FSM right away without a GPU or model weights?**
 > After installing Python dependencies, simply run `python -m rwkv_duplex.server.app --mock` and open `http://127.0.0.1:8765`.
