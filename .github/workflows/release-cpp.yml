@@ -2,15 +2,21 @@ name: Build & Release C++20 Binaries
 
 on:
   push:
+    branches: [main]
     tags:
       - "v*"
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Optional GitHub Release tag to publish (e.g. v0.2.0-cpp). Leave blank for build-only CI verification."
+        description: "Optional override tag (defaults to v<VERSION>)"
         required: false
         default: ""
         type: string
+      force_build:
+        description: "Force Windows/Linux build even if v<VERSION> is already published"
+        required: false
+        default: true
+        type: boolean
       prerelease:
         description: "Mark the GitHub Release as a pre-release"
         required: false
@@ -32,14 +38,93 @@ concurrency:
 env:
   CUDA_VERSION: "12.9.0"
   ORT_VERSION: "1.20.1"
-  CUDA_ARCHS: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.cuda_archs || '75;80;86;89;90;100;120' }}
 
 jobs:
+  version:
+    name: Resolve Release Version
+    runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      should_build: ${{ steps.resolve.outputs.should_build }}
+      should_release: ${{ steps.resolve.outputs.should_release }}
+      prerelease: ${{ steps.resolve.outputs.prerelease }}
+      cuda_archs: ${{ steps.resolve.outputs.cuda_archs }}
+    steps:
+      - name: Checkout RWKV-Full-Duplex
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Read VERSION & Check Existing GitHub Release
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          INPUT_TAG: ${{ github.event.inputs.release_tag }}
+          INPUT_FORCE_BUILD: ${{ github.event.inputs.force_build }}
+          INPUT_PRERELEASE: ${{ github.event.inputs.prerelease }}
+          INPUT_CUDA_ARCHS: ${{ github.event.inputs.cuda_archs }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(tr -d '[:space:]' < VERSION)"
+          if [[ ! "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "VERSION must contain a semantic version such as 0.2.0 (got: '${version}')" >&2
+            exit 1
+          fi
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            tag="${GITHUB_REF#refs/tags/}"
+          elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && -n "${INPUT_TAG}" ]]; then
+            tag="${INPUT_TAG}"
+          else
+            tag="v${version}"
+          fi
+
+          cuda_archs="${INPUT_CUDA_ARCHS:-75;80;86;89;90;100;120}"
+          prerelease="false"
+          if [[ "${INPUT_PRERELEASE}" == "true" ]]; then
+            prerelease="true"
+          fi
+
+          # Check if a published (non-draft) GitHub Release already exists for this tag
+          release_state="missing"
+          if rel_json="$(gh api "repos/${GH_REPO}/releases/tags/${tag}" 2>/dev/null)"; then
+            is_draft="$(python3 -c 'import json,sys; print("true" if json.loads(sys.stdin.read()).get("draft") else "false")' <<< "${rel_json}")"
+            if [[ "${is_draft}" == "true" ]]; then
+              release_state="draft"
+            else
+              release_state="published"
+            fi
+          fi
+
+          should_release="false"
+          should_build="false"
+          if [[ "${release_state}" != "published" ]]; then
+            should_release="true"
+            should_build="true"
+          elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${INPUT_FORCE_BUILD}" == "true" ]]; then
+            should_build="true"
+          fi
+
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+          echo "should_build=${should_build}" >> "${GITHUB_OUTPUT}"
+          echo "should_release=${should_release}" >> "${GITHUB_OUTPUT}"
+          echo "prerelease=${prerelease}" >> "${GITHUB_OUTPUT}"
+          echo "cuda_archs=${cuda_archs}" >> "${GITHUB_OUTPUT}"
+          echo "VERSION=${version} | tag=${tag} | release_state=${release_state} | should_build=${should_build} | should_release=${should_release}"
+
   build-windows-x64:
     name: Windows x64 (CUDA 12.9.0)
+    needs: [version]
+    if: needs.version.outputs.should_build == 'true'
     runs-on: windows-2022
     timeout-minutes: 90
     env:
+      CUDA_ARCHS: ${{ needs.version.outputs.cuda_archs }}
+      EXPECTED_VERSION: ${{ needs.version.outputs.version }}
       VCPKG_BINARY_SOURCES: "clear;files,${{ github.workspace }}/.vcpkg-cache,readwrite"
     steps:
       - name: Checkout RWKV-Full-Duplex
@@ -158,13 +243,19 @@ jobs:
             -VcpkgBinDir "$PWD\cpp\build\vcpkg_installed\x64-windows\bin" `
             -Zip
 
-          # Isolated clean-PATH smoke check (verifies zero missing CUDA/CRT/vcpkg/ORT DLLs)
+          # Isolated clean-PATH smoke check (verifies zero missing CUDA/CRT/vcpkg/ORT DLLs + exact version)
           $oldPath = $env:PATH
           try {
             $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
             Push-Location "$PWD\release\rwkv-duplex-win-x64"
             .\rwkv-duplex.exe --help
-            if ($LASTEXITCODE -ne 0) { throw "Clean-PATH smoke check failed with exit code $LASTEXITCODE" }
+            if ($LASTEXITCODE -ne 0) { throw "Clean-PATH --help failed with exit code $LASTEXITCODE" }
+            $ver = (.\rwkv-duplex.exe --version).Trim()
+            if ($LASTEXITCODE -ne 0) { throw "Clean-PATH --version failed with exit code $LASTEXITCODE" }
+            if ($ver -ne "rwkv-duplex $env:EXPECTED_VERSION") {
+              throw "Version mismatch: expected 'rwkv-duplex $env:EXPECTED_VERSION', got '$ver'"
+            }
+            Write-Host "Verified binary version: $ver"
           } finally {
             Pop-Location
             $env:PATH = $oldPath
@@ -180,8 +271,13 @@ jobs:
 
   build-linux-x64:
     name: Linux x64 (CUDA 12.9.0)
+    needs: [version]
+    if: needs.version.outputs.should_build == 'true'
     runs-on: ubuntu-22.04
     timeout-minutes: 90
+    env:
+      CUDA_ARCHS: ${{ needs.version.outputs.cuda_archs }}
+      EXPECTED_VERSION: ${{ needs.version.outputs.version }}
     steps:
       - name: Checkout RWKV-Full-Duplex
         uses: actions/checkout@v4
@@ -206,10 +302,16 @@ jobs:
           docker cp extract:/opt/rwkv-duplex-linux-x64.tar.gz ./rwkv-duplex-linux-x64.tar.gz
           docker rm extract
 
-          # Verify extracted archive launches cleanly without LD_LIBRARY_PATH
+          # Verify extracted archive launches cleanly without LD_LIBRARY_PATH & matches VERSION
           mkdir -p /tmp/smoke-linux
           tar -xzf ./rwkv-duplex-linux-x64.tar.gz -C /tmp/smoke-linux
           env -u LD_LIBRARY_PATH /tmp/smoke-linux/rwkv-duplex-linux-x64/rwkv-duplex --help
+          ver="$(env -u LD_LIBRARY_PATH /tmp/smoke-linux/rwkv-duplex-linux-x64/rwkv-duplex --version | tr -d '\r\n')"
+          if [[ "${ver}" != "rwkv-duplex ${EXPECTED_VERSION}" ]]; then
+            echo "Version mismatch: expected 'rwkv-duplex ${EXPECTED_VERSION}', got '${ver}'" >&2
+            exit 1
+          fi
+          echo "Verified binary version: ${ver}"
 
       - name: Upload Linux x64 Release Archive
         uses: actions/upload-artifact@v4
@@ -221,8 +323,8 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.event.inputs.release_tag != '')
-    needs: [build-windows-x64, build-linux-x64]
+    needs: [version, build-windows-x64, build-linux-x64]
+    if: needs.version.outputs.should_release == 'true'
     runs-on: ubuntu-22.04
     permissions:
       contents: write
@@ -233,39 +335,25 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Generate SHA-256 Checksums & Resolve Tag
-        id: meta
+      - name: Generate SHA-256 Checksums
         run: |
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            TAG="${GITHUB_REF#refs/tags/}"
-            IS_PRE="false"
-          else
-            TAG="${{ github.event.inputs.release_tag }}"
-            IS_PRE="${{ github.event.inputs.prerelease }}"
-          fi
-          if [[ -z "${TAG}" ]]; then
-            echo "Release tag cannot be empty" >&2
-            exit 1
-          fi
-          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
-          echo "prerelease=${IS_PRE}" >> "${GITHUB_OUTPUT}"
-
           cd release-assets
           sha256sum rwkv-duplex-win-x64.zip rwkv-duplex-linux-x64.tar.gz > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Create or Update GitHub Release
+      - name: Auto-Tag Commit & Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.meta.outputs.tag }}
+          tag_name: ${{ needs.version.outputs.tag }}
           target_commitish: ${{ github.sha }}
-          name: "RWKV-Full-Duplex ${{ steps.meta.outputs.tag }} (C++20 Portable)"
-          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
+          name: "RWKV-Full-Duplex ${{ needs.version.outputs.tag }} (C++20 Portable)"
+          prerelease: ${{ needs.version.outputs.prerelease == 'true' }}
+          make_latest: ${{ needs.version.outputs.prerelease == 'true' && 'false' || 'true' }}
           generate_release_notes: true
           body: |
-            ### RWKV-Full-Duplex C++20 Zero-Python Portable Release
+            ### RWKV-Full-Duplex ${{ needs.version.outputs.tag }} (C++20 Zero-Python Portable)
 
-            Self-contained binaries built with **CUDA ${{ env.CUDA_VERSION }}** (`SM ${{ env.CUDA_ARCHS }}`, Turing RTX 20 through Blackwell RTX 50).
+            Self-contained binaries built with **CUDA ${{ env.CUDA_VERSION }}** (`SM ${{ needs.version.outputs.cuda_archs }}`, Turing RTX 20 through Blackwell RTX 50).
             End users only need an up-to-date NVIDIA GPU driver — **no Python, PyTorch, or CUDA Toolkit required**.
 
             #### Downloads

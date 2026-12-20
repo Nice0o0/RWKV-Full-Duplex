@@ -6,6 +6,12 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
 
+set(_RWKV_DUPLEX_VERSION "0.2.0")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../VERSION")
+  file(READ "${CMAKE_CURRENT_SOURCE_DIR}/../VERSION" _RWKV_DUPLEX_VERSION)
+  string(STRIP "${_RWKV_DUPLEX_VERSION}" _RWKV_DUPLEX_VERSION)
+endif()
+
 # Resolve RWKV-Infer4CUDA & ONNX Runtime SDK paths cleanly on both Windows and Linux
 if(DEFINED ENV{RWKV_INFER_ROOT} AND NOT "$ENV{RWKV_INFER_ROOT}" STREQUAL "")
   set(_DEFAULT_RWKV_INFER_ROOT "$ENV{RWKV_INFER_ROOT}")
@@ -107,6 +113,10 @@ target_include_directories(rwkv_duplex_core PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/src"
   "${CMAKE_CURRENT_SOURCE_DIR}/third_party"
   "${ONNXRUNTIME_ROOT}/include"
+)
+
+target_compile_definitions(rwkv_duplex_core PUBLIC
+  RWKV_DUPLEX_VERSION="${_RWKV_DUPLEX_VERSION}"
 )
 
 if(WIN32)

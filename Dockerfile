@@ -61,6 +61,7 @@ COPY cpp ./cpp
 COPY web ./web
 COPY assets ./assets
 COPY configs ./configs
+COPY VERSION ./VERSION
 COPY LICENSE ./LICENSE
 COPY scripts/package_cpp_linux.sh ./scripts/package_cpp_linux.sh
 

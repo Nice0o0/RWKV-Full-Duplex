@@ -214,3 +214,11 @@ python scripts/eval_l2_plugin_local.py \
 ```
 
 云端 Colab 单阶段插件训练与三阶段 LoRA 微调详见 **[PHASE2_L2_GUIDE.md](PHASE2_L2_GUIDE.md)**。
+
+---
+
+## 6. 自动打版本号与 Release 发版（`VERSION` 驱动）
+
+仓库采用根目录 `VERSION` 文件自动驱动版本号与 GitHub Releases：
+- 仅修改代码或文档并推送至 `main`（不修改 `VERSION`）时，GitHub Actions 仅执行几秒钟的版本校验并自动跳过重编译与重复发版；
+- 需要发版时，只需将根目录 `VERSION` 更新为新语义化版本号（如 `0.2.1`）随代码推送到 `main`，Action 会自动完成 Windows/Linux 双平台构建、冒烟校验 `rwkv-duplex --version`、自动为该 commit 打上 `v0.2.1` Tag 并发布 GitHub Release。

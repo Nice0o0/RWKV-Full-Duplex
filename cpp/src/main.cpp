@@ -26,9 +26,14 @@ void signal_handler(int /*sig*/) {
   }
 }
 
+#ifndef RWKV_DUPLEX_VERSION
+#define RWKV_DUPLEX_VERSION "0.2.0"
+#endif
+
 void print_usage(const char* prog) {
   std::cout
-      << "RWKV-Full-Duplex (Pure C++20 Zero-Python Real-Time WebRTC Server)\n\n"
+      << "RWKV-Full-Duplex " << RWKV_DUPLEX_VERSION
+      << " (Pure C++20 Zero-Python Real-Time WebRTC Server)\n\n"
       << "Usage:\n"
       << "  " << prog << " [options]\n\n"
       << "Options:\n"
@@ -41,6 +46,7 @@ void print_usage(const char* prog) {
       << "  --mock                Run with MockRWKVEngine (no GPU or weights required)\n"
       << "  --download-plugin     Download 44MB L2-Plugin + SenseVoice ONNX + Silero VAD (Zero Python!)\n"
       << "  --hf-endpoint <url>   HuggingFace mirror URL (e.g. https://hf-mirror.com)\n"
+      << "  --version, -v         Show version and exit\n"
       << "  --help, -h            Show this help message\n";
 }
 
@@ -73,6 +79,9 @@ int main(int argc, char** argv) {
     };
     if (a == "--help" || a == "-h") {
       print_usage(argv[0]);
+      return 0;
+    } else if (a == "--version" || a == "-v") {
+      std::cout << "rwkv-duplex " << RWKV_DUPLEX_VERSION << "\n";
       return 0;
     } else if (a == "--config") {
       config_arg = next_val("--config");

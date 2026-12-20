@@ -214,3 +214,11 @@ python scripts/eval_l2_plugin_local.py \
 ```
 
 For Colab single-stage plugin training and 3-stage LoRA fine-tuning, see **[PHASE2_L2_GUIDE_EN.md](PHASE2_L2_GUIDE_EN.md)**.
+
+---
+
+## 6. Automated Versioning & Releases (`VERSION`-Driven)
+
+Releases and commit tags are driven automatically by the root `VERSION` file:
+- Normal commits to `main` without changing `VERSION` run a fast version check and skip redundant CUDA builds and duplicate releases;
+- To cut a release, bump the semantic version in `VERSION` (e.g. `0.2.1`) and push to `main` — GitHub Actions automatically builds both Windows x64 and Linux x64 packages, verifies `rwkv-duplex --version`, tags that exact commit as `v0.2.1`, and publishes the GitHub Release.
