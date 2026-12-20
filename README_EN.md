@@ -32,11 +32,11 @@ Both L2 modes share **one RWKV-7 2.9B W8A16 model with two isolated 10.81 MB sta
 ```mermaid
 flowchart LR
     Mic["Browser WebRTC<br/>Mic<br/>(AEC 16kHz)"] --> VAD["Silero VAD +<br/>Near-field Gate +<br/>PID Gate"]
-    VAD -->|"360ms Slice<br/>(1.80s Lookback)"| SV["SenseVoiceSmall<br/>ONNX<br/>(CPU INT8)"]
+    VAD -->|"360ms Sliding Window<br/>(1.80s Lookback)"| SV["SenseVoiceSmall<br/>ONNX (CPU INT8)<br/>+ 4-Prompt"]
     SV -->|"6x512 Speech +<br/>[emo, event] 1024d"| Proj["Rich<br/>CausalProjector<br/>(34MB) -> 3x2560"]
     Proj -->|"3-step<br/>forward_embeds_hidden_f16<br/>(8.8-9.1ms)"| Ctrl["Frozen Official 2.9B +<br/>10MB State Tuning<br/>(_l2_ctrl_state)"]
     Ctrl -->|"post-ln_out -><br/>15KB ctrl_head<br/>(3-way logits)"| Orch["DuplexOrchestrator"]
-    SV -->|"4-Prompt +<br/>25MB CTC"| Rich["Transcript + Lang +<br/>Emotion/Noise Shield<br/>(70-145ms)"]
+    VAD -->|"Utterance<br/>PCM Buffer"| Rich["Shared SenseVoice ONNX<br/>+ 4-Prompt + 25MB CTC<br/>Text / Lang / Emotion Shield"]
     Rich --> Orch
     Orch -->|"Shared Official 2.9B<br/>Main State _state<br/>(0% text loss)"| Chat["RWKV-7 2.9B<br/>Streaming +<br/>StateRingBuffer<br/>(0.8ms DMA)"]
     Chat -->|"Multilingual<br/>Voice Routing"| TTS["Warm-WSS Edge-TTS<br/>/ Kokoro<br/>(ZH/EN/JA/KO/YUE)<br/>-> WebRTC 48kHz"]
@@ -48,11 +48,11 @@ flowchart LR
 ```mermaid
 flowchart LR
     Mic["Browser WebRTC<br/>Mic<br/>(AEC 16kHz)"] --> VAD["Silero VAD +<br/>Near-field Gate +<br/>PID Gate"]
-    VAD -->|"360ms Slice<br/>(1.80s Lookback)"| SV["SenseVoiceSmall<br/>ONNX<br/>(CPU INT8)"]
-    SV -->|"6x512<br/>Speech Frames"| Proj["CausalProjector<br/>(32MB) -><br/>3x2560"]
-    Proj -->|"3-step<br/>forward_embeds_f16<br/>(~14ms)"| Ctrl["Merged LoRA<br/>L2 2.9B Control State<br/>(_l2_ctrl_state)"]
-    Ctrl -->|"LM Head Vocab IDs<br/>(65532/65533/65534)"| Orch["DuplexOrchestrator"]
-    SV -->|"4-Prompt +<br/>25MB CTC"| Rich["Transcript + Lang +<br/>Emotion/Noise Shield<br/>(70-145ms)"]
+    VAD -->|"360ms Sliding Window<br/>(1.80s Lookback)"| SV["SenseVoiceSmall<br/>ONNX (CPU INT8)<br/>Acoustic Only (No 4-Prompt)"]
+    SV -->|"6x512<br/>Acoustic Frames"| Proj["CausalProjector<br/>(32MB) -><br/>3x2560"]
+    Proj -->|"5-step (a_start+3+a_end)<br/>forward_embeds_f16<br/>(~14ms)"| Ctrl["Merged LoRA<br/>L2 2.9B Control State<br/>(_l2_ctrl_state)"]
+    Ctrl -->|"LM Head Vocab IDs<br/>(65532/65533/65534)<br/>+ Step Control Token"| Orch["DuplexOrchestrator"]
+    VAD -->|"Utterance<br/>PCM Buffer"| Rich["Shared SenseVoice ONNX<br/>+ 4-Prompt + 25MB CTC<br/>Text / Lang / Emotion Shield"]
     Rich --> Orch
     Orch -->|"Shared Merged 2.9B<br/>Main State _state<br/>(Isolated from Ctrl)"| Chat["RWKV-7 2.9B<br/>Streaming +<br/>StateRingBuffer<br/>(0.8ms DMA)"]
     Chat -->|"Multilingual<br/>Voice Routing"| TTS["Warm-WSS Edge-TTS<br/>/ Kokoro<br/>(ZH/EN/JA/KO/YUE)<br/>-> WebRTC 48kHz"]

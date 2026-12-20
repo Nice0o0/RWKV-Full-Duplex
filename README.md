@@ -32,11 +32,11 @@
 ```mermaid
 flowchart LR
     Mic["浏览器 WebRTC<br/>麦克风<br/>(AEC 16kHz)"] --> VAD["Silero VAD +<br/>近场门控 +<br/>PID Gate"]
-    VAD -->|"360ms 切片<br/>(1.80s 左窗口)"| SV["SenseVoiceSmall<br/>ONNX<br/>(CPU INT8)"]
+    VAD -->|"360ms 滑动窗<br/>(1.80s 左窗口)"| SV["SenseVoiceSmall<br/>ONNX (CPU INT8)<br/>+ 4-Prompt"]
     SV -->|"6x512 声学帧 +<br/>[emo, event] 1024d"| Proj["Rich<br/>CausalProjector<br/>(34MB) -> 3x2560"]
     Proj -->|"3 步<br/>forward_embeds_hidden_f16<br/>(8.8-9.1ms)"| Ctrl["冻结官方 2.9B +<br/>10MB State Tuning<br/>(_l2_ctrl_state)"]
     Ctrl -->|"post-ln_out -><br/>15KB ctrl_head<br/>(3路 logits)"| Orch["DuplexOrchestrator<br/>全双工编排器"]
-    SV -->|"4-Prompt +<br/>25MB CTC"| Rich["字幕 + 语种 +<br/>情绪/非人声护盾<br/>(70-145ms)"]
+    VAD -->|"整句/增量<br/>语音缓冲"| Rich["同份 SenseVoice ONNX<br/>+ 4-Prompt + 25MB CTC<br/>字幕/语种/情绪护盾"]
     Rich --> Orch
     Orch -->|"同份官方 2.9B<br/>主对话状态 _state<br/>(0% 智力损失)"| Chat["RWKV-7 2.9B<br/>流式生成 +<br/>StateRingBuffer<br/>(0.8ms DMA)"]
     Chat -->|"多语种<br/>音色路由"| TTS["保活 WSS Edge-TTS<br/>/ Kokoro<br/>(ZH/EN/JA/KO/YUE)<br/>-> WebRTC 48kHz"]
@@ -48,11 +48,11 @@ flowchart LR
 ```mermaid
 flowchart LR
     Mic["浏览器 WebRTC<br/>麦克风<br/>(AEC 16kHz)"] --> VAD["Silero VAD +<br/>近场门控 +<br/>PID Gate"]
-    VAD -->|"360ms 切片<br/>(1.80s 左窗口)"| SV["SenseVoiceSmall<br/>ONNX<br/>(CPU INT8)"]
-    SV -->|"6x512<br/>声学帧"| Proj["CausalProjector<br/>(32MB) -><br/>3x2560"]
-    Proj -->|"3 步<br/>forward_embeds_f16<br/>(~14ms)"| Ctrl["LoRA 合并版<br/>L2 2.9B 控制状态<br/>(_l2_ctrl_state)"]
-    Ctrl -->|"LM Head 词表控制位<br/>(65532/65533/65534)"| Orch["DuplexOrchestrator<br/>全双工编排器"]
-    SV -->|"4-Prompt +<br/>25MB CTC"| Rich["字幕 + 语种 +<br/>情绪/非人声护盾<br/>(70-145ms)"]
+    VAD -->|"360ms 滑动窗<br/>(1.80s 左窗口)"| SV["SenseVoiceSmall<br/>ONNX (CPU INT8)<br/>纯声学无 4-Prompt"]
+    SV -->|"6x512<br/>纯声学帧"| Proj["CausalProjector<br/>(32MB) -><br/>3x2560"]
+    Proj -->|"5 步 (a_start+3+a_end)<br/>forward_embeds_f16<br/>(~14ms)"| Ctrl["LoRA 合并版<br/>L2 2.9B 控制状态<br/>(_l2_ctrl_state)"]
+    Ctrl -->|"LM Head 词表控制位<br/>(65532/65533/65534)<br/>+ 步进控制 Token"| Orch["DuplexOrchestrator<br/>全双工编排器"]
+    VAD -->|"整句/增量<br/>语音缓冲"| Rich["同份 SenseVoice ONNX<br/>+ 4-Prompt + 25MB CTC<br/>字幕/语种/情绪护盾"]
     Rich --> Orch
     Orch -->|"同份合并版 2.9B<br/>主对话状态 _state<br/>(与音频流隔离)"| Chat["RWKV-7 2.9B<br/>流式生成 +<br/>StateRingBuffer<br/>(0.8ms DMA)"]
     Chat -->|"多语种<br/>音色路由"| TTS["保活 WSS Edge-TTS<br/>/ Kokoro<br/>(ZH/EN/JA/KO/YUE)<br/>-> WebRTC 48kHz"]

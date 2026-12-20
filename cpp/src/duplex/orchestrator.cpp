@@ -380,34 +380,43 @@ DuplexOrchestrator::L2StepDecision DuplexOrchestrator::step_l2_control_slice(
 
   const int rwkv_dim = frontend_->rwkv_dim();
   const int n_audio_toks = static_cast<int>(audio_embeds.size()) / rwkv_dim;
-  const int seq_len = 1 + n_audio_toks + 1;  // <|a_start|> + 3 audio tokens + <|a_end|>
-
-  std::vector<uint16_t> seq_embeds;
-  seq_embeds.reserve(static_cast<size_t>(seq_len) * static_cast<size_t>(rwkv_dim));
-  seq_embeds.insert(seq_embeds.end(), a_start_embed_f16_.begin(), a_start_embed_f16_.end());
-  seq_embeds.insert(seq_embeds.end(), audio_embeds.begin(), audio_embeds.end());
-  seq_embeds.insert(seq_embeds.end(), a_end_embed_f16_.begin(), a_end_embed_f16_.end());
 
   const double t2 = steady_now_ms();
   std::array<float, 3> logits{0.0f, 0.0f, 0.0f};
-  if (ctrl_head_ && ctrl_head_->loaded()) {
+  const bool use_plugin = (ctrl_head_ && ctrl_head_->loaded());
+  if (use_plugin) {
+    // L2-Plugin: feed strictly 3 audio embeddings directly -> post-ln_out hidden -> 15 KB ctrl_head
     auto hidden = run_gpu([&]() {
-      return engine_.forward_embeds_hidden_f16(*l2_ctrl_state_, seq_embeds.data(), seq_len, true);
+      return engine_.forward_embeds_hidden_f16(*l2_ctrl_state_, audio_embeds.data(), n_audio_toks, true);
     });
     logits = ctrl_head_->predict(hidden.data());
   } else {
+    // L2-Hybrid (merged LoRA): feed 5 embeds [<|a_start|>, a0, a1, a2, <|a_end|>] -> vocab control logits
+    const int seq_len = 1 + n_audio_toks + 1;
+    std::vector<uint16_t> seq_embeds;
+    seq_embeds.reserve(static_cast<size_t>(seq_len) * static_cast<size_t>(rwkv_dim));
+    seq_embeds.insert(seq_embeds.end(), a_start_embed_f16_.begin(), a_start_embed_f16_.end());
+    seq_embeds.insert(seq_embeds.end(), audio_embeds.begin(), audio_embeds.end());
+    seq_embeds.insert(seq_embeds.end(), a_end_embed_f16_.begin(), a_end_embed_f16_.end());
+
     auto v = run_gpu([&]() {
       engine_.forward_embeds_f16(*l2_ctrl_state_, seq_embeds.data(), seq_len, true);
       return engine_.get_token_logits_f32(*l2_ctrl_state_, {kTokIncomplete, kTokIgnore, kTokResponse});
     });
     if (v.size() >= 3) logits = {v[0], v[1], v[2]};
   }
-  dec.rwkv_ms = steady_now_ms() - t2;
 
   dec.token = ControlHead::arbitrate(logits, cfg_.duplex.phase2_response_threshold, dec.probs);
   if (!assistant_speaking && !allow_new_response && dec.token == ControlToken::Response) {
     dec.token = ControlToken::Ignore;
   }
+  if (!use_plugin) {
+    const int ctrl_id = (dec.token == ControlToken::Response)
+                            ? kTokResponse
+                            : ((dec.token == ControlToken::Ignore) ? kTokIgnore : kTokIncomplete);
+    run_gpu([&]() { engine_.forward_decode(*l2_ctrl_state_, ctrl_id); });
+  }
+  dec.rwkv_ms = steady_now_ms() - t2;
   return dec;
 }
 

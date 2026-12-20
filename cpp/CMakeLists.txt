@@ -4,6 +4,7 @@ project(rwkv_duplex_cpp LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
 
 # Resolve RWKV-Infer4CUDA & ONNX Runtime SDK paths cleanly on both Windows and Linux
 if(DEFINED ENV{RWKV_INFER_ROOT} AND NOT "$ENV{RWKV_INFER_ROOT}" STREQUAL "")
@@ -100,6 +101,7 @@ add_library(rwkv_duplex_core STATIC
   src/server/webrtc_session.cpp
   src/speech/edge_tts.cpp
 )
+set_property(TARGET rwkv_duplex_core PROPERTY CUDA_RUNTIME_LIBRARY Shared)
 
 target_include_directories(rwkv_duplex_core PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/src"
@@ -139,10 +141,6 @@ if(RWKV_INFER_PREBUILT_LIB AND EXISTS "${RWKV_INFER_PREBUILT_LIB}")
 else()
   if(NOT EXISTS "${RWKV_INFER_ROOT}/CMakeLists.txt")
     message(FATAL_ERROR "RWKV-Infer4CUDA not found at '${RWKV_INFER_ROOT}'")
-    endif() 
-if(WIN32) 
-# Match CUDA::cudart above; mixing shared and static runtimes duplicates CUDA symbols 
-set(CMAKE_CUDA_RUNTIME_L IBRARY Shared) 
   endif()
   enable_language(CUDA)
   set(RWKV_BUILD_SERVER OFF CACHE BOOL "" FORCE)
@@ -154,6 +152,7 @@ endif()
 
 # Helper macro to stage runtime DLLs / Linux $ORIGIN/lib RPATH next to any executable
 function(rwkv_stage_runtime_libs target_name)
+  set_property(TARGET ${target_name} PROPERTY CUDA_RUNTIME_LIBRARY Shared)
   if(WIN32)
     if(EXISTS "${_ORT_DLL}")
       add_custom_command(TARGET ${target_name} POST_BUILD
