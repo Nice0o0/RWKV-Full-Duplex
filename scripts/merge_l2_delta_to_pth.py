@@ -137,7 +137,13 @@ def merge_delta_into_pth(base_pth: Path, delta_npz: Path, out_pth: Path, temp_di
         )
     print(f"[merge] Base .pth verified exact match ({got_size / (1024**3):.2f} GB)!", flush=True)
 
-    lora_keys = sorted(k[3:] for k in delta.files if k.startswith("A::"))
+    # Support safe `lora_A__`/`lora_B__` prefix (avoids false-positive Zip-Slip PAIT-ARV-100 on `A:`/`B:`)
+    # while remaining backward-compatible with legacy `A::`/`B::` archives.
+    if any(k.startswith("lora_A__") for k in delta.files):
+        a_prefix, b_prefix = "lora_A__", "lora_B__"
+    else:
+        a_prefix, b_prefix = "A::", "B::"
+    lora_keys = sorted(k[len(a_prefix):] for k in delta.files if k.startswith(a_prefix))
     target_keys = ["emb.weight", "head.weight"] + lora_keys
 
     temp_dir.mkdir(parents=True, exist_ok=True)
@@ -188,8 +194,8 @@ def merge_delta_into_pth(base_pth: Path, delta_npz: Path, out_pth: Path, temp_di
                             view[row_start:row_end, :] = head_ctrl_u16
                         else:
                             w_f32 = bf16_u16_to_f32(view)
-                            a = delta[f"A::{k}"].astype(np.float32)
-                            b = delta[f"B::{k}"].astype(np.float32)
+                            a = delta[f"{a_prefix}{k}"].astype(np.float32)
+                            b = delta[f"{b_prefix}{k}"].astype(np.float32)
                             dw = (b @ a) * lora_scale
                             if dw.shape != w_f32.shape:
                                 raise ValueError(f"Shape mismatch on {k}: dw={dw.shape} vs w={w_f32.shape}")
