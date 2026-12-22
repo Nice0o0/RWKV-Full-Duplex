@@ -63,6 +63,4 @@ class ToneTestTtsBackend final : public TtsBackend {
   int sample_rate_ = 24000;
 };
 
-std::unique_ptr<TtsBackend> create_tts_backend(const SpeechConfig& cfg);
-
 }  // namespace rwkv_duplex

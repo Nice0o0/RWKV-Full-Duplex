@@ -25,6 +25,7 @@ All pre-trained assets are hosted at 🤗 **[Nice0o0/RWKV7-G1n-2.9B-L2-FullDuple
 | **Official RWKV-7 Weights** (`.rwkvq` recommended, or `.pth`) | `models/` (auto-discovered, `.rwkvq` preferred) | **`L2-Plugin` / `Phase 1`** | Download official `.pth` from BlinkDL Hugging Face; quantize to W8A16 `.rwkvq` via `rwkv_quantize` in `RWKV-Infer4CUDA` |
 | **RWKV World Vocabulary** | `assets/rwkv_vocab_v20230424.txt` | **Bundled** | Included in repo and portable release archives |
 | **Silero VAD ONNX** (2.2 MB) | `models/silero_vad.onnx` | Optional | Fetched automatically by `rwkv-duplex --download-plugin`; falls back to RMS energy VAD if absent |
+| **Local Offline TTS Models** (Matcha ~95 MB / Kokoro ~125 MB) | `models/matcha-icefall-zh-en/`, `models/kokoro-v1.1-zh/` | Optional | Fetched by `rwkv-duplex --download-tts matcha\|kokoro\|all`; defaults to Edge-TTS and is live-switchable in the Web UI |
 
 ---
 
@@ -118,6 +119,12 @@ duplex:
     nearfield_rms_threshold: 0.018
     end_of_turn_silence_ms: 480
 speech:
+  tts_backend: "edge"               # edge | matcha | kokoro | auto | mock (also live-switchable in Web UI)
+  matcha_model_dir: "models/matcha-icefall-zh-en"
+  kokoro_model_dir: "models/kokoro-v1.1-zh"
+  local_tts_speaker_id: -1          # -1 = auto (Kokoro: 3=zf_001 ZH, 0=af_maple EN; Matcha: 0)
+  local_tts_speed: 1.05
+  local_tts_threads: 4
   edge_tts_voice: "zh-CN-XiaoxiaoNeural"
   edge_tts_voice_en: "en-US-AriaNeural"
 server:
@@ -133,8 +140,11 @@ server:
   - `--vocab <path>`: override vocabulary file path
   - `--bundle-dir <dir>`: override Phase 2 plugin / `local_bundle` directory
   - `--host <ip>` / `--port <port>`: bind host and port (default: `127.0.0.1:8765`)
+  - `--tts <backend>`: override TTS backend (`edge` / `matcha` / `kokoro` / `auto` / `mock`)
+  - `--tts-sid <id>` / `--tts-speed <float>`: override local offline TTS speaker ID and speed
   - `--mock`: launch with `MockRwkvEngine` (preview UI & FSM with no GPU)
   - `--download-plugin`: zero-Python resumable downloader for the 44 MB plugin + SenseVoice ONNX + Silero VAD
+  - `--download-tts <name>`: zero-Python resumable downloader for local offline TTS (`matcha` / `kokoro` / `all`)
   - `--hf-endpoint <url>`: custom Hugging Face mirror (e.g. `https://hf-mirror.com`)
 - **Supported Environment Variables**:
   - `RWKV_MODEL_PATH`, `RWKV_VOCAB_PATH`, `RWKV_PHASE2_BUNDLE_DIR`, `RWKV_TUNE_CACHE`, `RWKV_TUNE_CACHE_DIR`, `RWKV_BRIDGE_LIB` (Python bridge), `HF_ENDPOINT`, `HTTPS_PROXY`
@@ -143,7 +153,7 @@ server:
 
 ## 4. Building the C++20 Runtime from Source
 
-Clone unmodified **[RWKV-Infer4CUDA](https://github.com/Nice0o0/RWKV-Infer4CUDA)** (0 upstream edits) and download the prebuilt **[ONNX Runtime C++ SDK 1.20.1](https://github.com/microsoft/onnxruntime/releases)**.
+Clone unmodified **[RWKV-Infer4CUDA](https://github.com/Nice0o0/RWKV-Infer4CUDA)** (0 upstream edits) and download the prebuilt **[ONNX Runtime C++ SDK 1.20.1](https://github.com/microsoft/onnxruntime/releases)**. To enable local offline Matcha / Kokoro TTS, also download the pure Apache-2.0 **[sherpa-onnx v2.0.4](https://github.com/k2-fsa/sherpa-onnx/releases/tag/v2.0.4)** C API shared SDK (optional; omit `-DSHERPA_ONNX_ROOT` to build with Edge-TTS only).
 
 ### Windows (Visual Studio 2022 + vcpkg + CUDA 12.x)
 
@@ -153,11 +163,12 @@ Install vcpkg ports (`x64-windows`): `eigen3`, `libdatachannel[core,srtp,ws]`, `
 cmake -S cpp -B cpp/build -G "Visual Studio 17 2022" -A x64 `
   -DCMAKE_TOOLCHAIN_FILE=/path/to/vcpkg/scripts/buildsystems/vcpkg.cmake `
   -DRWKV_INFER_ROOT=/path/to/RWKV-Infer4CUDA `
-  -DONNXRUNTIME_ROOT=/path/to/onnxruntime-win-x64-1.20.1
+  -DONNXRUNTIME_ROOT=/path/to/onnxruntime-win-x64-1.20.1 `
+  -DSHERPA_ONNX_ROOT=/path/to/sherpa-onnx-v2.0.4-win-x64-shared-MD-Release-lib
 cmake --build cpp/build --config Release --target rwkv-duplex -j 8
 
 # Package self-contained portable ZIP (zero Python / zero CUDA Toolkit required on target)
-.\scripts\package_cpp_win.ps1 -Zip
+.\scripts\package_cpp_win.ps1 -SherpaOnnxRoot /path/to/sherpa-onnx-v2.0.4-win-x64-shared-MD-Release-lib -Zip
 ```
 
 ### Linux (Ubuntu 22.04 / 24.04, CMake >= 3.24)
@@ -165,11 +176,12 @@ cmake --build cpp/build --config Release --target rwkv-duplex -j 8
 ```bash
 cmake -S cpp -B cpp/build -DCMAKE_BUILD_TYPE=Release \
   -DRWKV_INFER_ROOT=/path/to/RWKV-Infer4CUDA \
-  -DONNXRUNTIME_ROOT=/opt/onnxruntime
+  -DONNXRUNTIME_ROOT=/opt/onnxruntime \
+  -DSHERPA_ONNX_ROOT=/opt/sherpa-onnx
 cmake --build cpp/build --target rwkv-duplex -j"$(nproc)"
 
 # Package self-contained tar.gz archive with $ORIGIN/lib RPATH
-bash scripts/package_cpp_linux.sh
+SHERPA_ONNX_ROOT=/opt/sherpa-onnx bash scripts/package_cpp_linux.sh
 ```
 
 ### Linux Docker

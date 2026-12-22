@@ -233,6 +233,11 @@ AppConfig AppConfig::load(const std::filesystem::path& yaml_path, bool load_loca
     read_str_env(n, "vad_backend", cfg.speech.vad_backend);
     read_str_env(n, "silero_onnx_path", cfg.speech.silero_onnx_path);
     read_str_env(n, "tts_backend", cfg.speech.tts_backend);
+    read_str_env(n, "kokoro_model_dir", cfg.speech.kokoro_model_dir);
+    read_str_env(n, "matcha_model_dir", cfg.speech.matcha_model_dir);
+    read_opt(n, "local_tts_speaker_id", cfg.speech.local_tts_speaker_id);
+    read_opt(n, "local_tts_speed", cfg.speech.local_tts_speed);
+    read_opt(n, "local_tts_threads", cfg.speech.local_tts_threads);
     read_str_env(n, "edge_tts_voice", cfg.speech.edge_tts_voice);
     read_str_env(n, "edge_tts_voice_en", cfg.speech.edge_tts_voice_en);
   }

@@ -1,4 +1,5 @@
 #include "server/http_server.h"
+#include "speech/sherpa_tts.h"
 
 #include "httplib.h"
 
@@ -54,10 +55,32 @@ DuplexHttpServer::DuplexHttpServer(const AppConfig& config, std::unique_ptr<Rwkv
                 << "'; running in Phase 1 mode. (Use --download-plugin to fetch the 44MB L2-Plugin)\n";
     }
   }
+
+  // Validate & preload TTS backend once at startup (keeps local Kokoro/Matcha ONNX cached for 0ms session start)
+  tts_anchor_ = create_tts_backend(cfg_.speech, cfg_.root_dir);
+  if (tts_anchor_) {
+    active_tts_name_ = tts_anchor_->name();
+    if (active_tts_name_.find("Matcha") != std::string::npos) {
+      active_tts_mode_ = "matcha";
+      tts_anchor_->warmup_async();
+    } else if (active_tts_name_.find("Kokoro") != std::string::npos) {
+      active_tts_mode_ = "kokoro";
+      tts_anchor_->warmup_async();
+    } else if (active_tts_name_.find("ToneTest") != std::string::npos) {
+      active_tts_mode_ = "mock";
+      tts_anchor_.reset();
+    } else {
+      active_tts_mode_ = "edge";
+      // Edge-TTS sessions each manage their own per-call persistent WSS; no idle anchor socket needed
+      tts_anchor_.reset();
+    }
+  }
 }
 
 DuplexHttpServer::~DuplexHttpServer() {
   stop();
+  tts_anchor_.reset();
+  SherpaLocalTtsBackend::clear_cache();
 }
 
 void DuplexHttpServer::cleanup_closed_sessions() {
@@ -96,7 +119,21 @@ bool DuplexHttpServer::run() {
     res.set_content(read_file_bytes(index_html), "text/html; charset=utf-8");
   });
 
-  svr.Get("/api/health", [this](const httplib::Request&, httplib::Response& res) {
+  auto build_tts_options = [this]() -> nlohmann::json {
+    const auto kokoro_dir = AppConfig::resolve_path(cfg_.speech.kokoro_model_dir, cfg_.root_dir);
+    const auto matcha_dir = AppConfig::resolve_path(cfg_.speech.matcha_model_dir, cfg_.root_dir);
+    const bool has_matcha = SherpaLocalTtsBackend::is_model_available(
+        SherpaTtsKind::Matcha, matcha_dir, cfg_.root_dir);
+    const bool has_kokoro = SherpaLocalTtsBackend::is_model_available(
+        SherpaTtsKind::Kokoro, kokoro_dir, cfg_.root_dir);
+    return nlohmann::json::array({
+        {{"id", "edge"}, {"label", "Edge-TTS (云端 · 音质佳)"}, {"available", true}},
+        {{"id", "matcha"}, {"label", "Matcha-zh-en (本地 · 极速 ~50ms)"}, {"available", has_matcha}},
+        {{"id", "kokoro"}, {"label", "Kokoro-v1.1-zh (本地 · 24kHz)"}, {"available", has_kokoro}},
+    });
+  };
+
+  svr.Get("/api/health", [this, build_tts_options](const httplib::Request&, httplib::Response& res) {
     auto info = engine_->info();
     auto vram = engine_->vram_info_mb();
     size_t active_n = 0;
@@ -104,11 +141,20 @@ bool DuplexHttpServer::run() {
       std::lock_guard<std::mutex> lk(sessions_mu_);
       active_n = sessions_.size();
     }
+    std::string tts_mode, tts_name;
+    {
+      std::lock_guard<std::mutex> lk(cfg_mu_);
+      tts_mode = active_tts_mode_;
+      tts_name = active_tts_name_;
+    }
     auto round1 = [](double v) { return std::round(v * 10.0) / 10.0; };
     nlohmann::json j = {
         {"status", "ok"},
         {"runtime", "cpp20-zero-python"},
         {"backend", engine_->name()},
+        {"tts_backend", tts_mode},
+        {"tts_name", tts_name},
+        {"tts_options", build_tts_options()},
         {"num_layers", info.num_layers},
         {"hidden_size", info.hidden_size},
         {"vocab_size", info.vocab_size},
@@ -120,6 +166,44 @@ bool DuplexHttpServer::run() {
     res.set_content(j.dump(), "application/json");
   });
 
+  svr.Post("/api/tts", [this, build_tts_options](const httplib::Request& req, httplib::Response& res) {
+    try {
+      auto body = nlohmann::json::parse(req.body);
+      std::string mode = body.at("tts_backend").get<std::string>();
+      SpeechConfig sc;
+      {
+        std::lock_guard<std::mutex> lk(cfg_mu_);
+        sc = cfg_.speech;
+      }
+      sc.tts_backend = mode;
+      auto created = create_tts_backend(sc, cfg_.root_dir);
+      std::string name = created ? created->name() : mode;
+      {
+        std::lock_guard<std::mutex> lk(cfg_mu_);
+        cfg_.speech.tts_backend = mode;
+        active_tts_mode_ = mode;
+        active_tts_name_ = name;
+        if (name.find("Local ONNX") != std::string::npos) {
+          tts_anchor_ = std::move(created);
+          tts_anchor_->warmup_async();
+        } else {
+          tts_anchor_.reset();
+        }
+      }
+      nlohmann::json out = {
+          {"ok", true},
+          {"tts_backend", mode},
+          {"tts_name", name},
+          {"tts_options", build_tts_options()},
+      };
+      res.set_content(out.dump(), "application/json");
+    } catch (const std::exception& exc) {
+      res.status = 400;
+      nlohmann::json err = {{"ok", false}, {"detail", exc.what()}};
+      res.set_content(err.dump(), "application/json");
+    }
+  });
+
   svr.Post("/api/offer", [this](const httplib::Request& req, httplib::Response& res) {
     cleanup_closed_sessions();
     try {
@@ -128,7 +212,19 @@ bool DuplexHttpServer::run() {
       std::string type = body.value("type", "offer");
       std::string sid = generate_session_id();
 
-      auto session = std::make_shared<WebRtcSession>(sid, cfg_, *engine_, phase2_assets_);
+      AppConfig session_cfg;
+      {
+        std::lock_guard<std::mutex> lk(cfg_mu_);
+        session_cfg = cfg_;
+      }
+      if (body.contains("tts_backend") && body["tts_backend"].is_string()) {
+        std::string req_tts = body["tts_backend"].get<std::string>();
+        if (!req_tts.empty()) {
+          session_cfg.speech.tts_backend = req_tts;
+        }
+      }
+
+      auto session = std::make_shared<WebRtcSession>(sid, session_cfg, *engine_, phase2_assets_);
       {
         std::lock_guard<std::mutex> lk(sessions_mu_);
         sessions_[sid] = session;
@@ -175,6 +271,7 @@ bool DuplexHttpServer::run() {
             << " Backend : " << engine_->name() << " (L=" << info.num_layers
             << ", C=" << info.hidden_size << ", State="
             << std::fixed << (static_cast<double>(info.total_state_bytes) / (1024.0 * 1024.0)) << " MB/slot)\n"
+            << " TTS     : " << (active_tts_name_.empty() ? cfg_.speech.tts_backend : active_tts_name_) << "\n"
             << " Web UI  : http://" << cfg_.server.host << ":" << cfg_.server.port << "/\n"
             << " Health  : http://" << cfg_.server.host << ":" << cfg_.server.port << "/api/health\n"
             << "==========================================================\n"

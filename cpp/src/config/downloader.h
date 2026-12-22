@@ -23,6 +23,15 @@ class PluginDownloader {
       const std::string& hf_endpoint = "",
       const std::string& hf_repo = kDefaultHfRepo,
       bool also_download_vad = true);
+
+  // Zero-Python resumable download of local offline TTS models:
+  // - which == "kokoro" -> models/kokoro-v1.1-zh (~168 MB INT8, 24kHz, 103 ZH/EN voices)
+  // - which == "matcha" -> models/matcha-icefall-zh-en (~125 MB, ultra-fast CPU flow-matching + Vocos)
+  // - which == "all"    -> downloads both Kokoro and Matcha
+  static bool download_tts_model(
+      const std::filesystem::path& root_dir,
+      const std::string& which,
+      const std::string& hf_endpoint = "");
 };
 
 }  // namespace rwkv_duplex

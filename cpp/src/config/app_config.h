@@ -49,7 +49,12 @@ struct SpeechConfig {
   int sample_rate_out = 24000;
   std::string vad_backend = "auto";
   std::string silero_onnx_path = "models/silero_vad.onnx";
-  std::string tts_backend = "edge";
+  std::string tts_backend = "auto";  // auto | edge | kokoro | matcha | mock
+  std::string kokoro_model_dir = "models/kokoro-v1.1-zh";
+  std::string matcha_model_dir = "models/matcha-icefall-zh-en";
+  int local_tts_speaker_id = -1;  // -1 = auto (Kokoro: 3=zf_001 ZH, 0=af_maple EN; Matcha: 0)
+  float local_tts_speed = 1.05f;
+  int local_tts_threads = 4;
   std::string edge_tts_voice = "zh-CN-XiaoxiaoNeural";
   std::string edge_tts_voice_en = "en-US-AriaNeural";
 };

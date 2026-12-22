@@ -27,7 +27,7 @@ void signal_handler(int /*sig*/) {
 }
 
 #ifndef RWKV_DUPLEX_VERSION
-#define RWKV_DUPLEX_VERSION "0.2.0"
+#define RWKV_DUPLEX_VERSION "0.3.0"
 #endif
 
 void print_usage(const char* prog) {
@@ -44,7 +44,11 @@ void print_usage(const char* prog) {
       << "  --host <ip>           Bind host (default: 127.0.0.1)\n"
       << "  --port <port>         Bind port (default: 8765)\n"
       << "  --mock                Run with MockRWKVEngine (no GPU or weights required)\n"
+      << "  --tts <backend>       TTS backend: auto | edge | kokoro | matcha | mock\n"
+      << "  --tts-sid <id>        Speaker ID override for local Kokoro/Matcha TTS (-1 = auto)\n"
+      << "  --tts-speed <float>   Speech rate for local Kokoro/Matcha TTS (default: 1.05)\n"
       << "  --download-plugin     Download 44MB L2-Plugin + SenseVoice ONNX + Silero VAD (Zero Python!)\n"
+      << "  --download-tts <name> Download local offline TTS model: kokoro | matcha | all\n"
       << "  --hf-endpoint <url>   HuggingFace mirror URL (e.g. https://hf-mirror.com)\n"
       << "  --version, -v         Show version and exit\n"
       << "  --help, -h            Show this help message\n";
@@ -66,6 +70,10 @@ int main(int argc, char** argv) {
   int port_arg = -1;
   bool mock_mode = false;
   bool download_plugin = false;
+  std::string download_tts;
+  std::string tts_arg;
+  int tts_sid_arg = -999;
+  float tts_speed_arg = -1.0f;
   std::string hf_endpoint;
 
   for (int i = 1; i < argc; ++i) {
@@ -97,8 +105,16 @@ int main(int argc, char** argv) {
       port_arg = std::stoi(next_val("--port"));
     } else if (a == "--mock") {
       mock_mode = true;
+    } else if (a == "--tts") {
+      tts_arg = next_val("--tts");
+    } else if (a == "--tts-sid") {
+      tts_sid_arg = std::stoi(next_val("--tts-sid"));
+    } else if (a == "--tts-speed") {
+      tts_speed_arg = std::stof(next_val("--tts-speed"));
     } else if (a == "--download-plugin") {
       download_plugin = true;
+    } else if (a == "--download-tts") {
+      download_tts = next_val("--download-tts");
     } else if (a == "--hf-endpoint") {
       hf_endpoint = next_val("--hf-endpoint");
     } else {
@@ -147,17 +163,37 @@ int main(int argc, char** argv) {
     if (port_arg > 0) {
       cfg.server.port = port_arg;
     }
+    if (!tts_arg.empty()) {
+      cfg.speech.tts_backend = tts_arg;
+    }
+    if (tts_sid_arg != -999) {
+      cfg.speech.local_tts_speaker_id = tts_sid_arg;
+    }
+    if (tts_speed_arg > 0.0f) {
+      cfg.speech.local_tts_speed = tts_speed_arg;
+    }
 
-    if (download_plugin) {
-      auto bundle_dir = AppConfig::resolve_path(cfg.duplex.phase2_bundle_dir, root);
-      bool ok = PluginDownloader::download_l2_plugin(root, bundle_dir, hf_endpoint);
-      if (!ok) {
-        std::cerr << "[main] Plugin download encountered errors.\n";
-        return 1;
+    if (download_plugin || !download_tts.empty()) {
+      bool all_ok = true;
+      if (download_plugin) {
+        auto bundle_dir = AppConfig::resolve_path(cfg.duplex.phase2_bundle_dir, root);
+        if (!PluginDownloader::download_l2_plugin(root, bundle_dir, hf_endpoint)) {
+          std::cerr << "[main] Plugin download encountered errors.\n";
+          all_ok = false;
+        }
       }
+      if (!download_tts.empty()) {
+        if (!PluginDownloader::download_tts_model(root, download_tts, hf_endpoint)) {
+          std::cerr << "[main] Local TTS model download encountered errors.\n";
+          all_ok = false;
+        }
+      }
+      if (!all_ok) return 1;
       if (model_arg.empty() && !mock_mode) {
-        std::cout << "[main] Plugin downloaded! Start the server with:\n"
-                  << "       rwkv-duplex --model <path/to/rwkv7-2.9b.rwkvq>\n";
+        std::cout << "[main] Downloads ready! Start the server with:\n"
+                  << "       rwkv-duplex --model <path/to/rwkv7-2.9b.rwkvq>"
+                  << (!download_tts.empty() && download_tts != "all" ? (" --tts " + download_tts) : "")
+                  << "\n";
         return 0;
       }
     }

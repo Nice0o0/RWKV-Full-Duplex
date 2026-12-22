@@ -18,7 +18,7 @@ Built around a **pure C++20 zero-Python standalone runtime** and a **44 MB hot-p
 
 ## Architecture & Capabilities
 
-- **Pure C++20 Zero-Python Runtime & Browser-Native WebRTC AEC**: statically links unmodified `RWKV-Infer4CUDA` (0 upstream edits) and bundles CUDA / cuBLAS / ONNX Runtime / WebRTC libraries; implements bidirectional 48 kHz Opus audio (`libdatachannel` + `libopus`) preserving native AEC/NS/AGC, plus built-in warm persistent-WSS Edge-TTS (**272 – 372 ms** warm TTFA, script-grounded ZH/EN/YUE/JA/KO voice routing).
+- **Pure C++20 Zero-Python Runtime & Multi-Backend Live-Switchable TTS**: statically links unmodified `RWKV-Infer4CUDA` (0 upstream edits) and bundles CUDA / cuBLAS / ONNX Runtime / `sherpa-onnx` / WebRTC libraries; implements bidirectional 48 kHz Opus audio (`libdatachannel` + `libopus`) preserving browser-native AEC/NS/AGC, with both **smooth streaming Edge-TTS** (**238 – 343 ms** warm TTFA, ZH/EN/YUE/JA/KO routing) and pure Apache-2.0 **local offline neural TTS** (**Matcha-icefall-zh-en** at 41–113 ms on CPU and **Kokoro-v1.1-zh** with 103 speakers), hot-swappable directly from the Web UI top bar.
 - **44 MB Hot-Pluggable L2 Control Plugin (`[L2-Plugin]`)**: keeps the official RWKV-7 2.9B backbone 100% frozen, using a `34 MB` rich-context projector + `10 MB` RWKV-7 State Tuning initial state (`+12.9%` ablation lift) + `15 KB` linear control head (bypassing the 65536-vocab `lm_head`, **8.8 – 9.1 ms** GPU step) with zero-shot cross-version drop-in transfer (`G1n` → `G1m` with 0.00% drop).
 - **SenseVoice 4-Header Rich Perception & Noise Shield**: extracts `[lang, emotion, event, itn]` from the same CPU INT8 pass with zero extra VRAM, blocking false triggers from cough/sneeze/breath/BGM/applause, injecting non-neutral empathy cues silently into the RWKV-7 state, and pairing continuous 240 ms pre-roll with cross-turn decayed repetition penalties.
 - **Zero-VRAM State Ring Buffer & Live Debug Console**: retains 64 full RWKV-7 snapshots in `cudaHostAlloc` pinned host RAM (Capture **0.81 ms** / Restore **0.84–1.05 ms**, bit-exact `max_abs_diff == 0.0`) for playback-PTS rollback on barge-in; web UI adds playback-synced three-state subtitles and a rollback-synced **RWKV Raw Context Inspector**.
@@ -39,7 +39,7 @@ flowchart LR
     VAD -->|"Utterance<br/>PCM Buffer"| Rich["Shared SenseVoice ONNX<br/>+ 4-Prompt + 25MB CTC<br/>Text / Lang / Emotion Shield"]
     Rich --> Orch
     Orch -->|"Shared Official 2.9B<br/>Main State _state<br/>(0% text loss)"| Chat["RWKV-7 2.9B<br/>Streaming +<br/>StateRingBuffer<br/>(0.8ms DMA)"]
-    Chat -->|"Multilingual<br/>Voice Routing"| TTS["Warm-WSS Edge-TTS<br/>/ Kokoro<br/>(ZH/EN/JA/KO/YUE)<br/>-> WebRTC 48kHz"]
+    Chat -->|"Multilingual<br/>Voice Routing"| TTS["Edge-TTS / Matcha /<br/>Kokoro (Local Offline)<br/>(ZH/EN/JA/KO/YUE)<br/>-> WebRTC 48kHz"]
     Ctrl -.->|"Substantive Barge-in -> 1ms Rollback"| Chat
 ```
 
@@ -55,7 +55,7 @@ flowchart LR
     VAD -->|"Utterance<br/>PCM Buffer"| Rich["Shared SenseVoice ONNX<br/>+ 4-Prompt + 25MB CTC<br/>Text / Lang / Emotion Shield"]
     Rich --> Orch
     Orch -->|"Shared Merged 2.9B<br/>Main State _state<br/>(Isolated from Ctrl)"| Chat["RWKV-7 2.9B<br/>Streaming +<br/>StateRingBuffer<br/>(0.8ms DMA)"]
-    Chat -->|"Multilingual<br/>Voice Routing"| TTS["Warm-WSS Edge-TTS<br/>/ Kokoro<br/>(ZH/EN/JA/KO/YUE)<br/>-> WebRTC 48kHz"]
+    Chat -->|"Multilingual<br/>Voice Routing"| TTS["Edge-TTS / Matcha /<br/>Kokoro (Local Offline)<br/>(ZH/EN/JA/KO/YUE)<br/>-> WebRTC 48kHz"]
     Ctrl -.->|"Substantive Barge-in -> 1ms Rollback"| Chat
 ```
 
@@ -84,16 +84,20 @@ Extract and run in 3 steps:
 # 1. Download the 44 MB L2-Plugin + SenseVoice frontend (optional mirror: --hf-endpoint https://hf-mirror.com)
 .\rwkv-duplex.exe --download-plugin
 
-# 2. Launch with any official RWKV-7 2.9B .rwkvq (or drop into models/ and double-click start_duplex.bat)
+# 2. (Optional) Download local offline TTS weights (Matcha ~95 MB, Kokoro ~125 MB, or all)
+.\rwkv-duplex.exe --download-tts matcha
+
+# 3. Launch with any official RWKV-7 2.9B .rwkvq (add --tts matcha|kokoro|edge or switch live in the Web UI)
 .\rwkv-duplex.exe --model models\g1n-2.9b-w8a16.rwkvq
 
-# 3. Open http://127.0.0.1:8765 in Chrome / Edge and click "Start WebRTC Call (AEC)"
+# 4. Open http://127.0.0.1:8765 in Chrome / Edge and click "Start WebRTC Call (AEC)"
 ```
 
 ```bash
 # Linux x64
 tar -xzf rwkv-duplex-linux-x64.tar.gz && cd rwkv-duplex-linux-x64
 ./rwkv-duplex --download-plugin
+./rwkv-duplex --download-tts matcha   # optional offline neural TTS
 ./rwkv-duplex --model /path/to/g1n-2.9b-w8a16.rwkvq
 ```
 
@@ -132,8 +136,9 @@ Measured on **RTX 5070 Ti Laptop GPU (12 GB, `sm_120`)** with zero local PyTorch
 | :--- | :--- | :--- |
 | **Weight VRAM / Total VRAM** | **2,924 MiB / ~5.3 GB** | Includes GPU embeddings (320 MiB) and 10.81 MB/slot states |
 | **360 ms Time-Slice Latency** | **101.0 – 101.8 ms** | CPU INT8 SenseVoice ~92 ms + GPU 8.8–9.1 ms (3.5× real-time margin) |
-| **RWKV-7 2.9B Decode Speed** | **5.46 – 6.82 ms/tok** (~150–183 tok/s) | `RWKV_CUDA_GRAPH=1` + cross-turn decayed repetition penalty |
-| **Edge-TTS TTFA (Warm WSS)** | **272 – 372 ms** | Persistent WSS + background warmup, 0% clause drop |
+| **RWKV-7 2.9B Decode Speed** | **4.61 – 6.82 ms/tok** (~150–217 tok/s) | `RWKV_CUDA_GRAPH=1` + official `User:/Assistant:` clean RNN state format |
+| **Local Offline TTS (Matcha / Kokoro)** | **Matcha 41 – 113 ms** (`RTF 0.033`, 0 VRAM) | Pure Apache-2.0 `sherpa-onnx v2.0.4`; also supports Kokoro-v1.1-zh (103 voices) & live UI hot-swap |
+| **Cloud Edge-TTS TTFA (Warm WSS)** | **238 – 343 ms** | On-demand async warmup + smooth punctuation-first streaming, 0 retries |
 | **State Ring Buffer DMA** | **Capture 0.81–0.84 ms / Restore 0.84–1.05 ms** | 64 slots in Pinned CPU RAM, bit-exact (`max_abs_diff == 0.0`) |
 | **Long-Silence Recall (`L_PID`)** | **100% recall after 10.8 s & 21.6 s** | Frozen `L2-Plugin` backbone has 0.00% intelligence degradation |
 

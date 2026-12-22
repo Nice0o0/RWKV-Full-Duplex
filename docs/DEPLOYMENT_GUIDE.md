@@ -25,6 +25,7 @@
 | **官方 RWKV-7 权重**（`.rwkvq` 推荐，或 `.pth`） | `models/`（自动发现，优先 `.rwkvq`） | **`L2-Plugin` / `Phase 1` 必选** | 从 BlinkDL HuggingFace 下载 `.pth`，可用 `RWKV-Infer4CUDA` 的 `rwkv_quantize` 转为 W8A16 `.rwkvq` |
 | **RWKV World 词表** | `assets/rwkv_vocab_v20230424.txt` | **已内置** | 随仓库与 Release 便携包附带，无需手动配置 |
 | **Silero VAD ONNX**（2.2 MB） | `models/silero_vad.onnx` | 可选 | 运行 `rwkv-duplex --download-plugin` 时自动拉取；缺失时自动回退能量门限 RMS-VAD |
+| **本地离线 TTS 权重**（Matcha ~95 MB / Kokoro ~125 MB） | `models/matcha-icefall-zh-en/`、`models/kokoro-v1.1-zh/` | 可选 | 运行 `rwkv-duplex --download-tts matcha\|kokoro\|all` 一键拉取；默认使用云端 Edge-TTS，亦可在 Web UI 顶栏实时切换 |
 
 ---
 
@@ -118,6 +119,12 @@ duplex:
     nearfield_rms_threshold: 0.018
     end_of_turn_silence_ms: 480
 speech:
+  tts_backend: "edge"               # edge | matcha | kokoro | auto | mock（Web UI 顶栏亦支持通话中热切换）
+  matcha_model_dir: "models/matcha-icefall-zh-en"
+  kokoro_model_dir: "models/kokoro-v1.1-zh"
+  local_tts_speaker_id: -1          # -1 自动（Kokoro: 3=中文女声 zf_001, 0=英文女声 af_maple; Matcha: 0）
+  local_tts_speed: 1.05
+  local_tts_threads: 4
   edge_tts_voice: "zh-CN-XiaoxiaoNeural"
   edge_tts_voice_en: "en-US-AriaNeural"
 server:
@@ -133,8 +140,11 @@ server:
   - `--vocab <path>`：覆盖词表路径
   - `--bundle-dir <dir>`：覆盖 Phase 2 插件 / `local_bundle` 目录
   - `--host <ip>` / `--port <port>`：覆盖监听地址与端口（默认 `127.0.0.1:8765`）
+  - `--tts <backend>`：覆盖 TTS 后端（`edge` / `matcha` / `kokoro` / `auto` / `mock`）
+  - `--tts-sid <id>` / `--tts-speed <float>`：覆盖本地离线 TTS 说话人 ID 与语速
   - `--mock`：启用 Mock 后端（无 GPU 时预览 WebRTC 界面与状态机）
   - `--download-plugin`：零 Python 断点续传拉取 44 MB 插件 + SenseVoice ONNX + Silero VAD
+  - `--download-tts <name>`：零 Python 断点续传拉取本地离线 TTS 模型（`matcha` / `kokoro` / `all`）
   - `--hf-endpoint <url>`：指定 HuggingFace 镜像（如 `https://hf-mirror.com`）
 - **支持的环境变量**：
   - `RWKV_MODEL_PATH`、`RWKV_VOCAB_PATH`、`RWKV_PHASE2_BUNDLE_DIR`、`RWKV_TUNE_CACHE`、`RWKV_TUNE_CACHE_DIR`、`RWKV_BRIDGE_LIB`（Python 桥接用）、`HF_ENDPOINT`、`HTTPS_PROXY`
@@ -143,7 +153,7 @@ server:
 
 ## 4. 从源码编译纯 C++20 引擎与打包
 
-先克隆未修改的上游 **[RWKV-Infer4CUDA](https://github.com/Nice0o0/RWKV-Infer4CUDA)**（0 行代码改动）并准备 **[ONNX Runtime C++ SDK 1.20.1](https://github.com/microsoft/onnxruntime/releases)**。
+先克隆未修改的上游 **[RWKV-Infer4CUDA](https://github.com/Nice0o0/RWKV-Infer4CUDA)**（0 行代码改动）并准备 **[ONNX Runtime C++ SDK 1.20.1](https://github.com/microsoft/onnxruntime/releases)**；如需启用本地离线 Matcha / Kokoro TTS，可额外下载纯 Apache-2.0 的 **[sherpa-onnx v2.0.4](https://github.com/k2-fsa/sherpa-onnx/releases/tag/v2.0.4)** C API 动态库（可选，未传 `-DSHERPA_ONNX_ROOT` 时仅启用 Edge-TTS）。
 
 ### Windows (Visual Studio 2022 + vcpkg + CUDA 12.x)
 
@@ -153,11 +163,12 @@ server:
 cmake -S cpp -B cpp/build -G "Visual Studio 17 2022" -A x64 `
   -DCMAKE_TOOLCHAIN_FILE=/path/to/vcpkg/scripts/buildsystems/vcpkg.cmake `
   -DRWKV_INFER_ROOT=/path/to/RWKV-Infer4CUDA `
-  -DONNXRUNTIME_ROOT=/path/to/onnxruntime-win-x64-1.20.1
+  -DONNXRUNTIME_ROOT=/path/to/onnxruntime-win-x64-1.20.1 `
+  -DSHERPA_ONNX_ROOT=/path/to/sherpa-onnx-v2.0.4-win-x64-shared-MD-Release-lib
 cmake --build cpp/build --config Release --target rwkv-duplex -j 8
 
 # 打包零 Python / 零 CUDA Toolkit 依赖的绿色便携压缩包
-.\scripts\package_cpp_win.ps1 -Zip
+.\scripts\package_cpp_win.ps1 -SherpaOnnxRoot /path/to/sherpa-onnx-v2.0.4-win-x64-shared-MD-Release-lib -Zip
 ```
 
 ### Linux (Ubuntu 22.04 / 24.04, CMake >= 3.24)
@@ -165,11 +176,12 @@ cmake --build cpp/build --config Release --target rwkv-duplex -j 8
 ```bash
 cmake -S cpp -B cpp/build -DCMAKE_BUILD_TYPE=Release \
   -DRWKV_INFER_ROOT=/path/to/RWKV-Infer4CUDA \
-  -DONNXRUNTIME_ROOT=/opt/onnxruntime
+  -DONNXRUNTIME_ROOT=/opt/onnxruntime \
+  -DSHERPA_ONNX_ROOT=/opt/sherpa-onnx
 cmake --build cpp/build --target rwkv-duplex -j"$(nproc)"
 
 # 打包带 $ORIGIN/lib RPATH 的便携归档
-bash scripts/package_cpp_linux.sh
+SHERPA_ONNX_ROOT=/opt/sherpa-onnx bash scripts/package_cpp_linux.sh
 ```
 
 ### Linux Docker 一键部署

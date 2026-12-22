@@ -109,6 +109,7 @@ class DuplexOrchestrator {
   std::optional<RollbackResult> force_barge_in(const std::string& new_user_text = "");
   void set_pid_gate_enabled(bool enabled);
   void set_nearfield_rms_threshold(float threshold);
+  void set_tts_backend(std::shared_ptr<TtsBackend> new_tts);
   void reset_session();
 
   // Wait until current assistant turn (generation + TTS) completes (used in tests)
@@ -247,10 +248,16 @@ class DuplexOrchestrator {
 
   static double steady_now_ms();
 
+  std::shared_ptr<TtsBackend> get_tts() const {
+    std::lock_guard<std::mutex> lk(tts_mu_);
+    return tts_;
+  }
+
   AppConfig cfg_;
   const RwkvEngine& engine_;
   std::unique_ptr<VadEngine> vad_;
-  std::unique_ptr<TtsBackend> tts_;
+  mutable std::mutex tts_mu_;
+  std::shared_ptr<TtsBackend> tts_;
   AudioOutputSink& sink_;
   TelemetryCallback emit_;
 

@@ -8,6 +8,7 @@
 #include "duplex/text_chunker.h"
 #include "rwkv/rwkv_engine.h"
 #include "speech/edge_tts.h"
+#include "speech/sherpa_tts.h"
 
 #include <atomic>
 #include <chrono>
@@ -57,11 +58,143 @@ int main(int argc, char** argv) {
     bool use_gpu = false;
     bool test_live_tts = true;
     bool run_diag = false;
+    bool run_tts_bench = false;
+    bool run_local_tts_bench = false;
     for (int i = 1; i < argc; ++i) {
       std::string a = argv[i];
       if (a == "--gpu") use_gpu = true;
       if (a == "--no-net") test_live_tts = false;
       if (a == "--diag") run_diag = true;
+      if (a == "--tts-bench") run_tts_bench = true;
+      if (a == "--local-tts-bench") run_local_tts_bench = true;
+    }
+
+    if (run_local_tts_bench) {
+      auto root = AppConfig::find_repo_root();
+      std::cout << "=== Local Offline TTS Benchmark (Kokoro-v1.1-zh & Matcha-icefall-zh-en) ===\n";
+      std::cout << "[INFO] sherpa-onnx compiled in: " << (SherpaLocalTtsBackend::is_compiled_in() ? "YES" : "NO") << "\n";
+      const auto tmp_dir = std::filesystem::temp_directory_path();
+      std::vector<std::pair<std::string, std::string>> test_cases = {
+          {"zh_short", "好的！"},
+          {"zh_clause", "没问题，2026年今天天气非常不错！"},
+          {"zh_en_mix", "你好，这是纯C++离线语音合成测试，支持中文和English混读。"},
+          {"en_clause", "Hello! Pure C++20 offline neural TTS is running locally."},
+      };
+
+      auto run_one_backend = [&](const std::string& mode) -> bool {
+        SpeechConfig sc;
+        sc.tts_backend = mode;
+        auto tts = create_tts_backend(sc, root);
+        std::cout << "\n--- Backend: " << tts->name() << " ---\n";
+        tts->warmup_async();
+        std::this_thread::sleep_for(std::chrono::milliseconds(600));
+        std::atomic<bool> cancel{false};
+        for (const auto& [tag, text] : test_cases) {
+          std::vector<float> pcm;
+          double ttfa = -1.0;
+          int chunks = 0;
+          auto t0 = std::chrono::steady_clock::now();
+          bool ok = tts->synthesize_stream(text, (tag == "en_clause" ? "en" : "zh"), cancel,
+                                           [&](const AudioChunk& ch) {
+                                             if (chunks == 0) {
+                                               ttfa = std::chrono::duration<double, std::milli>(
+                                                          std::chrono::steady_clock::now() - t0)
+                                                          .count();
+                                             }
+                                             chunks++;
+                                             pcm.insert(pcm.end(), ch.pcm_f32.begin(), ch.pcm_f32.end());
+                                           });
+          double tot =
+              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+          double dur_s = static_cast<double>(pcm.size()) / static_cast<double>(tts->sample_rate());
+          double rtf = (dur_s > 0.001) ? ((tot / 1000.0) / dur_s) : 0.0;
+          std::cout << "[" << (ok && pcm.size() > 1200 ? "PASS" : "FAIL") << "] " << mode << "/" << tag
+                    << ": samples=" << pcm.size() << " (" << dur_s << "s) ttfa=" << ttfa
+                    << "ms total=" << tot << "ms RTF=" << rtf << "\n";
+          if (!ok || pcm.size() <= 1200) return false;
+          write_wav_16bit(tmp_dir / ("local_" + mode + "_" + tag + ".wav"), pcm, tts->sample_rate());
+        }
+        return true;
+      };
+
+      bool all_ok = true;
+      if (SherpaLocalTtsBackend::is_model_available(
+              SherpaTtsKind::Kokoro, root / "models" / "kokoro-v1.1-zh", root)) {
+        all_ok = run_one_backend("kokoro") && all_ok;
+      } else {
+        std::cout << "[SKIP] Kokoro model not downloaded yet (run --download-tts kokoro)\n";
+      }
+      if (SherpaLocalTtsBackend::is_model_available(
+              SherpaTtsKind::Matcha, root / "models" / "matcha-icefall-zh-en", root)) {
+        all_ok = run_one_backend("matcha") && all_ok;
+      } else {
+        std::cout << "[SKIP] Matcha model not downloaded yet (run --download-tts matcha)\n";
+      }
+      return all_ok ? 0 : 1;
+    }
+
+    if (run_tts_bench) {
+      EdgeTtsBackend tts("zh-CN-XiaoxiaoNeural", "en-US-AriaNeural");
+      std::atomic<bool> cancel{false};
+
+      auto bench_clause = [&](const char* label, const std::string& text) {
+        auto t0 = std::chrono::steady_clock::now();
+        double ttfa = -1.0;
+        double first_chunk_dur_ms = 0.0;
+        double max_gap_ms = 0.0;
+        auto prev_t = t0;
+        size_t samples = 0;
+        int chunks = 0;
+        bool ok = tts.synthesize_stream(text, "zh", cancel, [&](const AudioChunk& ch) {
+          auto now = std::chrono::steady_clock::now();
+          if (chunks == 0) {
+            ttfa = std::chrono::duration<double, std::milli>(now - t0).count();
+            first_chunk_dur_ms = (static_cast<double>(ch.pcm_f32.size()) / ch.sample_rate) * 1000.0;
+          } else {
+            double gap = std::chrono::duration<double, std::milli>(now - prev_t).count();
+            if (gap > max_gap_ms) max_gap_ms = gap;
+          }
+          prev_t = now;
+          chunks++;
+          samples += ch.pcm_f32.size();
+        });
+        double tot = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::cout << "[" << (ok && samples > 0 ? "PASS" : "FAIL") << "] " << label
+                  << ": chunks=" << chunks << " first_dur=" << first_chunk_dur_ms
+                  << "ms max_chunk_gap=" << max_gap_ms << "ms ttfa=" << ttfa << "ms total=" << tot << "ms\n";
+        return ok && samples > 0;
+      };
+
+      std::cout << "=== TTS Smooth Streaming & On-Demand Warmup Benchmark ===\n";
+      auto tw0 = std::chrono::steady_clock::now();
+      tts.warmup_async();
+      double warmup_call_ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
+      std::cout << "[INFO] warmup_async() returned in " << warmup_call_ms << " ms (must be non-blocking!)\n";
+      if (warmup_call_ms > 20.0) {
+        std::cerr << "[FAIL] warmup_async() blocked caller thread!\n";
+        return 1;
+      }
+
+      std::this_thread::sleep_for(std::chrono::milliseconds(1600));
+      if (!bench_clause("1. Pre-warmed Clause 1", "没问题，我现在马上帮你把这个问题仔细排查一下。")) return 1;
+      if (!bench_clause("2. Back-to-back Clause 2", "顺便验证一下连续流式解码有没有任何首字卡顿或者断音。")) return 1;
+
+      // Simulate mid-stream barge-in cancel -> immediate background re-warm -> next turn
+      std::atomic<bool> barge_cancel{false};
+      auto tb0 = std::chrono::steady_clock::now();
+      tts.synthesize_stream(
+          "这是一个用来测试中途打断的长句子，用来验证取消后后台立刻自动重连预热的能力。",
+          "zh", barge_cancel, [&](const AudioChunk&) {
+            barge_cancel.store(true);
+          });
+      double cancel_ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tb0).count();
+      std::cout << "[INFO] Mid-stream cancel returned in " << cancel_ms << " ms\n";
+      std::this_thread::sleep_for(std::chrono::milliseconds(1400));
+      if (!bench_clause("3. Post-Barge-In Turn (Auto Re-Warmed!)", "明白，那我们换个话题继续聊吧。")) return 1;
+
+      return 0;
     }
 
     if (run_diag) {
@@ -135,8 +268,16 @@ int main(int argc, char** argv) {
         std::cerr << "[FAIL] StreamingTextChunker failed!\n";
         return 1;
       }
+      // Verify punctuation-first natural clause splitting (never chops a 16-char unpunctuated phrase mid-way!)
+      StreamingTextChunker ch_punct;
+      auto cf1 = ch_punct.feed("这是一个很长的没有逗号的句子用来测试不会中途切断，然后才切分。");
+      if (cf1.size() != 2 || cf1[0] != "这是一个很长的没有逗号的句子用来测试不会中途切断，") {
+        std::cerr << "[FAIL] Punctuation-first splitting failed!\n";
+        return 1;
+      }
       std::cout << "[PASS] StreamingTextChunker: clauses=" << (c1.size() + c2.size())
-                << " first=\"" << c1[0] << "\" tail=\"" << tail << "\"\n";
+                << " first=\"" << c1[0] << "\" punct_first_chars="
+                << StreamingTextChunker::utf8_char_count(cf1[0]) << " tail=\"" << tail << "\"\n";
 
       TurnTakingConfig tt;
       Phase1Arbitrator arb(tt);
@@ -235,7 +376,7 @@ int main(int argc, char** argv) {
         cfg.speech.vad_backend,
         cfg.duplex.turn_taking.vad_speech_threshold,
         cfg.duplex.turn_taking.rms_speech_threshold);
-    auto tts = create_tts_backend(cfg.speech);
+    auto tts = create_tts_backend(cfg.speech, root);
 
     std::shared_ptr<SenseVoiceFrontend> fe;
     std::shared_ptr<ControlHead> head;
@@ -292,6 +433,23 @@ int main(int argc, char** argv) {
                   << "ms slots=" << j.value("ring_used_slots", 0) << "/" << j.value("ring_capacity", 64) << "\n";
       }
     };
+
+    // Verify StateRingManager rollback diff never duplicates kept text when trailing '\n' differs
+    {
+      StateRingManager test_ring(*engine, 4);
+      auto st = engine->create_state();
+      auto m = test_ring.capture(*st, 9, 10, "我知道很多关于日常生活和知识的内容。\n", false, false, "");
+      test_ring.bind_audio_pts(m.snapshot_id, 0.0, 2000.0);
+      auto rb_edge = test_ring.rollback_to_pts(2000.0, *st, 9, "我知道很多关于日常生活和知识的内容。", true);
+      if (!rb_edge.has_value() || !rb_edge->discarded_text.empty() ||
+          rb_edge->kept_text != "我知道很多关于日常生活和知识的内容。") {
+        std::cerr << "[FAIL] Rollback trailing-newline dedup failed: kept=\""
+                  << (rb_edge ? rb_edge->kept_text : "") << "\" discarded=\""
+                  << (rb_edge ? rb_edge->discarded_text : "") << "\"\n";
+        return 1;
+      }
+      std::cout << "[PASS] StateRingManager: trailing-newline rollback dedup verified.\n";
+    }
 
     DuplexOrchestrator orch(cfg, *engine, std::move(vad), std::move(tts), sink, on_ev, fe, head, init_state_pth);
     orch.initialize();

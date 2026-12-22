@@ -2,6 +2,7 @@
 #include "audio/resampler.h"
 #include "audio/silero_vad.h"
 #include "speech/edge_tts.h"
+#include "speech/sherpa_tts.h"
 
 #include <algorithm>
 #include <chrono>
@@ -179,11 +180,11 @@ void WebRtcAudioOutputSink::pacing_loop() {
       std::lock_guard<std::mutex> lk(mu_);
       trk = track_;
       if (!queue_.empty()) {
-        // Brief 60ms (3-frame) startup jitter pre-buffer so Chrome never starves on the first packet
+        // Smooth 80ms (4-frame) startup jitter pre-buffer so Chrome never starves on the first packets
         auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                               std::chrono::steady_clock::now() - first_queued_at_)
                               .count();
-        if (playback_active_ || queue_.size() >= 3 || elapsed_ms >= 60) {
+        if (playback_active_ || queue_.size() >= 4 || elapsed_ms >= 80) {
           playback_active_ = true;
           const auto& item = queue_.front();
           pcm = item.pcm;
@@ -273,7 +274,7 @@ WebRtcSession::WebRtcSession(
       cfg_.speech.vad_backend,
       cfg_.duplex.turn_taking.vad_speech_threshold,
       cfg_.duplex.turn_taking.rms_speech_threshold);
-  auto tts = create_tts_backend(cfg_.speech);
+  auto tts = create_tts_backend(cfg_.speech, cfg_.root_dir);
 
   std::shared_ptr<SenseVoiceFrontend> fe;
   std::shared_ptr<ControlHead> head;
@@ -520,6 +521,23 @@ void WebRtcSession::dc_worker_loop() {
         orchestrator_->set_pid_gate_enabled(j.value("enabled", true));
       } else if (msg_type == "set_nearfield_rms") {
         orchestrator_->set_nearfield_rms_threshold(j.value("threshold", 0.018f));
+      } else if (msg_type == "set_tts_backend") {
+        std::string mode = j.value("tts_backend", "");
+        if (!mode.empty()) {
+          SpeechConfig sc = cfg_.speech;
+          sc.tts_backend = mode;
+          try {
+            auto new_tts = create_tts_backend(sc, cfg_.root_dir);
+            cfg_.speech.tts_backend = mode;
+            orchestrator_->set_tts_backend(std::shared_ptr<TtsBackend>(std::move(new_tts)));
+          } catch (const std::exception& tts_err) {
+            nlohmann::json err_ev = {
+                {"type", "tts_error"},
+                {"message", tts_err.what()},
+            };
+            send_telemetry(err_ev.dump());
+          }
+        }
       } else if (msg_type == "reset_session") {
         orchestrator_->reset_session();
       }

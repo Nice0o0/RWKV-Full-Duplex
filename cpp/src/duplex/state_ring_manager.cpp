@@ -121,13 +121,35 @@ std::optional<RollbackResult> StateRingManager::rollback_to_pts(
     restore_count_ += 1;
   }
 
-  std::string kept = meta.committed_text;
+  auto rtrim_ws = [](std::string s) {
+    while (!s.empty() &&
+           (s.back() == '\n' || s.back() == '\r' || s.back() == ' ' || s.back() == '\t')) {
+      s.pop_back();
+    }
+    return s;
+  };
+  auto ltrim_nl = [](std::string s) {
+    size_t i = 0;
+    while (i < s.size() && (s[i] == '\n' || s[i] == '\r')) ++i;
+    return s.substr(i);
+  };
+
+  std::string kept = rtrim_ws(meta.committed_text);
+  std::string full = rtrim_ws(full_generated_text);
   std::string discarded;
-  if (full_generated_text.size() >= kept.size() &&
-      full_generated_text.compare(0, kept.size(), kept) == 0) {
-    discarded = full_generated_text.substr(kept.size());
+  if (full.size() >= kept.size() && full.compare(0, kept.size(), kept) == 0) {
+    discarded = ltrim_nl(full.substr(kept.size()));
+  } else if (kept.size() >= full.size() && kept.compare(0, full.size(), full) == 0) {
+    // Entire generated reply was already spoken & kept -> nothing discarded
+    kept = full;
+    discarded.clear();
   } else {
-    discarded = full_generated_text;
+    // Fallback: advance past longest UTF-8-safe common prefix so kept text is never duplicated
+    size_t n = std::min(kept.size(), full.size());
+    size_t common = 0;
+    while (common < n && kept[common] == full[common]) ++common;
+    while (common > 0 && (static_cast<unsigned char>(full[common]) & 0xC0) == 0x80) --common;
+    discarded = ltrim_nl(full.substr(common));
   }
 
   return RollbackResult{std::move(meta), dma_ms, played_ms, std::move(kept), std::move(discarded)};

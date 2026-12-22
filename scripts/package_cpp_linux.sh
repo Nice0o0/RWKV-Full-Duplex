@@ -9,6 +9,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 BUILD_DIR="${1:-${REPO_ROOT}/cpp/build}"
 OUT_DIR="${2:-${REPO_ROOT}/release/rwkv-duplex-linux-x64}"
 ORT_ROOT="${ONNXRUNTIME_ROOT:-/opt/onnxruntime}"
+SHERPA_ROOT="${SHERPA_ONNX_ROOT:-/opt/sherpa-onnx}"
 
 EXE_PATH="${BUILD_DIR}/rwkv-duplex"
 if [[ ! -f "${EXE_PATH}" ]]; then
@@ -37,8 +38,11 @@ ldd "${EXE_PATH}" | awk '/=> \// { print $3 }' | while read -r lib; do
   esac
 done
 
-# Ensure ONNX Runtime shared lib is bundled
-if [[ -d "${ORT_ROOT}/lib" ]]; then
+# Ensure sherpa-onnx C API & matching ONNX Runtime shared libs are bundled
+if [[ -d "${SHERPA_ROOT}/lib" ]]; then
+  cp -a "${SHERPA_ROOT}/lib/"libsherpa-onnx-c-api.so* "${OUT_DIR}/lib/" 2>/dev/null || true
+  cp -a "${SHERPA_ROOT}/lib/"libonnxruntime*.so* "${OUT_DIR}/lib/" 2>/dev/null || true
+elif [[ -d "${ORT_ROOT}/lib" ]]; then
   cp -a "${ORT_ROOT}/lib/"libonnxruntime.so* "${OUT_DIR}/lib/" 2>/dev/null || true
 fi
 

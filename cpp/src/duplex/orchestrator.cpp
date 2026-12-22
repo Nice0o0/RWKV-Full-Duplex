@@ -16,9 +16,17 @@ constexpr int kTokAudioEnd = 65531;
 constexpr int kTokIncomplete = 65532;
 constexpr int kTokIgnore = 65533;
 constexpr int kTokResponse = 65534;
-constexpr int kTokRwkvUser = 24281;  // RWKV World vocab "User"
+constexpr int kTokNewline = 11;          // RWKV World vocab "\n"
+constexpr int kTokSpace = 33;            // RWKV World vocab " "
+constexpr int kTokDoubleNewline = 261;   // RWKV World vocab "\n\n"
+constexpr int kTokRwkvUser = 24281;      // RWKV World vocab "User"
 
-constexpr const char* kAssistantThinkFastPrefix = "\n\nAssistant: <think>\n</think>\n";
+// Official BlinkDL RWKV-7 G1/World multi-turn QA format (RWKV7-G1x-templates.txt):
+//   "System: xxx\n\nUser: xxx\n\nAssistant: xxx\n\nUser: xxx\n\nAssistant:"
+// Rules:
+//   1) Strictly NO trailing space after `Assistant:` (the model generates leading token 33 ' ' itself).
+//   2) No `<think>\n</think>\n` injected into multi-turn RNN state (prevents token-261 split & state drift).
+constexpr const char* kAssistantOpenPrefix = "\n\nAssistant:";
 
 std::string trim_copy(const std::string& s) {
   size_t a = 0;
@@ -28,19 +36,58 @@ std::string trim_copy(const std::string& s) {
   return s.substr(a, b - a);
 }
 
+std::string ltrim_ws(const std::string& s) {
+  size_t a = 0;
+  while (a < s.size() && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
+  return s.substr(a);
+}
+
+// Official BlinkDL clean_txt(): normalize CRLF -> LF, collapse >=2 newlines to single '\n', strip edges.
+std::string clean_rwkv_text(const std::string& s) {
+  std::string out;
+  out.reserve(s.size());
+  bool prev_nl = false;
+  for (size_t i = 0; i < s.size(); ++i) {
+    char c = s[i];
+    if (c == '\r') {
+      if (i + 1 < s.size() && s[i + 1] == '\n') continue;
+      c = '\n';
+    }
+    if (c == '\n') {
+      if (!prev_nl) out.push_back('\n');
+      prev_nl = true;
+    } else {
+      out.push_back(c);
+      prev_nl = false;
+    }
+  }
+  return trim_copy(out);
+}
+
 std::string format_system_prefix(const std::string& sys_prompt) {
-  std::string clean = trim_copy(sys_prompt);
+  std::string clean = clean_rwkv_text(sys_prompt);
   if (clean.empty()) return {};
   return "System: " + clean;
 }
 
-std::string format_user_only(const std::string& user_text, bool has_prior_context) {
-  std::string clean = trim_copy(user_text);
-  return std::string(has_prior_context ? "\n\n" : "") + "User: " + clean;
+std::string format_user_only(
+    const std::string& user_text, bool has_prior_context, const std::string& prior_ctx = "") {
+  std::string clean = clean_rwkv_text(user_text);
+  if (!has_prior_context) {
+    return "User: " + clean;
+  }
+  // Ensure exact "\n\n" role separator without ever stacking 3+ newlines if prior state ended in '\n'
+  if (prior_ctx.size() >= 2 && prior_ctx.compare(prior_ctx.size() - 2, 2, "\n\n") == 0) {
+    return "User: " + clean;
+  }
+  if (!prior_ctx.empty() && prior_ctx.back() == '\n') {
+    return "\nUser: " + clean;
+  }
+  return "\n\nUser: " + clean;
 }
 
 std::string format_user_continuation(const std::string& user_text) {
-  return "\n" + trim_copy(user_text);
+  return "\n" + clean_rwkv_text(user_text);
 }
 
 // Check if byte string ends with an incomplete UTF-8 multi-byte character
@@ -134,7 +181,7 @@ DuplexOrchestrator::DuplexOrchestrator(
     : cfg_(config),
       engine_(engine),
       vad_(std::move(vad)),
-      tts_(std::move(tts)),
+      tts_(std::shared_ptr<TtsBackend>(std::move(tts))),
       sink_(audio_sink),
       emit_(std::move(emit_json_cb)),
       ring_(engine, config.duplex.ring_buffer_capacity),
@@ -181,7 +228,25 @@ void DuplexOrchestrator::gpu_worker_loop() {
 
 void DuplexOrchestrator::initialize() {
   run_gpu([this]() { prefill_system_gpu(); });
-  if (tts_) tts_->warmup_async();
+  if (auto t = get_tts()) t->warmup_async();
+  emit_session_info();
+}
+
+void DuplexOrchestrator::set_tts_backend(std::shared_ptr<TtsBackend> new_tts) {
+  if (!new_tts) return;
+  cancel_active_turn("switch_tts_backend");
+  {
+    std::lock_guard<std::mutex> lk(tts_mu_);
+    tts_ = std::move(new_tts);
+  }
+  {
+    std::lock_guard<std::mutex> lk(ctrl_mu_);
+    if (fsm_.state() == DuplexState::SPEAKING || fsm_.state() == DuplexState::ARBITRATING ||
+        fsm_.state() == DuplexState::ROLLING_BACK) {
+      fsm_.transition(DuplexState::IDLE, "switch_tts_backend");
+    }
+  }
+  if (auto t = get_tts()) t->warmup_async();
   emit_session_info();
 }
 
@@ -237,6 +302,7 @@ void DuplexOrchestrator::emit_session_info() {
   } else {
     backend_label += " [C++]";
   }
+  auto cur_tts = get_tts();
   emit_json(make_session_info_json(
       backend_label,
       info.vocab_size,
@@ -245,7 +311,7 @@ void DuplexOrchestrator::emit_session_info() {
       ring_.bytes_per_slot(),
       vad_ ? vad_->name() : "None",
       asr_label,
-      tts_ ? tts_->name() : "None",
+      cur_tts ? cur_tts->name() : "None",
       pid_gate_.enabled(),
       cfg_.duplex.timeslice_ms,
       cfg_.duplex.turn_taking.nearfield_rms_threshold));
@@ -545,7 +611,7 @@ void DuplexOrchestrator::process_phase2_hybrid_audio_frame(
     l2_pcm_buf_.insert(l2_pcm_buf_.end(), pcm_16k, pcm_16k + n);
     l2_utt_pcm_ = l2_pcm_buf_;
     fsm_.transition(DuplexState::LISTENING, "l2_user_speech");
-    if (tts_) tts_->warmup_async();
+    if (auto t = get_tts()) t->warmup_async();
     return;
   }
 
@@ -969,6 +1035,7 @@ void DuplexOrchestrator::handle_browser_asr_transcript(
       if (fsm_.state() == DuplexState::IDLE) {
         browser_listening_started_ms_ = now;
         fsm_.transition(DuplexState::LISTENING, "browser_partial");
+        if (auto t = get_tts()) t->warmup_async();
       }
       if (clean != browser_partial_text_) {
         browser_partial_text_ = clean;
@@ -1061,7 +1128,7 @@ std::optional<RollbackResult> DuplexOrchestrator::execute_barge_in_rollback(cons
   auto rb = run_gpu([&]() {
     return ring_.rollback_to_pts(played_ms, *state_, turn_id, full_gen, true);
   });
-  if (tts_) tts_->warmup_async();
+  if (auto t = get_tts()) t->warmup_async();
 
   if (rb.has_value()) {
     double barge_in_ms = rb->restore_dma_ms;
@@ -1206,18 +1273,10 @@ void DuplexOrchestrator::generate_turn_worker(
   StreamingTextChunker chunker;
   const auto sampling = cfg_.sampling;
 
-  std::string user_part;
-  if (pre_assistant_cont) {
-    user_part = format_user_continuation(prompt_user_text);
-  } else if (interrupted_prev) {
-    user_part = format_user_only(prompt_user_text, true);
-  } else {
-    user_part = format_user_only(prompt_user_text, has_system_prefilled_ || turn->turn_id > 1);
-  }
-
   try {
     // 1. Decay cross-turn repetition penalties (instead of zeroing!) + lightly penalize previous
-    // turn's opening tokens so RWKV-7 never locks into a multi-turn copy-attractor loop!
+    // turn's opening content tokens (never structural whitespace tokens!) so RWKV-7 never locks
+    // into a multi-turn copy-attractor loop.
     std::vector<int> prev_open_toks;
     std::string ctx_before_turn;
     {
@@ -1225,15 +1284,26 @@ void DuplexOrchestrator::generate_turn_worker(
       prev_open_toks = last_assistant_opening_tokens_;
       ctx_before_turn = rwkv_context_;
     }
+
+    std::string user_part;
+    if (pre_assistant_cont) {
+      user_part = format_user_continuation(prompt_user_text);
+    } else if (interrupted_prev) {
+      user_part = format_user_only(prompt_user_text, true, ctx_before_turn);
+    } else {
+      user_part = format_user_only(
+          prompt_user_text, has_system_prefilled_ || turn->turn_id > 1, ctx_before_turn);
+    }
+
     const std::string ctx_after_user = ctx_before_turn + user_part;
-    const std::string ctx_after_open = ctx_after_user + kAssistantThinkFastPrefix;
+    const std::string ctx_after_open = ctx_after_user + kAssistantOpenPrefix;
     int open_elapsed = 0;
     run_gpu([&]() {
       engine_.decay_sampler(*state_, 0.65f, prev_open_toks, 0.9f);
       auto user_ids = engine_.encode(user_part);
       engine_.forward_prefill(*state_, user_ids, cfg_.rwkv.prefill_chunk_size);
       ring_.capture(*state_, turn->turn_id, engine_.get_elapsed(*state_), "", true, true, ctx_after_user);
-      auto open_ids = engine_.encode(kAssistantThinkFastPrefix);
+      auto open_ids = engine_.encode(kAssistantOpenPrefix);
       engine_.forward_prefill(*state_, open_ids, cfg_.rwkv.prefill_chunk_size);
       open_elapsed = engine_.get_elapsed(*state_);
     });
@@ -1249,7 +1319,8 @@ void DuplexOrchestrator::generate_turn_worker(
     std::vector<int> pending_ids;
     std::vector<int> cur_opening_toks;
     cur_opening_toks.reserve(20);
-    std::string full_text;
+    std::string raw_text;   // Exact verbatim decoded token stream inside RWKV-7 state (starts with ' ')
+    std::string full_text;  // Leading-whitespace-trimmed text for UI bubble & karaoke alignment
 
     auto is_stop_tok = [&](int tok) {
       return std::find(sampling.stop_tokens.begin(), sampling.stop_tokens.end(), tok) !=
@@ -1262,10 +1333,10 @@ void DuplexOrchestrator::generate_turn_worker(
       slot->snapshot_id = snap_id;
       slot->committed_up_to = std::move(snap_text);
 
-      // Serialize over 1 warm persistent Edge-TTS WebSocket connection (0% Microsoft rate-limit drops,
-      // ~450ms per clause vs 2-4s playback duration -> 0ms inter-clause gap & 100% reliable first clause!)
-      if (tts_) {
-        slot->worker = std::thread([this, turn, slot]() {
+      // Serialize over 1 active TTS slot per turn while prefetching ahead of WebRTC playback!
+      auto active_tts = get_tts();
+      if (active_tts && !turn->cancel.load()) {
+        slot->worker = std::thread([this, turn, slot, active_tts]() {
           constexpr int kMaxConcurrentTts = 1;
           {
             std::unique_lock<std::mutex> lk(turn->inflight_mu);
@@ -1282,7 +1353,7 @@ void DuplexOrchestrator::generate_turn_worker(
           }
 
           try {
-            tts_->synthesize_stream(
+            active_tts->synthesize_stream(
                 slot->clause,
                 turn->preferred_tts_lang,
                 turn->cancel,
@@ -1324,7 +1395,8 @@ void DuplexOrchestrator::generate_turn_worker(
 
     for (int step = 0; step < sampling.max_tokens_per_turn; ++step) {
       if (turn->cancel.load() || closed_.load()) break;
-      const bool prev_ends_nl = (!full_text.empty() && full_text.back() == '\n');
+      const bool has_spoken = !full_text.empty();
+      const bool prev_ends_nl = (!raw_text.empty() && raw_text.back() == '\n');
 
       struct StepOut {
         int tok = 0;
@@ -1334,7 +1406,12 @@ void DuplexOrchestrator::generate_turn_worker(
       auto out = run_gpu([&]() -> StepOut {
         const double t0 = steady_now_ms();
         int tok = engine_.sample(*state_, sampling);
-        if (is_stop_tok(tok) || (prev_ends_nl && tok == kTokRwkvUser)) {
+        // Stop cleanly BEFORE feeding "\n\n" (tok 261), second "\n", or "\nUser" into RNN state!
+        // This guarantees the state ends right after the assistant's final sentence with zero
+        // stray trailing newlines polluting the next turn's "\n\nUser: " separator.
+        if (is_stop_tok(tok) ||
+            (has_spoken && tok == kTokDoubleNewline) ||
+            (prev_ends_nl && (tok == kTokNewline || tok == kTokRwkvUser))) {
           return {tok, true, steady_now_ms() - t0};
         }
         engine_.forward_decode(*state_, tok);
@@ -1354,7 +1431,9 @@ void DuplexOrchestrator::generate_turn_worker(
 
       gen_tokens += 1;
       decode_ms_total += out.ms;
-      if (cur_opening_toks.size() < 20) {
+      // Never penalize structural whitespace tokens (' ', '\n', '\n\n') in cross-turn opening penalty!
+      if (cur_opening_toks.size() < 20 &&
+          out.tok != kTokSpace && out.tok != kTokNewline && out.tok != kTokDoubleNewline) {
         cur_opening_toks.push_back(out.tok);
       }
       pending_ids.push_back(out.tok);
@@ -1363,7 +1442,8 @@ void DuplexOrchestrator::generate_turn_worker(
         continue;
       }
       pending_ids.clear();
-      full_text += piece;
+      raw_text += piece;
+      full_text = ltrim_ws(raw_text);
 
       // Guard against explicit role-turn markers
       bool role_stop = false;
@@ -1397,8 +1477,8 @@ void DuplexOrchestrator::generate_turn_worker(
       auto clauses = chunker.feed(piece);
       for (auto& clause : clauses) {
         if (turn->cancel.load()) break;
-        std::string snap_text = full_text;
-        std::string snap_ctx = ctx_after_open + snap_text;
+        std::string snap_text = trim_copy(full_text);
+        std::string snap_ctx = ctx_after_open + raw_text;
         auto snap = run_gpu([&]() {
           return ring_.capture(*state_, turn->turn_id, engine_.get_elapsed(*state_), snap_text,
                                false, false, snap_ctx);
@@ -1416,8 +1496,8 @@ void DuplexOrchestrator::generate_turn_worker(
     if (!turn->cancel.load() && !closed_.load()) {
       std::string tail = chunker.flush();
       if (!tail.empty()) {
-        std::string snap_text = full_text;
-        std::string snap_ctx = ctx_after_open + snap_text;
+        std::string snap_text = trim_copy(full_text);
+        std::string snap_ctx = ctx_after_open + raw_text;
         auto snap = run_gpu([&]() {
           return ring_.capture(*state_, turn->turn_id, engine_.get_elapsed(*state_), snap_text,
                                false, false, snap_ctx);
@@ -1430,7 +1510,7 @@ void DuplexOrchestrator::generate_turn_worker(
         emit_json(make_context_snapshot_json(turn->turn_id, snap.token_count, snap_ctx, "turn_complete"));
         enqueue_prefetch_clause(std::move(tail), snap.snapshot_id, std::move(snap_text));
       } else {
-        std::string final_ctx = ctx_after_open + full_text;
+        std::string final_ctx = ctx_after_open + raw_text;
         int final_elapsed = run_gpu([&]() { return engine_.get_elapsed(*state_); });
         {
           std::lock_guard<std::mutex> lk(ctrl_mu_);
@@ -1560,10 +1640,13 @@ void DuplexOrchestrator::tts_turn_worker(std::shared_ptr<TurnContext> turn) {
         full_final = turn->full_generated_text;
       }
       emit_json(make_transcript_json("assistant", turn->turn_id, true, full_final));
-      std::lock_guard<std::mutex> lk(ctrl_mu_);
-      if (active_turn_.get() == turn.get()) {
-        fsm_.transition(DuplexState::IDLE, "playback_completed");
+      {
+        std::lock_guard<std::mutex> lk(ctrl_mu_);
+        if (active_turn_.get() == turn.get()) {
+          fsm_.transition(DuplexState::IDLE, "playback_completed");
+        }
       }
+      if (auto t = get_tts()) t->warmup_async();
     }
   }
 }

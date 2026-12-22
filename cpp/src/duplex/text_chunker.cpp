@@ -203,6 +203,7 @@ std::vector<std::string> StreamingTextChunker::feed(const std::string& delta) {
       ++chars_seen;
     }
 
+    // Split strictly on punctuation for natural prosody; only force-split at high safety cap (64 chars)
     if (split_byte == std::string::npos && utf8_char_count(buffer_) >= max_buffer_chars_) {
       // Prefer splitting on last space if English text
       size_t last_sp = buffer_.rfind(' ');

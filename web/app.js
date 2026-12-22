@@ -16,6 +16,7 @@
   const btnMuteMic = $("btnMuteMic");
   const btnDisconnect = $("btnDisconnect");
   const btnReset = $("btnReset");
+  const selTts = $("selTts");
   let micMuted = false;
   const btnSendText = $("btnSendText");
   const btnBackchannel = $("btnBackchannel");
@@ -122,6 +123,8 @@
   }
 
   function attachRollbackTag(ev) {
+    // Only show the red ROLLBACK pill when text was actually cut off (or interrupted before first word)
+    if (!ev.discarded_text && ev.kept_text) return;
     const key = `assistant-${ev.turn_id}`;
     const el = bubbleMap.get(key);
     if (el) {
@@ -196,7 +199,17 @@
           rngNearfield.value = String(ev.nearfield_rms_threshold);
           lblNearfield.textContent = Number(ev.nearfield_rms_threshold).toFixed(3);
         }
+        if (selTts && ev.tts_backend) {
+          const lower = String(ev.tts_backend).toLowerCase();
+          if (lower.includes("matcha")) selTts.value = "matcha";
+          else if (lower.includes("kokoro")) selTts.value = "kokoro";
+          else if (lower.includes("edge")) selTts.value = "edge";
+        }
         addLog(`已加载 ${ev.backend} (${ev.tts_backend})`, "info");
+        break;
+
+      case "tts_error":
+        addLog(`TTS 切换失败: ${ev.message || "未知错误"}`, "rb");
         break;
 
       case "state_transition":
@@ -391,6 +404,7 @@
       body: JSON.stringify({
         sdp: pc.localDescription.sdp,
         type: pc.localDescription.type,
+        tts_backend: selTts ? selTts.value : "edge",
       }),
     });
     if (!resp.ok) {
@@ -499,12 +513,54 @@
     if (e.key === "Escape") ctxModal.classList.add("hidden");
   });
 
-  // Initial backend health check
+  if (selTts) {
+    selTts.addEventListener("change", async () => {
+      const mode = selTts.value;
+      if (dc && dc.readyState === "open") {
+        addLog(`正在热切换 TTS -> ${mode}...`, "info");
+        sendDc({ type: "set_tts_backend", tts_backend: mode });
+      } else {
+        try {
+          const r = await fetch("/api/tts", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ tts_backend: mode }),
+          });
+          const d = await r.json();
+          if (!r.ok || !d.ok) {
+            addLog(`TTS 切换失败: ${d.detail || r.status}`, "rb");
+          } else {
+            addLog(`已选择 TTS: ${d.tts_name}`, "info");
+          }
+        } catch (err) {
+          addLog(`TTS 切换请求失败: ${err.message}`, "rb");
+        }
+      }
+    });
+  }
+
+  // Initial backend health check & populate available TTS options
   fetch("/api/health")
     .then((r) => r.json())
     .then((d) => {
       if (d.backend) {
         $("modelBadge").textContent = `${d.backend} · 就绪`;
+      }
+      if (selTts && Array.isArray(d.tts_options) && d.tts_options.length > 0) {
+        selTts.innerHTML = "";
+        for (const opt of d.tts_options) {
+          const o = document.createElement("option");
+          o.value = opt.id;
+          o.disabled = !opt.available;
+          o.textContent = opt.available ? opt.label : `${opt.label} [未下载]`;
+          selTts.appendChild(o);
+        }
+        if (d.tts_backend) {
+          selTts.value = d.tts_backend;
+        }
+      }
+      if (d.tts_name) {
+        $("stackMeta").textContent = `当前默认 TTS: ${d.tts_name}\nVAD / ASR / State 信息将在连接后显示`;
       }
     })
     .catch(() => {});

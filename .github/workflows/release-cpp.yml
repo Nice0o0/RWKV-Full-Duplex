@@ -38,6 +38,7 @@ concurrency:
 env:
   CUDA_VERSION: "12.9.0"
   ORT_VERSION: "1.20.1"
+  SHERPA_VERSION: "2.0.4"
 
 jobs:
   version:
@@ -186,6 +187,24 @@ jobs:
           Expand-Archive -Path $zip -DestinationPath deps -Force
           Remove-Item $zip -Force
 
+      - name: Cache sherpa-onnx C API Shared SDK (Windows)
+        id: sherpa-cache
+        uses: actions/cache@v4
+        with:
+          path: deps/sherpa-onnx-v${{ env.SHERPA_VERSION }}-win-x64-shared-MD-Release-lib
+          key: sherpa-win-x64-v${{ env.SHERPA_VERSION }}
+
+      - name: Download sherpa-onnx C API Shared SDK (Windows)
+        if: steps.sherpa-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path deps | Out-Null
+          $arc = "deps/sherpa-onnx-v$env:SHERPA_VERSION-win-x64-shared-MD-Release-lib.tar.bz2"
+          curl.exe -fSL "https://github.com/k2-fsa/sherpa-onnx/releases/download/v$env:SHERPA_VERSION/sherpa-onnx-v$env:SHERPA_VERSION-win-x64-shared-MD-Release-lib.tar.bz2" -o $arc
+          7z x $arc -odeps -y
+          7z x "deps/sherpa-onnx-v$env:SHERPA_VERSION-win-x64-shared-MD-Release-lib.tar" -odeps -y
+          Remove-Item $arc, "deps/sherpa-onnx-v$env:SHERPA_VERSION-win-x64-shared-MD-Release-lib.tar" -Force
+
       - name: Checkout pinned vcpkg
         uses: actions/checkout@v4
         with:
@@ -219,7 +238,8 @@ jobs:
             -DVCPKG_MANIFEST_DIR="$root/.github/vcpkg-win" `
             -DVCPKG_TARGET_TRIPLET=x64-windows `
             -DRWKV_INFER_ROOT="$root/deps/RWKV-Infer4CUDA" `
-            -DONNXRUNTIME_ROOT="$root/deps/onnxruntime-win-x64-$env:ORT_VERSION"
+            -DONNXRUNTIME_ROOT="$root/deps/onnxruntime-win-x64-$env:ORT_VERSION" `
+            -DSHERPA_ONNX_ROOT="$root/deps/sherpa-onnx-v$env:SHERPA_VERSION-win-x64-shared-MD-Release-lib"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           # Limit concurrent nvcc jobs to avoid runner RAM exhaustion
@@ -240,6 +260,7 @@ jobs:
             -BuildDir "$PWD\cpp\build" `
             -OutDir "$PWD\release\rwkv-duplex-win-x64" `
             -OnnxRuntimeRoot "$PWD\deps\onnxruntime-win-x64-$env:ORT_VERSION" `
+            -SherpaOnnxRoot "$PWD\deps\sherpa-onnx-v$env:SHERPA_VERSION-win-x64-shared-MD-Release-lib" `
             -VcpkgBinDir "$PWD\cpp\build\vcpkg_installed\x64-windows\bin" `
             -Zip
 
@@ -295,6 +316,7 @@ jobs:
             --target builder \
             --build-arg CUDA_VERSION="${CUDA_VERSION}" \
             --build-arg ORT_VERSION="${ORT_VERSION}" \
+            --build-arg SHERPA_VERSION="${SHERPA_VERSION}" \
             --build-arg CUDA_ARCHS="${CUDA_ARCHS}" \
             --build-arg BUILD_JOBS=2 \
             -t rwkv-duplex-builder .
@@ -353,7 +375,7 @@ jobs:
           body: |
             ### RWKV-Full-Duplex ${{ needs.version.outputs.tag }} (C++20 Zero-Python Portable)
 
-            Self-contained binaries built with **CUDA ${{ env.CUDA_VERSION }}** (`SM ${{ needs.version.outputs.cuda_archs }}`, Turing RTX 20 through Blackwell RTX 50).
+            Self-contained binaries built with **CUDA ${{ env.CUDA_VERSION }}** (`SM ${{ needs.version.outputs.cuda_archs }}`, Turing RTX 20 through Blackwell RTX 50) and pure Apache-2.0 **sherpa-onnx v${{ env.SHERPA_VERSION }}** local neural TTS support.
             End users only need an up-to-date NVIDIA GPU driver — **no Python, PyTorch, or CUDA Toolkit required**.
 
             #### Downloads
@@ -366,7 +388,11 @@ jobs:
             # 1. Download the 44 MB L2-Plugin + SenseVoice ONNX frontend (optional mirror: --hf-endpoint https://hf-mirror.com)
             ./rwkv-duplex --download-plugin
 
-            # 2. Launch the WebRTC server with any unmodified official RWKV-7 2.9B .rwkvq
+            # 2. (Optional) Download local offline neural TTS weights (Matcha ~95 MB, Kokoro ~125 MB, or all)
+            ./rwkv-duplex --download-tts matcha
+
+            # 3. Launch the WebRTC server with any unmodified official RWKV-7 2.9B .rwkvq
+            #    Switch Edge-TTS / Matcha / Kokoro live in the Web UI, or pass --tts matcha|kokoro|edge
             ./rwkv-duplex --model /path/to/g1n-2.9b-w8a16.rwkvq
             # Open http://127.0.0.1:8765 in Chrome / Edge
             ```

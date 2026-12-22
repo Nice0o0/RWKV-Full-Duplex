@@ -11,6 +11,7 @@ param(
   [string]$BuildDir = "",
   [string]$OutDir = "",
   [string]$OnnxRuntimeRoot = "",
+  [string]$SherpaOnnxRoot = "",
   [string]$VcpkgBinDir = "",
   [string]$InferBinDir = "",
   [switch]$Zip
@@ -33,6 +34,9 @@ if (-not $OutDir) {
 }
 if (-not $OnnxRuntimeRoot -and $env:ONNXRUNTIME_ROOT) {
   $OnnxRuntimeRoot = $env:ONNXRUNTIME_ROOT
+}
+if (-not $SherpaOnnxRoot -and $env:SHERPA_ONNX_ROOT) {
+  $SherpaOnnxRoot = $env:SHERPA_ONNX_ROOT
 }
 if (-not $VcpkgBinDir) {
   $vcpkgCandidates = @(
@@ -68,13 +72,16 @@ if ($VcpkgBinDir -and ($VcpkgBinDir -like "*vcpkg_installed*") -and (Test-Path $
 }
 
 $ExtraDllDirs = @(
+  $(if ($SherpaOnnxRoot) { Join-Path $SherpaOnnxRoot "lib" }),
   $VcpkgBinDir,
   $InferBinDir,
   $(if ($OnnxRuntimeRoot) { Join-Path $OnnxRuntimeRoot "lib" })
 ) | Where-Object { $_ -and (Test-Path $_) }
 
 $NeededDlls = @(
+  "sherpa-onnx-c-api.dll",
   "onnxruntime.dll",
+  "onnxruntime_providers_shared.dll",
   "datachannel.dll", "juice.dll", "srtp2.dll", "usrsctp.dll", "opus.dll",
   "yaml-cpp.dll", "jsoncpp.dll", "sqlite3.dll",
   "libssl-3-x64.dll", "libcrypto-3-x64.dll", "zlib1.dll", "libz.dll"
@@ -87,6 +94,15 @@ foreach ($dll in $NeededDlls) {
       Copy-Item $cand $OutDir -Force
       break
     }
+  }
+}
+
+# Ensure sherpa-onnx's matching onnxruntime.dll overrides any older build-dir ORT DLL
+if ($SherpaOnnxRoot) {
+  $sherpaLib = Join-Path $SherpaOnnxRoot "lib"
+  foreach ($sdll in @("sherpa-onnx-c-api.dll", "onnxruntime.dll", "onnxruntime_providers_shared.dll")) {
+    $src = Join-Path $sherpaLib $sdll
+    if (Test-Path $src) { Copy-Item $src $OutDir -Force }
   }
 }
 

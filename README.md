@@ -18,7 +18,7 @@
 
 ## 核心架构与能力
 
-- **纯 C++20 零 Python 引擎 & 浏览器 WebRTC 原生 AEC**：静态链接未修改的上游 `RWKV-Infer4CUDA`（0 行改动），便携包内置 CUDA / cuBLAS / ONNX Runtime / WebRTC 动态库；基于 `libdatachannel` + `libopus` 保留浏览器原生回声消除，内置保活 WSS 流式 Edge-TTS（热连接首声 **272 – 372 ms**，自动路由中/英/粤/日/韩音色）。
+- **纯 C++20 零 Python 引擎 & 多后端可切换 TTS**：静态链接未修改的上游 `RWKV-Infer4CUDA`（0 行改动），便携包内置 CUDA / cuBLAS / ONNX Runtime / `sherpa-onnx` / WebRTC 动态库；基于 `libdatachannel` + `libopus` 保留浏览器原生回声消除，同时内置**平滑流式 Edge-TTS**（按需预热首声 **238 – 343 ms**，自动路由中/英/粤/日/韩音色）与纯 Apache-2.0 **本地离线神经网络 TTS**（**Matcha-icefall-zh-en** 41–113 ms 极速 CPU 合成、**Kokoro-v1.1-zh** 103 音色），支持在 Web UI 顶栏通话前及通话中一键无感热切换。
 - **44 MB 热插拔 L2 控制插件（`[L2-Plugin]`）**：100% 冻结官方 RWKV-7 2.9B 底座，仅通过 `34 MB` 富上下文投影器 + `10 MB` RWKV-7 State Tuning 初始状态（消融 `+12.9%`）+ `15 KB` 独立控制头（跳过 65536 词表 `lm_head`，单切片 GPU 仅 **8.8 – 9.1 ms**）实现原生轮次/抢话控制，支持跨官方底座零样本热插拔（`G1n` → `G1m` 零掉点）。
 - **SenseVoice 四头富感知与抗误打断护盾**：单次 CPU INT8 前向零额外显存同步提取 `[lang, emotion, event, itn]`，自动过滤咳嗽/喷嚏/叹气/BGM/掌声误打断，将非中性情绪无感注入 RWKV-7 状态引导共情回复，并配合 240 ms 全状态 Pre-roll 与跨轮衰减重复惩罚保障对话稳定。
 - **Zero-VRAM State Ring Buffer 毫秒回滚与调试台**：在 `cudaHostAlloc` 页锁定内存维护 64 槽位完整状态快照（Capture **0.81 ms** / Restore **0.84–1.05 ms**，逐比特无损），抢话时精准回滚至用户听达最后一字；Web 控制台提供播放进度 1:1 同步的三态字幕与实时 **`RWKV 原始上下文` 查看器**。
@@ -39,7 +39,7 @@ flowchart LR
     VAD -->|"整句/增量<br/>语音缓冲"| Rich["同份 SenseVoice ONNX<br/>+ 4-Prompt + 25MB CTC<br/>字幕/语种/情绪护盾"]
     Rich --> Orch
     Orch -->|"同份官方 2.9B<br/>主对话状态 _state<br/>(0% 智力损失)"| Chat["RWKV-7 2.9B<br/>流式生成 +<br/>StateRingBuffer<br/>(0.8ms DMA)"]
-    Chat -->|"多语种<br/>音色路由"| TTS["保活 WSS Edge-TTS<br/>/ Kokoro<br/>(ZH/EN/JA/KO/YUE)<br/>-> WebRTC 48kHz"]
+    Chat -->|"多语种<br/>音色路由"| TTS["Edge-TTS / Matcha /<br/>Kokoro (本地离线)<br/>(ZH/EN/JA/KO/YUE)<br/>-> WebRTC 48kHz"]
     Ctrl -.->|"实质抢话 -> 1ms 精准回滚"| Chat
 ```
 
@@ -55,7 +55,7 @@ flowchart LR
     VAD -->|"整句/增量<br/>语音缓冲"| Rich["同份 SenseVoice ONNX<br/>+ 4-Prompt + 25MB CTC<br/>字幕/语种/情绪护盾"]
     Rich --> Orch
     Orch -->|"同份合并版 2.9B<br/>主对话状态 _state<br/>(与音频流隔离)"| Chat["RWKV-7 2.9B<br/>流式生成 +<br/>StateRingBuffer<br/>(0.8ms DMA)"]
-    Chat -->|"多语种<br/>音色路由"| TTS["保活 WSS Edge-TTS<br/>/ Kokoro<br/>(ZH/EN/JA/KO/YUE)<br/>-> WebRTC 48kHz"]
+    Chat -->|"多语种<br/>音色路由"| TTS["Edge-TTS / Matcha /<br/>Kokoro (本地离线)<br/>(ZH/EN/JA/KO/YUE)<br/>-> WebRTC 48kHz"]
     Ctrl -.->|"实质抢话 -> 1ms 精准回滚"| Chat
 ```
 
@@ -84,16 +84,20 @@ flowchart LR
 # 1. 下载 44 MB L2 控制插件与 SenseVoice 前端（国内网络可加 --hf-endpoint https://hf-mirror.com）
 .\rwkv-duplex.exe --download-plugin
 
-# 2. 启动全双工服务（指向任意官方原版 RWKV-7 2.9B .rwkvq；或放入 models/ 后双击 start_duplex.bat）
+# 2.（可选）下载本地离线 TTS 权重（Matcha 极速中英 ~95 MB / Kokoro 103 音色 ~125 MB / all）
+.\rwkv-duplex.exe --download-tts matcha
+
+# 3. 启动全双工服务（指向任意官方原版 RWKV-7 2.9B .rwkvq；可加 --tts matcha|kokoro|edge 或在网页顶栏实时切换）
 .\rwkv-duplex.exe --model models\g1n-2.9b-w8a16.rwkvq
 
-# 3. 浏览器打开 http://127.0.0.1:8765，点击「开始 WebRTC 通话 (AEC)」即可对话
+# 4. 浏览器打开 http://127.0.0.1:8765，点击「开始 WebRTC 通话 (AEC)」即可对话
 ```
 
 ```bash
 # Linux x64
 tar -xzf rwkv-duplex-linux-x64.tar.gz && cd rwkv-duplex-linux-x64
 ./rwkv-duplex --download-plugin
+./rwkv-duplex --download-tts matcha   # 可选：离线极速 TTS
 ./rwkv-duplex --model /path/to/g1n-2.9b-w8a16.rwkvq
 ```
 
@@ -132,8 +136,9 @@ docker compose up --build
 | :--- | :--- | :--- |
 | **权重显存 / 整卡占用** | **2,924 MiB / ~5.3 GB** | 含 GPU Embedding（320 MiB）与 10.81 MB/slot 状态 |
 | **单 360 ms 时间片总延迟** | **101.0 – 101.8 ms** | CPU INT8 SenseVoice ~92 ms + GPU 8.8–9.1 ms（3.5× 实时余量） |
-| **RWKV-7 2.9B 生成速度** | **5.46 – 6.82 ms/tok**（~150–183 tok/s） | `RWKV_CUDA_GRAPH=1` + 跨轮衰减重复惩罚 |
-| **Edge-TTS 首声延迟（TTFA）** | **272 – 372 ms**（热连接） | 保活 WSS + 后台预热，连续句 0% 丢包 |
+| **RWKV-7 2.9B 生成速度** | **4.61 – 6.82 ms/tok**（~150–217 tok/s） | `RWKV_CUDA_GRAPH=1` + 官方 `User:/Assistant:` 无污染状态格式 |
+| **本地离线 TTS（Matcha / Kokoro）** | **Matcha 41 – 113 ms**（`RTF 0.033`, 0 VRAM） | 纯 Apache-2.0 `sherpa-onnx v2.0.4`；另支持 Kokoro-v1.1-zh（103 音色）与 Web UI 热切换 |
+| **云端 Edge-TTS 首声延迟（TTFA）** | **238 – 343 ms**（热连接） | 按需异步预热 + 按标点平滑流式解码，句间 0 卡顿、0 重试 |
 | **State Ring Buffer DMA** | **Capture 0.81–0.84 ms / Restore 0.84–1.05 ms** | 64 槽位 Pinned CPU RAM，回滚差值严格 `0.0` |
 | **长静音记忆保持（`L_PID`）** | **10.8 s & 21.6 s 静音 100% 召回** | 冻结底座 `L2-Plugin` 文本推理零退化 |
 

@@ -22,10 +22,13 @@ static void close_socket_fd(SocketFd fd) {
 }
 #else
 #include <arpa/inet.h>
+#include <cerrno>
 #include <fcntl.h>
 #include <netdb.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 using SocketFd = int;
 static constexpr SocketFd kInvalidSocket = -1;
@@ -38,6 +41,7 @@ static void close_socket_fd(SocketFd fd) {
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -453,7 +457,69 @@ std::optional<HostPort> parse_proxy_host_port(std::string raw) {
   return hp;
 }
 
-SocketFd tcp_connect(const std::string& host, int port, int timeout_ms) {
+bool set_socket_nonblocking(SocketFd fd, bool nonblocking) {
+#ifdef _WIN32
+  u_long mode = nonblocking ? 1UL : 0UL;
+  return ioctlsocket(fd, FIONBIO, &mode) == 0;
+#else
+  int flags = fcntl(fd, F_GETFL, 0);
+  if (flags < 0) return false;
+  if (nonblocking) {
+    flags |= O_NONBLOCK;
+  } else {
+    flags &= ~O_NONBLOCK;
+  }
+  return fcntl(fd, F_SETFL, flags) == 0;
+#endif
+}
+
+void set_socket_timeouts_and_nodelay(SocketFd fd, int timeout_ms) {
+  int nodelay = 1;
+#ifdef _WIN32
+  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+  DWORD tv = static_cast<DWORD>(timeout_ms);
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+#else
+  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+  timeval tv{};
+  tv.tv_sec = timeout_ms / 1000;
+  tv.tv_usec = (timeout_ms % 1000) * 1000;
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
+}
+
+int poll_socket_events(SocketFd fd, bool want_write, int timeout_ms, short* out_revents = nullptr) {
+#ifdef _WIN32
+  WSAPOLLFD pfd{};
+  pfd.fd = fd;
+  pfd.events = want_write ? POLLWRNORM : POLLRDNORM;
+  int r = WSAPoll(&pfd, 1, timeout_ms);
+  if (out_revents) *out_revents = pfd.revents;
+  return r;
+#else
+  pollfd pfd{};
+  pfd.fd = fd;
+  pfd.events = want_write ? POLLOUT : POLLIN;
+  int r = poll(&pfd, 1, timeout_ms);
+  if (out_revents) *out_revents = pfd.revents;
+  return r;
+#endif
+}
+
+bool wait_socket_readable(SocketFd fd, int timeout_ms) {
+  short rev = 0;
+  int r = poll_socket_events(fd, false, timeout_ms, &rev);
+#ifdef _WIN32
+  return r > 0 && (rev & (POLLRDNORM | POLLHUP | POLLERR));
+#else
+  return r > 0;
+#endif
+}
+
+SocketFd tcp_connect(
+    const std::string& host, int port, int timeout_ms, const std::atomic<bool>& cancel_flag) {
   addrinfo hints{};
   hints.ai_family = AF_UNSPEC;
   hints.ai_socktype = SOCK_STREAM;
@@ -463,24 +529,58 @@ SocketFd tcp_connect(const std::string& host, int port, int timeout_ms) {
     return kInvalidSocket;
   }
 
-  SocketFd fd = kInvalidSocket;
+  // Prefer IPv4 first so loopback proxies like localhost:7890 never stall on IPv6 ::1 refusal
+  std::vector<addrinfo*> ordered;
   for (addrinfo* rp = res; rp != nullptr; rp = rp->ai_next) {
+    if (rp->ai_family == AF_INET) ordered.push_back(rp);
+  }
+  for (addrinfo* rp = res; rp != nullptr; rp = rp->ai_next) {
+    if (rp->ai_family != AF_INET) ordered.push_back(rp);
+  }
+
+  SocketFd fd = kInvalidSocket;
+  for (addrinfo* rp : ordered) {
+    if (cancel_flag.load()) break;
     fd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
     if (fd == kInvalidSocket) continue;
 
-    // Set socket timeouts so blocking connect/read never hangs indefinitely
+    set_socket_nonblocking(fd, true);
+    int rc = connect(fd, rp->ai_addr, static_cast<int>(rp->ai_addrlen));
+    bool connected = (rc == 0);
+    if (!connected) {
 #ifdef _WIN32
-    DWORD tv = static_cast<DWORD>(timeout_ms);
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+      int err = WSAGetLastError();
+      bool in_progress = (err == WSAEWOULDBLOCK || err == WSAEINPROGRESS);
 #else
-    timeval tv{};
-    tv.tv_sec = timeout_ms / 1000;
-    tv.tv_usec = (timeout_ms % 1000) * 1000;
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+      bool in_progress = (errno == EINPROGRESS);
 #endif
-    if (connect(fd, rp->ai_addr, static_cast<int>(rp->ai_addrlen)) == 0) {
+      if (in_progress) {
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        while (!cancel_flag.load()) {
+          auto now = std::chrono::steady_clock::now();
+          if (now >= deadline) break;
+          int rem = static_cast<int>(
+              std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+          short rev = 0;
+          int pr = poll_socket_events(fd, true, std::min(50, std::max(1, rem)), &rev);
+          if (pr < 0) break;
+          if (pr == 0) continue;
+          int so_err = 0;
+          socklen_t so_len = sizeof(so_err);
+          getsockopt(fd, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&so_err), &so_len);
+          if (so_err == 0 && !(rev & (POLLERR | POLLHUP | POLLNVAL))) {
+            connected = true;
+          }
+          break;
+        }
+      }
+    }
+
+    if (connected) {
+      set_socket_nonblocking(fd, false);
+      // Keep fast connect timeout separate from post-connect socket I/O timeout (8s) so blocking
+      // SSL_read never spuriously fails during legitimate TLS/synthesis waits.
+      set_socket_timeouts_and_nodelay(fd, std::max(timeout_ms, 8000));
       break;
     }
     close_socket_fd(fd);
@@ -501,10 +601,18 @@ bool send_all_raw(SocketFd fd, const void* data, size_t len) {
   return true;
 }
 
-bool recv_http_headers_raw(SocketFd fd, std::string& out_headers) {
+bool recv_http_headers_raw(
+    SocketFd fd, std::string& out_headers, const std::atomic<bool>& cancel_flag, int timeout_ms) {
   out_headers.clear();
   char ch = 0;
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
   while (out_headers.size() < 16384) {
+    if (cancel_flag.load()) return false;
+    auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) return false;
+    int rem = static_cast<int>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+    if (!wait_socket_readable(fd, std::min(50, std::max(1, rem)))) continue;
     int n = static_cast<int>(recv(fd, &ch, 1, 0));
     if (n <= 0) return false;
     out_headers.push_back(ch);
@@ -516,6 +624,35 @@ bool recv_http_headers_raw(SocketFd fd, std::string& out_headers) {
   return false;
 }
 
+bool ssl_connect_timed(SSL* ssl, SocketFd fd, const std::atomic<bool>& cancel_flag, int timeout_ms) {
+  set_socket_nonblocking(fd, true);
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  bool ok = false;
+  while (!cancel_flag.load()) {
+    int rc = SSL_connect(ssl);
+    if (rc == 1) {
+      ok = true;
+      break;
+    }
+    int err = SSL_get_error(ssl, rc);
+    if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) {
+      break;
+    }
+    auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) break;
+    int rem = static_cast<int>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+    short rev = 0;
+    int pr = poll_socket_events(
+        fd, err == SSL_ERROR_WANT_WRITE, std::min(50, std::max(1, rem)), &rev);
+    if (pr < 0 || (pr > 0 && (rev & (POLLERR | POLLNVAL)))) {
+      break;
+    }
+  }
+  set_socket_nonblocking(fd, false);
+  return ok;
+}
+
 bool ssl_write_all(SSL* ssl, const void* data, size_t len) {
   const uint8_t* p = static_cast<const uint8_t*>(data);
   size_t sent = 0;
@@ -525,22 +662,6 @@ bool ssl_write_all(SSL* ssl, const void* data, size_t len) {
     sent += static_cast<size_t>(n);
   }
   return true;
-}
-
-bool wait_socket_readable(SocketFd fd, int timeout_ms) {
-#ifdef _WIN32
-  WSAPOLLFD pfd{};
-  pfd.fd = fd;
-  pfd.events = POLLRDNORM;
-  int r = WSAPoll(&pfd, 1, timeout_ms);
-  return r > 0 && (pfd.revents & (POLLRDNORM | POLLHUP | POLLERR));
-#else
-  pollfd pfd{};
-  pfd.fd = fd;
-  pfd.events = POLLIN;
-  int r = poll(&pfd, 1, timeout_ms);
-  return r > 0;
-#endif
 }
 
 bool ssl_read_exact(
@@ -602,42 +723,63 @@ struct WsMessage {
   std::vector<uint8_t> payload;
 };
 
+bool ws_recv_one_frame(
+    SSL* ssl,
+    SocketFd fd,
+    uint8_t& out_op,
+    bool& out_fin,
+    std::vector<uint8_t>& out_chunk,
+    const std::atomic<bool>& cancel_flag,
+    int timeout_ms) {
+  uint8_t hdr[2];
+  if (!ssl_read_exact(ssl, fd, hdr, 2, cancel_flag, timeout_ms)) return false;
+  out_fin = (hdr[0] & 0x80) != 0;
+  out_op = hdr[0] & 0x0F;
+  bool masked = (hdr[1] & 0x80) != 0;
+  uint64_t plen = hdr[1] & 0x7F;
+  if (plen == 126) {
+    uint8_t ext[2];
+    if (!ssl_read_exact(ssl, fd, ext, 2, cancel_flag, timeout_ms)) return false;
+    plen = (static_cast<uint64_t>(ext[0]) << 8) | ext[1];
+  } else if (plen == 127) {
+    uint8_t ext[8];
+    if (!ssl_read_exact(ssl, fd, ext, 8, cancel_flag, timeout_ms)) return false;
+    plen = 0;
+    for (int i = 0; i < 8; ++i) plen = (plen << 8) | ext[i];
+  }
+  uint8_t mask[4] = {};
+  if (masked) {
+    if (!ssl_read_exact(ssl, fd, mask, 4, cancel_flag, timeout_ms)) return false;
+  }
+  if (plen > 32ULL * 1024ULL * 1024ULL) return false;
+  out_chunk.resize(static_cast<size_t>(plen));
+  if (plen > 0) {
+    if (!ssl_read_exact(ssl, fd, out_chunk.data(), static_cast<size_t>(plen), cancel_flag, timeout_ms)) {
+      return false;
+    }
+    if (masked) {
+      for (size_t i = 0; i < out_chunk.size(); ++i) out_chunk[i] ^= mask[i & 3];
+    }
+  }
+  return true;
+}
+
 bool ws_recv_message(
     SSL* ssl, SocketFd fd, WsMessage& out, const std::atomic<bool>& cancel_flag, int timeout_ms) {
   out.opcode = 0;
   out.payload.clear();
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
   while (true) {
-    uint8_t hdr[2];
-    if (!ssl_read_exact(ssl, fd, hdr, 2, cancel_flag, timeout_ms)) return false;
-    bool fin = (hdr[0] & 0x80) != 0;
-    uint8_t op = hdr[0] & 0x0F;
-    bool masked = (hdr[1] & 0x80) != 0;
-    uint64_t plen = hdr[1] & 0x7F;
-    if (plen == 126) {
-      uint8_t ext[2];
-      if (!ssl_read_exact(ssl, fd, ext, 2, cancel_flag, timeout_ms)) return false;
-      plen = (static_cast<uint64_t>(ext[0]) << 8) | ext[1];
-    } else if (plen == 127) {
-      uint8_t ext[8];
-      if (!ssl_read_exact(ssl, fd, ext, 8, cancel_flag, timeout_ms)) return false;
-      plen = 0;
-      for (int i = 0; i < 8; ++i) plen = (plen << 8) | ext[i];
+    auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) return false;
+    int rem = static_cast<int>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+    uint8_t op = 0;
+    bool fin = false;
+    std::vector<uint8_t> chunk;
+    if (!ws_recv_one_frame(ssl, fd, op, fin, chunk, cancel_flag, std::max(1, rem))) {
+      return false;
     }
-    uint8_t mask[4] = {};
-    if (masked) {
-      if (!ssl_read_exact(ssl, fd, mask, 4, cancel_flag, timeout_ms)) return false;
-    }
-    if (plen > 32ULL * 1024ULL * 1024ULL) return false;
-    std::vector<uint8_t> chunk(static_cast<size_t>(plen));
-    if (plen > 0) {
-      if (!ssl_read_exact(ssl, fd, chunk.data(), static_cast<size_t>(plen), cancel_flag, timeout_ms)) {
-        return false;
-      }
-      if (masked) {
-        for (size_t i = 0; i < chunk.size(); ++i) chunk[i] ^= mask[i & 3];
-      }
-    }
-
     if (op == 0x9) {  // PING -> PONG
       ws_send_frame(ssl, 0xA, chunk.data(), chunk.size());
       continue;
@@ -667,8 +809,8 @@ void decode_streaming_mp3(
   std::vector<float> pcm_accum;
   int sample_rate = 24000;
   float frame_pcm[DRMP3_MAX_SAMPLES_PER_FRAME];
-  // 720B = 5 full 48kbps/24kHz MP3 frames of lookahead/bit-reservoir reserve -> faster first audio chunk!
-  const size_t keep_reserve = flush_all ? 0 : 720;
+  // 288B = 2 full 48kbps/24kHz MP3 frames of lookahead reserve -> decodes immediately on the first 720B packet!
+  const size_t keep_reserve = flush_all ? 0 : 288;
 
   size_t pos = 0;
   while (mp3_buf.size() - pos > keep_reserve) {
@@ -813,33 +955,50 @@ std::string EdgeTtsBackend::detect_system_proxy() {
   return {};
 }
 
-struct EdgeTtsBackend::PersistentWs {
-  std::mutex mu;
+struct WsConn {
   SocketFd fd = kInvalidSocket;
   SSL_CTX* ctx = nullptr;
   SSL* ssl = nullptr;
   std::chrono::steady_clock::time_point last_used{};
-  std::atomic<bool> warming{false};
-  std::atomic<bool> shutting_down{false};
-  std::thread warmup_thread;
+  std::chrono::steady_clock::time_point last_ping{};
 
-  ~PersistentWs() {
-    shutting_down.store(true);
-    if (warmup_thread.joinable()) warmup_thread.join();
-    close_conn();
+  WsConn() = default;
+  WsConn(const WsConn&) = delete;
+  WsConn& operator=(const WsConn&) = delete;
+
+  WsConn(WsConn&& o) noexcept
+      : fd(o.fd), ctx(o.ctx), ssl(o.ssl), last_used(o.last_used), last_ping(o.last_ping) {
+    o.fd = kInvalidSocket;
+    o.ctx = nullptr;
+    o.ssl = nullptr;
   }
 
-  bool is_alive() const {
-    if (fd == kInvalidSocket || !ssl) return false;
-    auto idle_s = std::chrono::duration_cast<std::chrono::seconds>(
-                      std::chrono::steady_clock::now() - last_used)
-                      .count();
-    return idle_s < 25;
+  WsConn& operator=(WsConn&& o) noexcept {
+    if (this != &o) {
+      close(false);
+      fd = o.fd;
+      ctx = o.ctx;
+      ssl = o.ssl;
+      last_used = o.last_used;
+      last_ping = o.last_ping;
+      o.fd = kInvalidSocket;
+      o.ctx = nullptr;
+      o.ssl = nullptr;
+    }
+    return *this;
   }
 
-  void close_conn() {
+  ~WsConn() { close(false); }
+
+  bool valid() const { return fd != kInvalidSocket && ssl != nullptr; }
+
+  void close(bool graceful_ssl_shutdown) {
     if (ssl) {
-      SSL_shutdown(ssl);
+      if (graceful_ssl_shutdown) {
+        // Best-effort non-blocking close_notify so teardown never stalls on dead peers
+        if (fd != kInvalidSocket) set_socket_nonblocking(fd, true);
+        SSL_shutdown(ssl);
+      }
       SSL_free(ssl);
       ssl = nullptr;
     }
@@ -852,147 +1011,353 @@ struct EdgeTtsBackend::PersistentWs {
       fd = kInvalidSocket;
     }
   }
+};
 
-  bool open_fresh(const std::string& proxy_url, const std::atomic<bool>& cancel_flag, const std::string& label) {
-    close_conn();
-    const auto proxy = parse_proxy_host_port(proxy_url);
-    SocketFd nfd = proxy.has_value()
-                       ? tcp_connect(proxy->host, proxy->port, 6000)
-                       : tcp_connect(kEdgeHost, kEdgePort, 6000);
-    if (nfd == kInvalidSocket) {
-      if (proxy.has_value()) {
-        nfd = tcp_connect(kEdgeHost, kEdgePort, 6000);
-      }
-      if (nfd == kInvalidSocket) {
-        std::cerr << "[EdgeTTS] TCP connect failed (" << label << ")\n";
+// Non-blocking pre-send liveness probe:
+// - Verifies idle age < 25s (Microsoft Edge-TTS hard-closes idle sockets around ~30s)
+// - Runs 0ms WSAPoll/poll + non-blocking SSL_peek to detect peer FIN/RST/CLOSE instantly
+//   while properly letting OpenSSL consume TLS 1.3 post-handshake NewSessionTicket records.
+bool check_conn_healthy(WsConn& c, const std::atomic<bool>& cancel_flag) {
+  if (!c.valid()) return false;
+  auto idle_s = std::chrono::duration_cast<std::chrono::seconds>(
+                    std::chrono::steady_clock::now() - c.last_used)
+                    .count();
+  if (idle_s >= 25) return false;
+
+  for (int iter = 0; iter < 4; ++iter) {
+    if (cancel_flag.load()) return false;
+    if (SSL_pending(c.ssl) == 0) {
+      short rev = 0;
+      int r = poll_socket_events(c.fd, false, 0, &rev);
+      if (r < 0) return false;
+      if (r == 0) return true;  // Clean idle socket: no FIN, no error, no stray bytes
+      if (rev & (POLLHUP | POLLERR | POLLNVAL)) return false;
+    }
+
+    // Readable bytes on an idle socket: could be TLS 1.3 NewSessionTicket, server PING, CLOSE, or FIN/EOF
+    set_socket_nonblocking(c.fd, true);
+    uint8_t peek_b = 0;
+    int n = SSL_peek(c.ssl, &peek_b, 1);
+    int ssl_err = (n <= 0) ? SSL_get_error(c.ssl, n) : SSL_ERROR_NONE;
+    set_socket_nonblocking(c.fd, false);
+
+    if (n < 0 && (ssl_err == SSL_ERROR_WANT_READ || ssl_err == SSL_ERROR_WANT_WRITE)) {
+      // OpenSSL processed a non-application TLS record (e.g. TLS 1.3 NewSessionTicket)
+      return true;
+    }
+    if (n <= 0) {
+      // Peer sent TLS close_notify, TCP FIN, or fatal SSL/socket error
+      return false;
+    }
+
+    const uint8_t opcode = peek_b & 0x0F;
+    if (opcode == 0x8) {
+      return false;  // Peer sent WebSocket CLOSE frame
+    }
+    if (opcode == 0x9 || opcode == 0xA) {
+      uint8_t op = 0;
+      bool fin = false;
+      std::vector<uint8_t> payload;
+      if (!ws_recv_one_frame(c.ssl, c.fd, op, fin, payload, cancel_flag, 300)) {
         return false;
       }
-    } else if (proxy.has_value()) {
-      std::string connect_req =
-          "CONNECT " + std::string(kEdgeHost) + ":" + std::to_string(kEdgePort) + " HTTP/1.1\r\n"
-          "Host: " + std::string(kEdgeHost) + ":" + std::to_string(kEdgePort) + "\r\n"
-          "Proxy-Connection: Keep-Alive\r\n\r\n";
-      std::string proxy_resp;
-      if (!send_all_raw(nfd, connect_req.data(), connect_req.size()) ||
-          !recv_http_headers_raw(nfd, proxy_resp) ||
-          proxy_resp.find(" 200 ") == std::string::npos) {
+      if (op == 0x9) {
+        if (!ws_send_frame(c.ssl, 0xA, payload.data(), payload.size())) return false;
+      }
+      continue;
+    }
+    // Unexpected application frame on an idle socket -> discard to avoid stream corruption
+    return false;
+  }
+  return false;
+}
+
+bool open_fresh_conn(
+    WsConn& out,
+    const std::string& proxy_url,
+    const std::atomic<bool>& cancel_flag,
+    const std::string& label) {
+  out.close(false);
+  if (cancel_flag.load()) return false;
+
+  const auto proxy = parse_proxy_host_port(proxy_url);
+  bool via_proxy = false;
+  SocketFd nfd = kInvalidSocket;
+  if (proxy.has_value()) {
+    nfd = tcp_connect(proxy->host, proxy->port, 2500, cancel_flag);
+    if (nfd != kInvalidSocket) {
+      via_proxy = true;
+    } else if (!cancel_flag.load()) {
+      nfd = tcp_connect(kEdgeHost, kEdgePort, 4000, cancel_flag);
+    }
+  } else {
+    nfd = tcp_connect(kEdgeHost, kEdgePort, 4000, cancel_flag);
+  }
+  if (nfd == kInvalidSocket) {
+    if (!cancel_flag.load()) {
+      std::cerr << "[EdgeTTS] TCP connect failed (" << label << ")\n";
+    }
+    return false;
+  }
+
+  if (via_proxy) {
+    std::string connect_req =
+        "CONNECT " + std::string(kEdgeHost) + ":" + std::to_string(kEdgePort) + " HTTP/1.1\r\n"
+        "Host: " + std::string(kEdgeHost) + ":" + std::to_string(kEdgePort) + "\r\n"
+        "Proxy-Connection: Keep-Alive\r\n\r\n";
+    std::string proxy_resp;
+    if (!send_all_raw(nfd, connect_req.data(), connect_req.size()) ||
+        !recv_http_headers_raw(nfd, proxy_resp, cancel_flag, 3500) ||
+        proxy_resp.find(" 200 ") == std::string::npos) {
+      if (!cancel_flag.load()) {
         std::cerr << "[EdgeTTS] Proxy CONNECT failed: "
                   << proxy_resp.substr(0, proxy_resp.find("\r\n")) << "\n";
-        close_socket_fd(nfd);
-        return false;
       }
-    }
-
-    SSL_CTX* nctx = SSL_CTX_new(TLS_client_method());
-    if (!nctx) {
       close_socket_fd(nfd);
       return false;
     }
-    SSL_CTX_set_default_verify_paths(nctx);
-    SSL* nssl = SSL_new(nctx);
-    SSL_set_fd(nssl, static_cast<int>(nfd));
-    SSL_set_tlsext_host_name(nssl, kEdgeHost);
+  }
 
-    if (SSL_connect(nssl) != 1) {
+  SSL_CTX* nctx = SSL_CTX_new(TLS_client_method());
+  if (!nctx) {
+    close_socket_fd(nfd);
+    return false;
+  }
+  SSL_CTX_set_default_verify_paths(nctx);
+  SSL* nssl = SSL_new(nctx);
+  SSL_set_fd(nssl, static_cast<int>(nfd));
+  SSL_set_tlsext_host_name(nssl, kEdgeHost);
+
+  if (!ssl_connect_timed(nssl, nfd, cancel_flag, 5000)) {
+    if (!cancel_flag.load()) {
       std::cerr << "[EdgeTTS] SSL_connect failed (" << label << ")\n";
-      SSL_free(nssl);
-      SSL_CTX_free(nctx);
-      close_socket_fd(nfd);
-      return false;
     }
+    SSL_free(nssl);
+    SSL_CTX_free(nctx);
+    close_socket_fd(nfd);
+    return false;
+  }
 
-    uint8_t ws_key_raw[16];
-    RAND_bytes(ws_key_raw, 16);
-    const std::string ws_key = base64_encode(ws_key_raw, 16);
-    const std::string conn_id = random_hex(16, false);
-    const std::string gec = EdgeTtsBackend::generate_sec_ms_gec_v2();
-    const std::string muid = random_hex(16, true);
+  uint8_t ws_key_raw[16];
+  RAND_bytes(ws_key_raw, 16);
+  const std::string ws_key = base64_encode(ws_key_raw, 16);
+  const std::string conn_id = random_hex(16, false);
+  const std::string gec = EdgeTtsBackend::generate_sec_ms_gec_v2();
+  const std::string muid = random_hex(16, true);
 
-    std::ostringstream req;
-    req << "GET /consumer/speech/synthesize/readaloud/edge/v1?TrustedClientToken=" << kTrustedClientToken
-        << "&ConnectionId=" << conn_id
-        << "&Sec-MS-GEC=" << gec
-        << "&Sec-MS-GEC-Version=" << kSecMsGecVersion
-        << " HTTP/1.1\r\n"
-        << "Host: " << kEdgeHost << "\r\n"
-        << "Upgrade: websocket\r\n"
-        << "Connection: Upgrade\r\n"
-        << "Sec-WebSocket-Key: " << ws_key << "\r\n"
-        << "Sec-WebSocket-Version: 13\r\n"
-        << "Pragma: no-cache\r\n"
-        << "Cache-Control: no-cache\r\n"
-        << "Origin: chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold\r\n"
-        << "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-           "(KHTML, like Gecko) Chrome/" << kChromiumMajorVersion << ".0.0.0 Safari/537.36 "
-           "Edg/" << kChromiumMajorVersion << ".0.0.0\r\n"
-        << "Accept-Language: en-US,en;q=0.9\r\n"
-        << "Cookie: muid=" << muid << ";\r\n\r\n";
+  std::ostringstream req;
+  req << "GET /consumer/speech/synthesize/readaloud/edge/v1?TrustedClientToken=" << kTrustedClientToken
+      << "&ConnectionId=" << conn_id
+      << "&Sec-MS-GEC=" << gec
+      << "&Sec-MS-GEC-Version=" << kSecMsGecVersion
+      << " HTTP/1.1\r\n"
+      << "Host: " << kEdgeHost << "\r\n"
+      << "Upgrade: websocket\r\n"
+      << "Connection: Upgrade\r\n"
+      << "Sec-WebSocket-Key: " << ws_key << "\r\n"
+      << "Sec-WebSocket-Version: 13\r\n"
+      << "Pragma: no-cache\r\n"
+      << "Cache-Control: no-cache\r\n"
+      << "Origin: chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold\r\n"
+      << "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+         "(KHTML, like Gecko) Chrome/" << kChromiumMajorVersion << ".0.0.0 Safari/537.36 "
+         "Edg/" << kChromiumMajorVersion << ".0.0.0\r\n"
+      << "Accept-Language: en-US,en;q=0.9\r\n"
+      << "Cookie: muid=" << muid << ";\r\n\r\n";
 
-    std::string req_str = req.str();
-    if (!ssl_write_all(nssl, req_str.data(), req_str.size())) {
-      SSL_free(nssl);
-      SSL_CTX_free(nctx);
-      close_socket_fd(nfd);
-      return false;
+  std::string req_str = req.str();
+  if (!ssl_write_all(nssl, req_str.data(), req_str.size())) {
+    SSL_free(nssl);
+    SSL_CTX_free(nctx);
+    close_socket_fd(nfd);
+    return false;
+  }
+
+  std::string resp_hdr;
+  bool hdr_ok = false;
+  auto ws_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
+  while (resp_hdr.size() < 16384) {
+    auto now = std::chrono::steady_clock::now();
+    if (now >= ws_deadline) break;
+    int rem = static_cast<int>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(ws_deadline - now).count());
+    uint8_t ch = 0;
+    if (!ssl_read_exact(nssl, nfd, &ch, 1, cancel_flag, std::max(1, rem))) break;
+    resp_hdr.push_back(static_cast<char>(ch));
+    if (resp_hdr.size() >= 4 &&
+        resp_hdr.compare(resp_hdr.size() - 4, 4, "\r\n\r\n") == 0) {
+      hdr_ok = true;
+      break;
     }
+  }
 
-    std::string resp_hdr;
-    bool hdr_ok = false;
-    while (resp_hdr.size() < 16384) {
-      uint8_t ch = 0;
-      if (!ssl_read_exact(nssl, nfd, &ch, 1, cancel_flag, 6000)) break;
-      resp_hdr.push_back(static_cast<char>(ch));
-      if (resp_hdr.size() >= 4 &&
-          resp_hdr.compare(resp_hdr.size() - 4, 4, "\r\n\r\n") == 0) {
-        hdr_ok = true;
-        break;
-      }
-    }
-
-    if (!hdr_ok || resp_hdr.find(" 101 ") == std::string::npos) {
-      if (hdr_ok && resp_hdr.find(" 403 ") != std::string::npos) {
-        auto date_pos = resp_hdr.find("Date:");
-        if (date_pos == std::string::npos) date_pos = resp_hdr.find("date:");
-        if (date_pos != std::string::npos) {
-          auto line_end = resp_hdr.find("\r\n", date_pos);
-          std::string date_val = resp_hdr.substr(date_pos + 5, line_end - (date_pos + 5));
-          if (auto srv_ts = parse_http_date_utc(date_val); srv_ts.has_value()) {
-            double local_ts = std::chrono::duration<double>(
-                                  std::chrono::system_clock::now().time_since_epoch())
-                                  .count();
-            std::lock_guard<std::mutex> lock(g_clock_skew_mu);
-            g_clock_skew_seconds = *srv_ts - local_ts;
-          }
+  if (!hdr_ok || resp_hdr.find(" 101 ") == std::string::npos) {
+    if (hdr_ok && resp_hdr.find(" 403 ") != std::string::npos) {
+      auto date_pos = resp_hdr.find("Date:");
+      if (date_pos == std::string::npos) date_pos = resp_hdr.find("date:");
+      if (date_pos != std::string::npos) {
+        auto line_end = resp_hdr.find("\r\n", date_pos);
+        std::string date_val = resp_hdr.substr(date_pos + 5, line_end - (date_pos + 5));
+        if (auto srv_ts = parse_http_date_utc(date_val); srv_ts.has_value()) {
+          double local_ts = std::chrono::duration<double>(
+                                std::chrono::system_clock::now().time_since_epoch())
+                                .count();
+          std::lock_guard<std::mutex> lock(g_clock_skew_mu);
+          g_clock_skew_seconds = *srv_ts - local_ts;
         }
       }
+    }
+    if (!cancel_flag.load()) {
       std::cerr << "[EdgeTTS] WS upgrade failed (" << label << "): "
                 << (hdr_ok ? resp_hdr.substr(0, resp_hdr.find("\r\n")) : "timeout") << "\n";
-      SSL_free(nssl);
-      SSL_CTX_free(nctx);
-      close_socket_fd(nfd);
-      return false;
     }
+    SSL_free(nssl);
+    SSL_CTX_free(nctx);
+    close_socket_fd(nfd);
+    return false;
+  }
 
-    const std::string cfg_msg =
-        "X-Timestamp:" + js_utc_date_string() + "\r\n"
-        "Content-Type:application/json; charset=utf-8\r\n"
-        "Path:speech.config\r\n\r\n"
-        "{\"context\":{\"synthesis\":{\"audio\":{\"metadataoptions\":{"
-        "\"sentenceBoundaryEnabled\":\"false\",\"wordBoundaryEnabled\":\"false\"},"
-        "\"outputFormat\":\"audio-24khz-48kbitrate-mono-mp3\"}}}}\r\n";
+  const std::string cfg_msg =
+      "X-Timestamp:" + js_utc_date_string() + "\r\n"
+      "Content-Type:application/json; charset=utf-8\r\n"
+      "Path:speech.config\r\n\r\n"
+      "{\"context\":{\"synthesis\":{\"audio\":{\"metadataoptions\":{"
+      "\"sentenceBoundaryEnabled\":\"false\",\"wordBoundaryEnabled\":\"false\"},"
+      "\"outputFormat\":\"audio-24khz-48kbitrate-mono-mp3\"}}}}\r\n";
 
-    if (!ws_send_text(nssl, cfg_msg)) {
-      SSL_free(nssl);
-      SSL_CTX_free(nctx);
-      close_socket_fd(nfd);
-      return false;
+  if (!ws_send_text(nssl, cfg_msg)) {
+    SSL_free(nssl);
+    SSL_CTX_free(nctx);
+    close_socket_fd(nfd);
+    return false;
+  }
+
+  auto now = std::chrono::steady_clock::now();
+  out.fd = nfd;
+  out.ctx = nctx;
+  out.ssl = nssl;
+  out.last_used = now;
+  out.last_ping = now;
+  return true;
+}
+
+struct EdgeTtsBackend::PersistentWs {
+  static constexpr int kIdleExpireSec = 24;
+
+  std::mutex mu;
+  std::condition_variable cv;
+  WsConn conn;
+  bool in_use = false;
+  bool opening_in_bg = false;
+  bool warmup_pending = false;
+  bool keeper_started = false;
+  int bg_fail_streak = 0;
+  std::chrono::steady_clock::time_point next_bg_retry_at{};
+  std::atomic<bool> shutting_down{false};
+  std::string proxy_url;
+  std::thread keeper_thread;
+
+  ~PersistentWs() {
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      shutting_down.store(true);
+      warmup_pending = false;
     }
+    cv.notify_all();
+    if (keeper_thread.joinable()) keeper_thread.join();
+    conn.close(false);
+  }
 
-    fd = nfd;
-    ctx = nctx;
-    ssl = nssl;
-    last_used = std::chrono::steady_clock::now();
-    return true;
+  // Must be called with `mu` held
+  void ensure_keeper_started_locked() {
+    if (!keeper_started && !shutting_down.load()) {
+      keeper_started = true;
+      keeper_thread = std::thread([this]() { keeper_loop(); });
+    }
+  }
+
+  // Polite on-demand pre-warm: only opens 1 socket when explicitly requested (user speech start,
+  // post-barge-in cancel, or session init). Never loops opening empty idle sockets (avoids Bing WAF throttling!).
+  void request_warmup() {
+    if (shutting_down.load()) return;
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      warmup_pending = true;
+      ensure_keeper_started_locked();
+    }
+    cv.notify_all();
+  }
+
+  void keeper_loop() {
+    std::unique_lock<std::mutex> lk(mu);
+    while (!shutting_down.load()) {
+      cv.wait(lk, [&]() {
+        return shutting_down.load() || (warmup_pending && !in_use);
+      });
+      if (shutting_down.load()) break;
+
+      warmup_pending = false;
+
+      // If an existing socket is already alive and < 24s old, keep it (never open a 2nd concurrent socket!)
+      if (conn.valid()) {
+        auto idle_s = std::chrono::duration_cast<std::chrono::seconds>(
+                          std::chrono::steady_clock::now() - conn.last_used)
+                          .count();
+        if (idle_s < kIdleExpireSec) {
+          WsConn borrowed = std::move(conn);
+          in_use = true;
+          lk.unlock();
+          bool alive = check_conn_healthy(borrowed, shutting_down);
+          if (!alive) borrowed.close(false);
+          lk.lock();
+          if (alive && !shutting_down.load()) {
+            conn = std::move(borrowed);
+          }
+          in_use = false;
+          cv.notify_all();
+          if (alive) continue;
+        } else {
+          WsConn stale = std::move(conn);
+          lk.unlock();
+          stale.close(false);
+          lk.lock();
+        }
+      }
+
+      if (shutting_down.load() || in_use || conn.valid()) continue;
+
+      auto now = std::chrono::steady_clock::now();
+      if (now < next_bg_retry_at) continue;
+
+      opening_in_bg = true;
+      const std::string p_url = proxy_url;
+      lk.unlock();
+
+      WsConn fresh;
+      bool ok = open_fresh_conn(fresh, p_url, shutting_down, "warmup");
+
+      lk.lock();
+      opening_in_bg = false;
+      WsConn discard;
+      if (ok && !shutting_down.load()) {
+        bg_fail_streak = 0;
+        if (!in_use && !conn.valid()) {
+          conn = std::move(fresh);
+        } else {
+          discard = std::move(fresh);
+        }
+      } else if (!ok && !shutting_down.load()) {
+        bg_fail_streak = std::min(bg_fail_streak + 1, 5);
+        int backoff_s = (bg_fail_streak == 1) ? 2 : (bg_fail_streak == 2 ? 5 : 15);
+        next_bg_retry_at = std::chrono::steady_clock::now() + std::chrono::seconds(backoff_s);
+      }
+      cv.notify_all();
+      if (discard.valid()) {
+        lk.unlock();
+        discard.close(false);
+        lk.lock();
+      }
+    }
   }
 };
 
@@ -1006,23 +1371,14 @@ EdgeTtsBackend::EdgeTtsBackend(
   if (proxy_url_.empty()) {
     proxy_url_ = detect_system_proxy();
   }
+  ws_->proxy_url = proxy_url_;
 }
 
 EdgeTtsBackend::~EdgeTtsBackend() = default;
 
 void EdgeTtsBackend::warmup_async() {
-  if (!ws_ || ws_->shutting_down.load()) return;
-  if (ws_->warming.exchange(true)) return;
-  if (ws_->warmup_thread.joinable()) ws_->warmup_thread.join();
-  ws_->warmup_thread = std::thread([this]() {
-    {
-      std::lock_guard<std::mutex> lk(ws_->mu);
-      if (!ws_->shutting_down.load() && !ws_->is_alive()) {
-        ws_->open_fresh(proxy_url_, ws_->shutting_down, "warmup");
-      }
-    }
-    ws_->warming.store(false);
-  });
+  if (!ws_) return;
+  ws_->request_warmup();
 }
 
 std::string EdgeTtsBackend::select_voice(
@@ -1051,19 +1407,73 @@ bool EdgeTtsBackend::synthesize_stream(
     const std::string& preferred_lang,
     const std::atomic<bool>& cancel_flag,
     const std::function<void(const AudioChunk&)>& on_chunk) {
-  if (text.empty() || cancel_flag.load()) return false;
+  if (text.empty() || cancel_flag.load() || !ws_ || ws_->shutting_down.load()) return false;
   const std::string voice = select_voice(text, preferred_lang);
   const std::string escaped = xml_escape(text);
   if (escaped.empty()) return false;
 
-  std::lock_guard<std::mutex> conn_lock(ws_->mu);
+  // Borrow exclusive ownership of the persistent WSS without holding `ws_->mu` during network I/O.
+  // If the background keeper is already mid-handshake opening a hot socket, wait cancellably for it!
+  WsConn local_conn;
+  {
+    std::unique_lock<std::mutex> lk(ws_->mu);
+    ws_->ensure_keeper_started_locked();
+
+    while (ws_->in_use || (!ws_->conn.valid() && ws_->opening_in_bg)) {
+      if (cancel_flag.load() || ws_->shutting_down.load()) return false;
+      ws_->cv.wait_for(lk, std::chrono::milliseconds(25), [&]() {
+        return cancel_flag.load() || ws_->shutting_down.load() ||
+               (!ws_->in_use && (ws_->conn.valid() || !ws_->opening_in_bg));
+      });
+    }
+    if (cancel_flag.load() || ws_->shutting_down.load()) return false;
+    ws_->in_use = true;
+    local_conn = std::move(ws_->conn);
+  }
+
+  // Ensure `in_use` is always released cleanly (and replacement warmup kicked on barge-in cancel)
+  bool request_bg_rewarm = false;
+  struct BorrowGuard {
+    PersistentWs* ws;
+    WsConn* conn;
+    bool* rewarm;
+    ~BorrowGuard() {
+      bool need_close_leftover = false;
+      WsConn leftover;
+      {
+        std::lock_guard<std::mutex> lk(ws->mu);
+        if (conn->valid() && !ws->shutting_down.load()) {
+          ws->conn = std::move(*conn);
+        } else if (conn->valid()) {
+          leftover = std::move(*conn);
+          need_close_leftover = true;
+        }
+        if (*rewarm && !ws->conn.valid() && !ws->shutting_down.load()) {
+          ws->warmup_pending = true;
+        }
+        ws->in_use = false;
+      }
+      ws->cv.notify_all();
+      if (need_close_leftover) leftover.close(false);
+    }
+  } guard{ws_.get(), &local_conn, &request_bg_rewarm};
 
   for (int attempt = 0; attempt < 3; ++attempt) {
-    if (cancel_flag.load()) return false;
+    if (cancel_flag.load() || ws_->shutting_down.load()) return false;
+    if (attempt > 0) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(150 * attempt));
+    }
 
-    const bool reused = ws_->is_alive();
+    bool reused = false;
+    if (local_conn.valid()) {
+      if (check_conn_healthy(local_conn, cancel_flag)) {
+        reused = true;
+      } else {
+        local_conn.close(false);
+      }
+    }
     if (!reused) {
-      if (!ws_->open_fresh(proxy_url_, cancel_flag, text)) {
+      if (!open_fresh_conn(local_conn, proxy_url_, cancel_flag, text)) {
         continue;
       }
     }
@@ -1081,8 +1491,9 @@ bool EdgeTtsBackend::synthesize_stream(
         "X-Timestamp:" + ts + "Z\r\n"
         "Path:ssml\r\n\r\n" + ssml;
 
-    if (!ws_send_text(ws_->ssl, ssml_msg)) {
-      ws_->close_conn();
+    if (!ws_send_text(local_conn.ssl, ssml_msg)) {
+      std::cerr << "[EdgeTTS] attempt " << (attempt + 1) << " send SSML failed (reused=" << reused << ")\n";
+      local_conn.close(false);
       continue;
     }
 
@@ -1092,11 +1503,37 @@ bool EdgeTtsBackend::synthesize_stream(
     std::vector<uint8_t> mp3_buf;
     mp3_buf.reserve(32768);
     bool emitted_any = false;
+    bool got_any_msg = false;
+    bool got_audio_bytes = false;
     bool turn_ended = false;
     bool ws_closed = false;
+    bool recv_timed_out = false;
+
+    // Fast zombie-socket failover ONLY while waiting for the very first server reply (`Path:turn.start`,
+    // which arrives in ~200-400ms on a live socket). Once `got_any_msg` is true, we know Microsoft received
+    // our SSML and is actively synthesizing, so give it a full 8s window without ever aborting prematurely!
+    const auto attempt_t0 = std::chrono::steady_clock::now();
+    const auto first_msg_deadline =
+        attempt_t0 + std::chrono::milliseconds(reused ? 3000 : 6000);
 
     WsMessage msg;
-    while (!cancel_flag.load() && ws_recv_message(ws_->ssl, ws_->fd, msg, cancel_flag, 8000)) {
+    while (!cancel_flag.load()) {
+      int recv_timeout_ms = 8000;
+      if (!got_any_msg) {
+        auto now = std::chrono::steady_clock::now();
+        if (now >= first_msg_deadline) {
+          recv_timed_out = true;
+          break;
+        }
+        recv_timeout_ms = static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(first_msg_deadline - now).count());
+        recv_timeout_ms = std::max(1, recv_timeout_ms);
+      }
+      if (!ws_recv_message(local_conn.ssl, local_conn.fd, msg, cancel_flag, recv_timeout_ms)) {
+        if (!cancel_flag.load()) recv_timed_out = true;
+        break;
+      }
+      got_any_msg = true;
       if (msg.opcode == 0x8) {
         ws_closed = true;
         break;
@@ -1115,9 +1552,12 @@ bool EdgeTtsBackend::synthesize_stream(
         if (hdrs.find("Path:audio") == std::string::npos) continue;
         const size_t audio_off = 2 + hdr_len;
         if (audio_off < msg.payload.size()) {
+          got_audio_bytes = true;
           mp3_buf.insert(mp3_buf.end(), msg.payload.begin() + static_cast<std::ptrdiff_t>(audio_off),
                          msg.payload.end());
-          const size_t trigger_bytes = emitted_any ? 2560 : 1440;
+          // First chunk: 1440B (2 packets -> ~192ms smooth PCM cushion so WebRTC NEVER starves!)
+          // Subsequent chunks: 720B (decode EVERY single incoming packet immediately -> zero stutter!)
+          const size_t trigger_bytes = emitted_any ? 720 : 1440;
           if (mp3_buf.size() >= trigger_bytes) {
             decode_streaming_mp3(mp3_dec, mp3_buf, false, on_chunk, emitted_any);
           }
@@ -1130,20 +1570,32 @@ bool EdgeTtsBackend::synthesize_stream(
     }
 
     if (cancel_flag.load()) {
-      // Discard socket on mid-stream cancel so residual audio bytes never leak into next turn
-      ws_->close_conn();
+      // Discard socket immediately on barge-in (no blocking SSL_shutdown!) and kick background re-warm!
+      local_conn.close(false);
+      request_bg_rewarm = true;
       return true;
     }
 
     if (turn_ended && !ws_closed) {
       // Keep warm persistent WebSocket alive for the next clause (~0ms handshake!)
-      ws_->last_used = std::chrono::steady_clock::now();
+      auto now = std::chrono::steady_clock::now();
+      local_conn.last_used = now;
+      local_conn.last_ping = now;
       if (emitted_any) return true;
     }
 
-    // Connection dropped or ended without audio -> close and retry on a fresh socket
-    ws_->close_conn();
-    if (emitted_any) return true;
+    // Connection dropped, timed out, or ended without audio -> log detailed reason, close fast, and retry fresh
+    auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now() - attempt_t0)
+                          .count();
+    std::cerr << "[EdgeTTS] attempt " << (attempt + 1) << " failed (reused=" << reused
+              << ", elapsed=" << elapsed_ms << "ms, got_msg=" << got_any_msg
+              << ", closed=" << ws_closed << ", recv_err=" << recv_timed_out
+              << ", got_audio=" << got_audio_bytes << ", emitted=" << emitted_any << ")\n";
+    local_conn.close(false);
+    if (emitted_any) {
+      return true;
+    }
   }
   std::cerr << "[EdgeTTS] All 3 attempts failed for clause: " << text << "\n";
   return false;
@@ -1171,13 +1623,6 @@ bool ToneTestTtsBackend::synthesize_stream(
     on_chunk(AudioChunk{std::move(pcm), sample_rate_});
   }
   return true;
-}
-
-std::unique_ptr<TtsBackend> create_tts_backend(const SpeechConfig& cfg) {
-  if (cfg.tts_backend == "mock" || cfg.tts_backend == "tone") {
-    return std::make_unique<ToneTestTtsBackend>(cfg.sample_rate_out);
-  }
-  return std::make_unique<EdgeTtsBackend>(cfg.edge_tts_voice, cfg.edge_tts_voice_en);
 }
 
 }  // namespace rwkv_duplex

@@ -15,6 +15,14 @@
         <span class="badge" id="modelBadge">等待连接...</span>
       </div>
       <div class="controls">
+        <div class="tts-picker" title="选择语音合成引擎（支持通话前或通话中热切换）">
+          <span class="tts-label">TTS</span>
+          <select id="selTts" class="select-tts">
+            <option value="edge">Edge-TTS (云端 · 音质佳)</option>
+            <option value="matcha">Matcha-zh-en (本地 · 极速)</option>
+            <option value="kokoro">Kokoro-v1.1-zh (本地 · 24kHz)</option>
+          </select>
+        </div>
         <button id="btnConnect" class="btn primary">开始 WebRTC 通话 (AEC)</button>
         <button id="btnMuteMic" class="btn ghost" disabled>麦克风: 开</button>
         <button id="btnDisconnect" class="btn danger" disabled>挂断</button>

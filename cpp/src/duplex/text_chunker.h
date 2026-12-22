@@ -9,7 +9,9 @@ namespace rwkv_duplex {
 // Strips `<think>...</think>` blocks and role headers (`User:`, `Assistant:`).
 class StreamingTextChunker {
  public:
-  explicit StreamingTextChunker(size_t min_first_chars = 6, size_t max_buffer_chars = 36)
+  // Punctuation-first streaming chunker: splits on real punctuation for natural prosody,
+  // with a high safety cap (64 chars) only for completely unpunctuated runaway text.
+  explicit StreamingTextChunker(size_t min_first_chars = 6, size_t max_buffer_chars = 64)
       : min_first_chars_(min_first_chars), max_buffer_chars_(max_buffer_chars) {}
 
   std::vector<std::string> feed(const std::string& delta);
@@ -24,7 +26,7 @@ class StreamingTextChunker {
   std::string clean_chunk(std::string s) const;
 
   size_t min_first_chars_ = 6;
-  size_t max_buffer_chars_ = 28;
+  size_t max_buffer_chars_ = 64;
   std::string buffer_;
   bool in_think_ = false;
   bool emitted_first_ = false;
