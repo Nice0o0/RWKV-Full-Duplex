@@ -16,6 +16,7 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <type_traits>
 
 namespace rwkv_duplex {
 
@@ -39,6 +40,21 @@ void set_env_var(const char* key, const char* val) {
 #endif
 }
 
+using PenaltyElem = std::remove_pointer_t<decltype(rwkv7_server::SamplerPenaltyState::penalties.p)>;
+
+inline float half_to_f32_host(half h) {
+  uint16_t bits = 0;
+  std::memcpy(&bits, &h, sizeof(bits));
+  return fp16_to_fp32(bits);
+}
+
+inline half f32_to_half_host(float f) {
+  uint16_t bits = fp32_to_fp16(f);
+  half h{};
+  std::memcpy(&h, &bits, sizeof(bits));
+  return h;
+}
+
 struct NativeRwkvState final : public RwkvState {
   rwkv7_server::GenerationState gen_state;
   rwkv7_server::DeviceLogits logits;
@@ -58,7 +74,7 @@ struct PinnedSlot {
   uint8_t* wkv_host = nullptr;
   int32_t* elapsed_host = nullptr;
   float* logits_host = nullptr;
-  float* penalties_host = nullptr;
+  PenaltyElem* penalties_host = nullptr;
 };
 
 class NativeRingPool final : public RwkvRingPool {
@@ -70,7 +86,7 @@ class NativeRingPool final : public RwkvRingPool {
         wkv_bytes_(info.wkv_bytes),
         elapsed_bytes_(info.elapsed_bytes),
         logits_bytes_(static_cast<uint64_t>(info.vocab_size) * sizeof(float)),
-        penalties_bytes_(static_cast<uint64_t>(info.vocab_size) * sizeof(float)) {
+        penalties_bytes_(static_cast<uint64_t>(info.vocab_size) * sizeof(PenaltyElem)) {
     const uint64_t off_shift = 0;
     const uint64_t off_wkv = align_up_64(off_shift + shift_bytes_);
     const uint64_t off_elapsed = align_up_64(off_wkv + wkv_bytes_);
@@ -93,7 +109,7 @@ class NativeRingPool final : public RwkvRingPool {
       s.wkv_host = base + off_wkv;
       s.elapsed_host = reinterpret_cast<int32_t*>(base + off_elapsed);
       s.logits_host = reinterpret_cast<float*>(base + off_logits);
-      s.penalties_host = reinterpret_cast<float*>(base + off_penalties);
+      s.penalties_host = reinterpret_cast<PenaltyElem*>(base + off_penalties);
     }
   }
 
@@ -297,24 +313,60 @@ class NativeRwkvEngine final : public RwkvEngine {
     auto& st = dynamic_cast<NativeRwkvState&>(st_base);
     if (!st.penalties.penalties.p || st.penalties.penalties.n == 0) return;
     const size_t n = st.penalties.penalties.n;
-    std::vector<float> buf(n, 0.0f);
-    require_cuda(cudaMemcpy(buf.data(), st.penalties.penalties.p, n * sizeof(float), cudaMemcpyDeviceToHost),
-                 "decay penalties D2H");
-    for (float& v : buf) {
-      if (v != 0.0f) {
-        v *= factor;
-        if (v < 1e-4f) v = 0.0f;
-      }
-    }
-    if (boost_amount > 0.0f) {
-      for (int tid : boost_tokens) {
-        if (tid > 0 && static_cast<size_t>(tid) < n) {
-          buf[static_cast<size_t>(tid)] += boost_amount;
+    const float clamped_factor = std::clamp(factor, 0.0f, 1.0f);
+
+    if constexpr (std::is_same_v<PenaltyElem, float>) {
+      // Legacy RWKV-Infer4CUDA (< 0.1.1): single FP32 penalty count per token
+      std::vector<float> buf(n, 0.0f);
+      require_cuda(cudaMemcpy(buf.data(), st.penalties.penalties.p, n * sizeof(float), cudaMemcpyDeviceToHost),
+                   "decay penalties D2H");
+      for (float& v : buf) {
+        if (v != 0.0f) {
+          v *= clamped_factor;
+          if (!std::isfinite(v) || std::abs(v) < 1e-4f) v = 0.0f;
         }
       }
+      if (boost_amount > 0.0f) {
+        for (int tid : boost_tokens) {
+          if (tid > 0 && static_cast<size_t>(tid) < n) {
+            buf[static_cast<size_t>(tid)] += boost_amount;
+          }
+        }
+      }
+      require_cuda(cudaMemcpy(st.penalties.penalties.p, buf.data(), n * sizeof(float), cudaMemcpyHostToDevice),
+                   "decay penalties H2D");
+    } else {
+      // RWKV-Infer4CUDA >= 0.1.1 (Albatross-aligned): TokenHistory { half presence; half count; }
+      std::vector<PenaltyElem> buf(n);
+      require_cuda(cudaMemcpy(buf.data(), st.penalties.penalties.p, n * sizeof(PenaltyElem), cudaMemcpyDeviceToHost),
+                   "decay token history D2H");
+      const half zero_h = f32_to_half_host(0.0f);
+      for (auto& h : buf) {
+        float pres = half_to_f32_host(h.presence);
+        float cnt = half_to_f32_host(h.count);
+        if (pres != 0.0f) {
+          pres *= clamped_factor;
+          h.presence = (!std::isfinite(pres) || std::abs(pres) < 1e-3f) ? zero_h : f32_to_half_host(pres);
+        }
+        if (cnt != 0.0f) {
+          cnt *= clamped_factor;
+          h.count = (!std::isfinite(cnt) || std::abs(cnt) < 1e-3f) ? zero_h : f32_to_half_host(cnt);
+        }
+      }
+      if (boost_amount > 0.0f) {
+        for (int tid : boost_tokens) {
+          if (tid > 0 && static_cast<size_t>(tid) < n) {
+            auto& h = buf[static_cast<size_t>(tid)];
+            float cnt = half_to_f32_host(h.count);
+            if (!std::isfinite(cnt)) cnt = 0.0f;
+            cnt = std::min(cnt + boost_amount, 200.0f);
+            h.count = f32_to_half_host(cnt);
+          }
+        }
+      }
+      require_cuda(cudaMemcpy(st.penalties.penalties.p, buf.data(), n * sizeof(PenaltyElem), cudaMemcpyHostToDevice),
+                   "decay token history H2D");
     }
-    require_cuda(cudaMemcpy(st.penalties.penalties.p, buf.data(), n * sizeof(float), cudaMemcpyHostToDevice),
-                 "decay penalties H2D");
   }
 
   void copy_state_d2d(const RwkvState& src_base, RwkvState& dst_base) const override {

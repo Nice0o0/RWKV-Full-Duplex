@@ -451,6 +451,52 @@ int main(int argc, char** argv) {
       std::cout << "[PASS] StateRingManager: trailing-newline rollback dedup verified.\n";
     }
 
+    // Verify RWKV-Infer4CUDA >= 0.1.1 TokenHistory decay_sampler() does not corrupt FP16 {presence, count}
+    if (use_gpu) {
+      auto st = engine->create_state();
+      auto prompt_toks = engine->encode("User: 2+2等于几？只回答阿拉伯数字。\n\nAssistant: ");
+      engine->forward_prefill(*st, prompt_toks, 128);
+      SamplingParams sp_greedy;
+      sp_greedy.temperature = 0.0;
+      sp_greedy.top_k = 1;
+      sp_greedy.top_p = 1.0;
+      sp_greedy.alpha_presence = 0.0;
+      sp_greedy.alpha_frequency = 0.0;
+      int base_tok = engine->sample(*st, sp_greedy);
+
+      // With active penalties, a light 0.9 boost on count (0.25 * 0.9 = 0.225 logit) MUST preserve
+      // the overwhelmingly confident answer (would be obliterated by +1638 presence under broken FP32 layout!).
+      SamplingParams sp_pen = sp_greedy;
+      sp_pen.alpha_presence = 0.45;
+      sp_pen.alpha_frequency = 0.25;
+      sp_pen.alpha_decay = 0.996;
+      engine->decay_sampler(*st, 0.65f, {base_tok}, 0.9f);
+      int light_tok = engine->sample(*st, sp_pen);
+      if (light_tok != base_tok) {
+        std::cerr << "[FAIL] decay_sampler light boost (0.9) corrupted TokenHistory! base_tok="
+                  << base_tok << " (\"" << engine->decode({base_tok}) << "\") vs got="
+                  << light_tok << " (\"" << engine->decode({light_tok}) << "\")\n";
+        return 1;
+      }
+      // Verify a strong boost (100.0 -> -25.0 logit) genuinely suppresses the token via TokenHistory.count
+      engine->decay_sampler(*st, 0.65f, {base_tok}, 100.0f);
+      int heavy_tok = engine->sample(*st, sp_pen);
+      if (heavy_tok == base_tok) {
+        std::cerr << "[FAIL] decay_sampler heavy boost (100.0) had no effect on TokenHistory!\n";
+        return 1;
+      }
+      // Verify repeated decay brings penalty cleanly back down without NaN/Inf
+      for (int i = 0; i < 20; ++i) engine->decay_sampler(*st, 0.5f, {}, 0.0f);
+      int recovered_tok = engine->sample(*st, sp_pen);
+      if (recovered_tok != base_tok) {
+        std::cerr << "[FAIL] decay_sampler did not recover after repeated decay! got=" << recovered_tok << "\n";
+        return 1;
+      }
+      std::cout << "[PASS] TokenHistory decay_sampler GPU parity verified (base=\""
+                << engine->decode({base_tok}) << "\", light_ok, heavy_suppressed=\""
+                << engine->decode({heavy_tok}) << "\", decayed_recovered).\n";
+    }
+
     DuplexOrchestrator orch(cfg, *engine, std::move(vad), std::move(tts), sink, on_ev, fe, head, init_state_pth);
     orch.initialize();
 

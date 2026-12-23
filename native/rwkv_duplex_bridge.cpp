@@ -9,6 +9,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include <cuda_fp16.h>
@@ -61,6 +62,8 @@ struct RwkvStateHandle {
   bool has_logits = false;
 };
 
+using PenaltyElem = std::remove_pointer_t<decltype(rwkv7_server::SamplerPenaltyState::penalties.p)>;
+
 struct PinnedStateSlot {
   bool valid = false;
   bool has_logits = false;
@@ -70,7 +73,7 @@ struct PinnedStateSlot {
   uint8_t* wkv_host = nullptr;
   int32_t* elapsed_host = nullptr;
   float* logits_host = nullptr;
-  float* penalties_host = nullptr;
+  PenaltyElem* penalties_host = nullptr;
 };
 
 struct RwkvRingBufferHandle {
@@ -725,7 +728,7 @@ RWKV_DUPLEX_API RwkvRingBufferHandle* rwkv_duplex_ring_create(
     ring->elapsed_bytes = engine->elapsed_bytes;
     const uint64_t vocab = static_cast<uint64_t>(engine->model->vocab_size());
     ring->logits_bytes = vocab * sizeof(float);
-    ring->penalties_bytes = vocab * sizeof(float);
+    ring->penalties_bytes = vocab * sizeof(PenaltyElem);
 
     const uint64_t off_shift = 0;
     const uint64_t off_wkv = align_up_64(off_shift + ring->shift_bytes);
@@ -759,7 +762,7 @@ RWKV_DUPLEX_API RwkvRingBufferHandle* rwkv_duplex_ring_create(
       s.wkv_host = base + off_wkv;
       s.elapsed_host = reinterpret_cast<int32_t*>(base + off_elapsed);
       s.logits_host = reinterpret_cast<float*>(base + off_logits);
-      s.penalties_host = reinterpret_cast<float*>(base + off_penalties);
+      s.penalties_host = reinterpret_cast<PenaltyElem*>(base + off_penalties);
     }
     return ring.release();
   } catch (const std::exception& e) {
