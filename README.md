@@ -9,10 +9,10 @@
 
 基于 **RWKV-7 ("Goose")** 与 **[RWKV-Infer4CUDA](https://github.com/Nice0o0/RWKV-Infer4CUDA)** 的单卡消费级 GPU 实时全双工语音交互系统。
 
-系统采用 **纯 C++20 零 Python 独立引擎** 与 **44 MB 热插拔 L2 控制插件**，通过浏览器原生 WebRTC（AEC/NS/AGC）实现低延迟双工通话：支持边听边说、实时附和识别、非人声防误打断、情绪共情感知，以及基于 Pinned CPU RAM State Ring Buffer 的 **1 ms 级无损上下文回滚**。
+系统采用 **纯 C++20 零 Python 独立引擎** 与 **44 MB 热插拔 L2 控制插件**，通过浏览器原生 WebRTC（AEC/NS/AGC）实现低延迟双工通话：支持边听边说、实时附和识别、非人声防误打断、情绪共情感知，以及基于 Pinned CPU RAM State Ring Buffer 的 **1 ms 级无损上下文回滚**；同时提供**实验性零-ASR 原生音频输入模态（`Native Audio-In`）**，可通过 `52 MB` `NativeAudioAdapter` 将连续声学向量直接喂入 RWKV-7 2.9B 进行端到端语音对话。
 
 > **开源权重仓库**：🤗 **[Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex](https://huggingface.co/Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex)**  
-> 包含 **`plugin_v1/`（44 MB 热插拔插件，挂接任意官方原版 RWKV-7 2.9B，零文本智力损失）**、**`local_bundle/`（SenseVoice 零 PyTorch 前端）**，以及开箱即用的 LoRA 合并版 W8A16（`3.06 GB`）、BF16（`5.62 GB`）与独立 LoRA（`90 MB`）。完整文件清单见 **[部署与权重手册](docs/DEPLOYMENT_GUIDE.md)**。
+> 包含 **`plugin_v1/`（44 MB 热插拔插件，挂接任意官方原版 RWKV-7 2.9B，零文本智力损失，默认推荐）**、**`native_audio_v1/`（实验性零-ASR 原生音频适配器 `52 MB` + 量化整模型 `2.99 GiB`）**、**`local_bundle/`（SenseVoice 零 PyTorch 前端）**，以及开箱即用的 L2 LoRA 合并版 W8A16（`3.06 GB`）、BF16（`5.62 GB`）与独立 LoRA（`90 MB`）。完整文件清单见 **[部署与权重手册](docs/DEPLOYMENT_GUIDE.md)**。
 
 ---
 

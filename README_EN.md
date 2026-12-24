@@ -9,10 +9,10 @@
 
 Real-time full-duplex voice interaction system powered by **RWKV-7 ("Goose")** and **[RWKV-Infer4CUDA](https://github.com/Nice0o0/RWKV-Infer4CUDA)** for a single consumer NVIDIA GPU.
 
-Built around a **pure C++20 zero-Python standalone runtime** and a **44 MB hot-pluggable L2 control plugin**, it connects to any browser over WebRTC (preserving native AEC/NS/AGC) for simultaneous listening and speaking, backchannel filtering, non-speech noise shielding, empathetic cue perception, and **1 ms bit-exact state rollback** via a Pinned CPU RAM State Ring Buffer.
+Built around a **pure C++20 zero-Python standalone runtime** and a **44 MB hot-pluggable L2 control plugin**, it connects to any browser over WebRTC (preserving native AEC/NS/AGC) for simultaneous listening and speaking, backchannel filtering, non-speech noise shielding, empathetic cue perception, and **1 ms bit-exact state rollback** via a Pinned CPU RAM State Ring Buffer. It also includes an **experimental Zero-ASR Native Audio-In modality (`Native Audio-In`)** that projects continuous speech embeddings directly into RWKV-7 2.9B via a `52 MB` `NativeAudioAdapter`.
 
 > **Open Weights on Hugging Face**: 🤗 **[Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex](https://huggingface.co/Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex)**  
-> Includes **`plugin_v1/` (44 MB hot-pluggable plugin for any official RWKV-7 2.9B with 0% text degradation)**, **`local_bundle/` (zero-PyTorch SenseVoice frontend)**, plus ready-to-run merged LoRA W8A16 (`3.06 GB`), BF16 (`5.62 GB`), and standalone LoRA (`90 MB`). See the full inventory in **[Deployment & Weights Guide](docs/DEPLOYMENT_GUIDE_EN.md)**.
+> Includes **`plugin_v1/` (44 MB hot-pluggable plugin for any official RWKV-7 2.9B with 0% text degradation — recommended default)**, **`native_audio_v1/` (experimental Zero-ASR `52 MB` `NativeAudioAdapter` + `2.99 GiB` W8A16 model)**, **`local_bundle/` (zero-PyTorch SenseVoice frontend)**, plus ready-to-run merged L2 LoRA W8A16 (`3.06 GB`), BF16 (`5.62 GB`), and standalone LoRA (`90 MB`). See the full inventory in **[Deployment & Weights Guide](docs/DEPLOYMENT_GUIDE_EN.md)**.
 
 ---
 

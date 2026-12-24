@@ -2,7 +2,7 @@
 
 [简体中文](DEPLOYMENT_GUIDE.md) | [English](DEPLOYMENT_GUIDE_EN.md)
 
-本手册汇总 **HuggingFace 开源权重清单**、**四种运行模式启用步骤**、**YAML 配置与覆盖规则**、**C++20 源码编译** 以及 **Python 开发环境搭建**。
+本手册汇总 **HuggingFace 开源权重清单**、**五种运行模式启用步骤**、**YAML 配置与覆盖规则**、**C++20 源码编译** 以及 **Python 开发环境搭建**。
 
 ---
 
@@ -13,6 +13,7 @@
 | HF 路径 | 体积 | 包含内容与用途 | 适用模式 |
 | :--- | ---: | :--- | :--- |
 | `plugin_v1/` | **44.06 MB**（推理必需） | `audio_projector.npz`（34.04 MB，富上下文投影器）+ `ctrl_init_state.pth`（10.01 MB，State Tuning 初始状态）+ `ctrl_head.npz`（15.5 KB，3 路控制头）；另附研究用 `audio_projector.pt`（34.04 MB）与 `summary.json` | **`L2-Plugin`**（挂载任意官方原版 2.9B） |
+| `native_audio_v1/` | **52.10 MB** + **2.99 GiB** | `native_audio_adapter.npz`（52.10 MB，纯 C++20 Eigen3 零-ASR 声学适配器）+ `rwkv7-g1n-2.9b-native-audio-w8a16.rwkvq`（2.99 GiB，`40/60 WiSE-FT` 融合量化整模型） | **`Native Audio-In`**（实验性零-ASR 原生音频输入） |
 | `local_bundle/` | **271.8 MB** | `sensevoice_encoder.onnx`（214.48 MB，CPU INT8）+ `sensevoice_ctc.npz`（25.33 MB，四头 CTC）+ `sensevoice_frontend.npz`（6.3 KB）；另含 `audio_projector.npz`（32.03 MB，供 LoRA 合并版使用） | **`L2-Plugin`**（用 SenseVoice 三件套） / **`L2-Hybrid`** & **`L2-Pure`**（用全部 4 件） |
 | `rwkv7-g1n-2.9b-l2-w8a16.rwkvq` | **3.06 GB** | 三阶段 LoRA 合并后的完整 L2 2.9B W8A16 量化权重（开箱直跑，无需自备官方底座） | **`L2-Hybrid`** / **`L2-Pure`** |
 | `rwkv7_l2_duplex_merged.pth` | **5.62 GB** | 未量化 BF16 LoRA 合并版完整权重（支持自行重定量化或继续微调） | **`L2-Hybrid`** / **`L2-Pure`** / 二次微调 |
@@ -29,7 +30,7 @@
 
 ---
 
-## 2. 四种运行模式启用指南
+## 2. 五种运行模式启用指南
 
 ### 模式一：`L2-Plugin`（默认推荐，C++20 / Python 均支持）
 
@@ -84,8 +85,9 @@ duplex:
 主对话状态直接接收 `NativeAudioAdapter` 输出的连续声学向量（跳过 CTC 文本输入），同时复用 44 MB `L2-Plugin` 实时控场与 `< 1 ms` 回滚：
 
 ```bash
-# 放置原生音频权重（rwkv7-g1n-2.9b-native-audio-w8a16.rwkvq 与 native_audio_adapter.npz）
-# 到 checkpoints/g1n-2.9b-native-audio/，直接启动：
+# 1. 确保已通过 --download-plugin 拉取 SenseVoice ONNX 与 44 MB L2-Plugin
+# 2. 从 HuggingFace 仓库 native_audio_v1/ 下载 rwkv7-g1n-2.9b-native-audio-w8a16.rwkvq
+#    与 native_audio_adapter.npz 到 checkpoints/g1n-2.9b-native-audio/，直接启动：
 ./rwkv-duplex --config configs/phase2_native_audio.yaml
 # 或显式覆盖适配器路径：
 ./rwkv-duplex --config configs/phase2_native_audio.yaml --native-adapter /path/to/native_audio_adapter.npz
