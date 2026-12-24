@@ -1,4 +1,5 @@
 #include "audio/sensevoice_frontend.h"
+#include "audio/silero_vad.h"
 
 #include "audio/npz_reader.h"
 
@@ -6,6 +7,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
@@ -352,6 +354,227 @@ std::vector<uint16_t> CausalAudioProjector::project_f16(
 }
 
 // =========================================================================
+// NativeAudioAdapter
+// =========================================================================
+
+namespace {
+
+void apply_layernorm_inplace(
+    RowMatrixXf& mat, const std::vector<float>& w, const std::vector<float>& b) {
+  const int rows = static_cast<int>(mat.rows());
+  const int cols = static_cast<int>(mat.cols());
+  for (int r = 0; r < rows; ++r) {
+    float* row = mat.row(r).data();
+    double mean = 0.0;
+    for (int c = 0; c < cols; ++c) mean += static_cast<double>(row[c]);
+    mean /= static_cast<double>(cols);
+    double var = 0.0;
+    for (int c = 0; c < cols; ++c) {
+      const double d = static_cast<double>(row[c]) - mean;
+      var += d * d;
+    }
+    const double inv_std = 1.0 / std::sqrt(var / static_cast<double>(cols) + 1e-5);
+    for (int c = 0; c < cols; ++c) {
+      row[c] = static_cast<float>((static_cast<double>(row[c]) - mean) * inv_std) *
+                   w[static_cast<size_t>(c)] +
+               b[static_cast<size_t>(c)];
+    }
+  }
+}
+
+void apply_gelu_erf_inplace(RowMatrixXf& mat) {
+  constexpr float kInvSqrt2 = 0.7071067811865475244f;
+  float* p = mat.data();
+  const Eigen::Index n = mat.size();
+  for (Eigen::Index i = 0; i < n; ++i) {
+    const float v = p[i];
+    p[i] = 0.5f * v * (1.0f + std::erff(v * kInvSqrt2));
+  }
+}
+
+}  // namespace
+
+NativeAudioAdapter NativeAudioAdapter::from_npz(const std::filesystem::path& npz_path) {
+  auto npz = NpzArchive::load(npz_path);
+  auto cfg = nlohmann::json::parse(npz.at("config_json").scalar_utf8());
+
+  NativeAudioAdapter a;
+  a.encoder_dim_ = cfg.value("encoder_dim", 512);
+  a.rwkv_dim_ = cfg.value("rwkv_dim", 2560);
+  a.downsample_stride_ = cfg.value("downsample_stride", 2);
+  a.num_header_tokens_ = cfg.value("num_header_tokens", 4);
+  a.header_hidden_dim_ = cfg.value("header_hidden_dim", 1024);
+  a.mlp_hidden_dim_ = cfg.value("mlp_hidden_dim", a.rwkv_dim_);
+  const int num_res_blocks = cfg.value("num_res_blocks", 2);
+
+  // 1. Global 4-header branch
+  a.header_norm_w_ = npz.at("header_norm.weight").to_float32();
+  a.header_norm_b_ = npz.at("header_norm.bias").to_float32();
+  {
+    const auto& arr = npz.at("header_fc1.weight");
+    a.header_fc1_w_t_ = transpose_2d(arr.to_float32(), static_cast<int>(arr.shape[0]), static_cast<int>(arr.shape[1]));
+    a.header_fc1_b_ = npz.at("header_fc1.bias").to_float32();
+  }
+  {
+    const auto& arr = npz.at("header_fc2.weight");
+    a.header_fc2_w_t_ = transpose_2d(arr.to_float32(), static_cast<int>(arr.shape[0]), static_cast<int>(arr.shape[1]));
+    a.header_fc2_b_ = npz.at("header_fc2.bias").to_float32();
+  }
+  a.header_scale_ = npz.at("header_scale").scalar_float();
+
+  // 2. Downsample Conv1d [out_c, in_c, k] -> [k * in_c, out_c]
+  {
+    const auto& cw_arr = npz.at("down_conv.weight");
+    auto cw = cw_arr.to_float32();
+    const int out_c = static_cast<int>(cw_arr.shape[0]);
+    const int in_c = static_cast<int>(cw_arr.shape[1]);
+    const int k = static_cast<int>(cw_arr.shape[2]);
+    a.down_conv_mat_.resize(static_cast<size_t>(k * in_c * out_c));
+    for (int o = 0; o < out_c; ++o) {
+      for (int i = 0; i < in_c; ++i) {
+        for (int t = 0; t < k; ++t) {
+          const size_t src_idx = static_cast<size_t>((o * in_c + i) * k + t);
+          const size_t dst_row = static_cast<size_t>(t * in_c + i);
+          a.down_conv_mat_[dst_row * static_cast<size_t>(out_c) + static_cast<size_t>(o)] = cw[src_idx];
+        }
+      }
+    }
+    a.down_conv_b_ = npz.at("down_conv.bias").to_float32();
+  }
+
+  // 3. TemporalResBlocks
+  a.res_blocks_.reserve(static_cast<size_t>(num_res_blocks));
+  for (int idx = 0; idx < num_res_blocks; ++idx) {
+    const std::string p = "res_blocks." + std::to_string(idx) + ".";
+    ResBlockWeights blk;
+    blk.norm_w = npz.at(p + "norm.weight").to_float32();
+    blk.norm_b = npz.at(p + "norm.bias").to_float32();
+    const auto& dw_arr = npz.at(p + "dw_conv.weight");  // [D, 1, K]
+    blk.kernel_size = static_cast<int>(dw_arr.shape[2]);
+    blk.dw_w = dw_arr.to_float32();                     // flat [D * K] row-major
+    blk.dw_b = npz.at(p + "dw_conv.bias").to_float32();
+    const auto& pw1_arr = npz.at(p + "pw_fc1.weight");
+    blk.ffn_dim = static_cast<int>(pw1_arr.shape[0]);
+    blk.pw1_w_t = transpose_2d(pw1_arr.to_float32(), blk.ffn_dim, static_cast<int>(pw1_arr.shape[1]));
+    blk.pw1_b = npz.at(p + "pw_fc1.bias").to_float32();
+    const auto& pw2_arr = npz.at(p + "pw_fc2.weight");
+    blk.pw2_w_t = transpose_2d(pw2_arr.to_float32(), static_cast<int>(pw2_arr.shape[0]), static_cast<int>(pw2_arr.shape[1]));
+    blk.pw2_b = npz.at(p + "pw_fc2.bias").to_float32();
+    a.res_blocks_.push_back(std::move(blk));
+  }
+
+  // 4. Speech output MLP
+  a.out_norm_w_ = npz.at("out_norm.weight").to_float32();
+  a.out_norm_b_ = npz.at("out_norm.bias").to_float32();
+  {
+    const auto& arr = npz.at("fc1.weight");
+    a.fc1_w_t_ = transpose_2d(arr.to_float32(), static_cast<int>(arr.shape[0]), static_cast<int>(arr.shape[1]));
+    a.fc1_b_ = npz.at("fc1.bias").to_float32();
+  }
+  {
+    const auto& arr = npz.at("fc2.weight");
+    a.fc2_w_t_ = transpose_2d(arr.to_float32(), static_cast<int>(arr.shape[0]), static_cast<int>(arr.shape[1]));
+    a.fc2_b_ = npz.at("fc2.bias").to_float32();
+  }
+  a.out_scale_ = npz.at("out_scale").scalar_float();
+
+  if (npz.contains("prompt_4_auto")) {
+    a.prompt_4_auto_ = npz.at("prompt_4_auto").to_float32();
+  }
+  a.loaded_ = true;
+  return a;
+}
+
+std::vector<uint16_t> NativeAudioAdapter::project_f16(
+    const float* headers_4x512,
+    const float* speech_tx512,
+    int t_raw,
+    int& out_tokens) const {
+  if (!loaded_ || !headers_4x512 || !speech_tx512 || t_raw <= 0) {
+    out_tokens = 0;
+    return {};
+  }
+
+  // 1. Global headers [4, D_enc] -> [4, D_rwkv]
+  RowMatrixXf h_in = ConstRowMatrixMap(headers_4x512, num_header_tokens_, encoder_dim_);
+  apply_layernorm_inplace(h_in, header_norm_w_, header_norm_b_);
+  RowMatrixXf h1 = h_in * ConstRowMatrixMap(header_fc1_w_t_.data(), encoder_dim_, header_hidden_dim_);
+  h1.rowwise() += Eigen::Map<const Eigen::RowVectorXf>(header_fc1_b_.data(), header_hidden_dim_);
+  apply_gelu_erf_inplace(h1);
+  RowMatrixXf hdr_emb = h1 * ConstRowMatrixMap(header_fc2_w_t_.data(), header_hidden_dim_, rwkv_dim_);
+  hdr_emb.rowwise() += Eigen::Map<const Eigen::RowVectorXf>(header_fc2_b_.data(), rwkv_dim_);
+  hdr_emb *= header_scale_;
+
+  // 2. Speech stride-2 Conv1d [t_raw, D_enc] -> [t_out, D_enc]
+  const int s = downsample_stride_;
+  const int rem = t_raw % s;
+  const int t_pad = (rem == 0) ? t_raw : (t_raw + s - rem);
+  const int t_out = t_pad / s;
+
+  std::vector<float> padded(static_cast<size_t>(t_pad * encoder_dim_), 0.0f);
+  std::memcpy(padded.data(), speech_tx512, static_cast<size_t>(t_raw * encoder_dim_) * sizeof(float));
+
+  RowMatrixXf x = ConstRowMatrixMap(padded.data(), t_out, s * encoder_dim_) *
+                  ConstRowMatrixMap(down_conv_mat_.data(), s * encoder_dim_, encoder_dim_);
+  x.rowwise() += Eigen::Map<const Eigen::RowVectorXf>(down_conv_b_.data(), encoder_dim_);
+
+  // 3. Masked TemporalResBlocks (B=1 -> zero-padded edges match training bit-for-bit!)
+  for (const auto& blk : res_blocks_) {
+    RowMatrixXf r = x;
+    apply_layernorm_inplace(r, blk.norm_w, blk.norm_b);
+
+    const int k = blk.kernel_size;
+    const int pad = k / 2;
+    RowMatrixXf dw_out(t_out, encoder_dim_);
+    for (int t = 0; t < t_out; ++t) {
+      float* dst = dw_out.row(t).data();
+      for (int d = 0; d < encoder_dim_; ++d) {
+        float acc = blk.dw_b[static_cast<size_t>(d)];
+        const float* w_d = blk.dw_w.data() + static_cast<size_t>(d * k);
+        for (int j = 0; j < k; ++j) {
+          const int src_t = t + j - pad;
+          if (src_t >= 0 && src_t < t_out) {
+            acc += r(src_t, d) * w_d[j];
+          }
+        }
+        dst[d] = acc;
+      }
+    }
+
+    RowMatrixXf ffn = dw_out * ConstRowMatrixMap(blk.pw1_w_t.data(), encoder_dim_, blk.ffn_dim);
+    ffn.rowwise() += Eigen::Map<const Eigen::RowVectorXf>(blk.pw1_b.data(), blk.ffn_dim);
+    apply_gelu_erf_inplace(ffn);
+    RowMatrixXf delta = ffn * ConstRowMatrixMap(blk.pw2_w_t.data(), blk.ffn_dim, encoder_dim_);
+    delta.rowwise() += Eigen::Map<const Eigen::RowVectorXf>(blk.pw2_b.data(), encoder_dim_);
+    x += delta;
+  }
+
+  // 4. Speech output MLP
+  apply_layernorm_inplace(x, out_norm_w_, out_norm_b_);
+  RowMatrixXf sp1 = x * ConstRowMatrixMap(fc1_w_t_.data(), encoder_dim_, mlp_hidden_dim_);
+  sp1.rowwise() += Eigen::Map<const Eigen::RowVectorXf>(fc1_b_.data(), mlp_hidden_dim_);
+  apply_gelu_erf_inplace(sp1);
+  RowMatrixXf sp_emb = sp1 * ConstRowMatrixMap(fc2_w_t_.data(), mlp_hidden_dim_, rwkv_dim_);
+  sp_emb.rowwise() += Eigen::Map<const Eigen::RowVectorXf>(fc2_b_.data(), rwkv_dim_);
+  sp_emb *= out_scale_;
+
+  // 5. Concat [hdr_emb; sp_emb] -> FP16 bits
+  out_tokens = num_header_tokens_ + t_out;
+  std::vector<uint16_t> out_f16(static_cast<size_t>(out_tokens * rwkv_dim_));
+  const size_t hdr_elems = static_cast<size_t>(num_header_tokens_ * rwkv_dim_);
+  const size_t sp_elems = static_cast<size_t>(t_out * rwkv_dim_);
+  const float* hp = hdr_emb.data();
+  for (size_t i = 0; i < hdr_elems; ++i) {
+    out_f16[i] = fp32_to_fp16(hp[i]);
+  }
+  const float* sp = sp_emb.data();
+  for (size_t i = 0; i < sp_elems; ++i) {
+    out_f16[hdr_elems + i] = fp32_to_fp16(sp[i]);
+  }
+  return out_f16;
+}
+
+// =========================================================================
 // SenseVoiceCtcDecoder
 // =========================================================================
 
@@ -480,9 +703,9 @@ SenseVoiceFrontend::SenseVoiceFrontend(
     const std::filesystem::path& projector_npz_path,
     const std::filesystem::path& ctc_npz_path,
     int intra_op_threads,
-    int lookback_slices)
-    : env_(ORT_LOGGING_LEVEL_WARNING, "rwkv_duplex_sensevoice"),
-      max_history_slices_(lookback_slices + 1) {
+    int lookback_slices,
+    const std::filesystem::path& native_adapter_npz_path)
+    : max_history_slices_(lookback_slices + 1) {
   lfr_ = KaldiLfrFrontend::from_npz(frontend_npz_path);
   projector_ = CausalAudioProjector::from_npz(projector_npz_path);
 
@@ -493,6 +716,9 @@ SenseVoiceFrontend::SenseVoiceFrontend(
   if (std::filesystem::exists(resolved_ctc)) {
     ctc_ = SenseVoiceCtcDecoder::from_npz(resolved_ctc);
   }
+  if (!native_adapter_npz_path.empty() && std::filesystem::exists(native_adapter_npz_path)) {
+    native_adapter_ = NativeAudioAdapter::from_npz(native_adapter_npz_path);
+  }
 
   Ort::SessionOptions opts;
   opts.SetIntraOpNumThreads(intra_op_threads);
@@ -500,9 +726,9 @@ SenseVoiceFrontend::SenseVoiceFrontend(
   opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
 
 #ifdef _WIN32
-  session_ = std::make_unique<Ort::Session>(env_, encoder_onnx_path.wstring().c_str(), opts);
+  session_ = std::make_unique<Ort::Session>(shared_ort_env(), encoder_onnx_path.wstring().c_str(), opts);
 #else
-  session_ = std::make_unique<Ort::Session>(env_, encoder_onnx_path.string().c_str(), opts);
+  session_ = std::make_unique<Ort::Session>(shared_ort_env(), encoder_onnx_path.string().c_str(), opts);
 #endif
 }
 
@@ -649,6 +875,79 @@ SenseVoiceRichResult SenseVoiceFrontend::transcribe_pcm_rich(
     }
   }
   return res;
+}
+
+NativeUtteranceResult SenseVoiceFrontend::encode_utterance_native_f16(
+    const float* pcm_16k, size_t num_samples, const std::string& language, bool use_itn) const {
+  NativeUtteranceResult out;
+  if (!native_adapter_.loaded() || !pcm_16k || num_samples < 400) {
+    return out;
+  }
+
+  int t_lfr = 0, d_lfr = 0;
+  auto lfr = lfr_.extract(pcm_16k, num_samples, t_lfr, d_lfr);
+  if (t_lfr <= 0) return out;
+
+  // Always prepend exact `[auto, emo, event, withitn]` 4-prompt matching training shards bit-for-bit!
+  std::vector<float> p4;
+  if (native_adapter_.has_prompt_4_auto()) {
+    p4 = native_adapter_.prompt_4_auto();
+  } else if (ctc_.loaded()) {
+    p4 = ctc_.build_prompt_embeds("auto", true);
+  } else if (projector_.has_prompt_4_auto()) {
+    p4 = projector_.prompt_4_auto();
+  }
+  if (p4.size() != 4 * 560) {
+    return out;
+  }
+
+  std::vector<float> feats;
+  feats.reserve(p4.size() + lfr.size());
+  feats.insert(feats.end(), p4.begin(), p4.end());
+  feats.insert(feats.end(), lfr.begin(), lfr.end());
+
+  int full_frames = 0, enc_dim = 0;
+  auto enc_full = run_encoder(feats.data(), 4 + t_lfr, d_lfr, full_frames, enc_dim);
+  if (full_frames <= 4 || enc_dim != native_adapter_.encoder_dim()) {
+    return out;
+  }
+
+  const auto t0 = std::chrono::steady_clock::now();
+  out.embeds_f16 = native_adapter_.project_f16(
+      enc_full.data(),
+      enc_full.data() + static_cast<size_t>(4 * enc_dim),
+      full_frames - 4,
+      out.num_tokens);
+  out.adapter_ms = std::chrono::duration<double, std::milli>(
+                       std::chrono::steady_clock::now() - t0)
+                       .count();
+
+  // Zero-cost metadata pass from the exact same `enc_full` (for UI caption, non-speech shield & TTS hint)
+  if (ctc_.loaded()) {
+    out.rich = ctc_.decode_full(enc_full.data(), full_frames, enc_dim);
+    // Keep same short-clip CJK caption guard as `transcribe_pcm_rich` (only affects UI caption/lang hint!)
+    if (language == "auto" && num_samples <= 35200 &&
+        (out.rich.language == "<|ja|>" || out.rich.language == "<|ko|>" || out.rich.language == "<|yue|>")) {
+      auto zh_p4 = ctc_.build_prompt_embeds("zh", use_itn);
+      std::vector<float> zh_feats;
+      zh_feats.reserve(zh_p4.size() + lfr.size());
+      zh_feats.insert(zh_feats.end(), zh_p4.begin(), zh_p4.end());
+      zh_feats.insert(zh_feats.end(), lfr.begin(), lfr.end());
+      int zf = 0, zd = 0;
+      auto zh_enc = run_encoder(zh_feats.data(), 4 + t_lfr, d_lfr, zf, zd);
+      auto zh_res = ctc_.decode_full(zh_enc.data(), zf, zd);
+      const std::string zh_clean = zh_res.clean_text();
+      size_t hanzi_count = 0;
+      for (size_t p = 0; p < zh_clean.size();) {
+        uint32_t cp = next_utf8_cp(zh_clean, p);
+        if (cp >= 0x4E00u && cp <= 0x9FFFu) ++hanzi_count;
+      }
+      if (hanzi_count >= 1) {
+        out.rich = std::move(zh_res);
+      }
+    }
+  }
+  return out;
 }
 
 }  // namespace rwkv_duplex

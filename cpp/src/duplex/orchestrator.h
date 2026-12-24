@@ -98,6 +98,7 @@ class DuplexOrchestrator {
   DuplexState fsm_state() const;
   RingStats ring_stats() const { return ring_.stats(); }
   bool is_l2_plugin() const { return l2_hybrid_ && ctrl_head_ != nullptr && ctrl_head_->loaded(); }
+  bool is_native_audio_in() const { return frontend_ != nullptr && frontend_->has_native_audio_adapter(); }
 
   // Process one 20ms 16kHz mono float32 frame from WebRTC inbound track
   void process_audio_frame(const float* pcm_16k_f32, size_t n, int sample_rate = 16000);
@@ -229,13 +230,17 @@ class DuplexOrchestrator {
   void trigger_assistant_turn(
       const std::string& display_user_text,
       const std::string& llm_user_text = "",
-      const std::string& preferred_tts_lang = "");
+      const std::string& preferred_tts_lang = "",
+      std::vector<uint16_t> native_audio_embeds_f16 = {},
+      int native_audio_tokens = 0);
 
   void generate_turn_worker(
       std::shared_ptr<TurnContext> turn,
       std::string prompt_user_text,
       bool interrupted_prev,
-      bool pre_assistant_cont);
+      bool pre_assistant_cont,
+      std::vector<uint16_t> native_audio_embeds_f16 = {},
+      int native_audio_tokens = 0);
 
   void tts_turn_worker(std::shared_ptr<TurnContext> turn);
 

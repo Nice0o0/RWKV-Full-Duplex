@@ -8,6 +8,11 @@
 
 namespace rwkv_duplex {
 
+Ort::Env& shared_ort_env() {
+  static Ort::Env* env = new Ort::Env(ORT_LOGGING_LEVEL_WARNING, "rwkv_duplex_ort");
+  return *env;
+}
+
 namespace {
 
 float compute_rms(const float* p, size_t n) {
@@ -62,15 +67,15 @@ class SileroOnnxVadImpl final : public VadEngine {
   static constexpr size_t kWindowSamples = 512;
 
   SileroOnnxVadImpl(const std::filesystem::path& onnx_path, float threshold)
-      : env_(ORT_LOGGING_LEVEL_WARNING, "rwkv_duplex_silero"), threshold_(threshold) {
+      : threshold_(threshold) {
     Ort::SessionOptions opts;
     opts.SetIntraOpNumThreads(1);
     opts.SetInterOpNumThreads(1);
     opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
 #ifdef _WIN32
-    session_ = std::make_unique<Ort::Session>(env_, onnx_path.wstring().c_str(), opts);
+    session_ = std::make_unique<Ort::Session>(shared_ort_env(), onnx_path.wstring().c_str(), opts);
 #else
-    session_ = std::make_unique<Ort::Session>(env_, onnx_path.string().c_str(), opts);
+    session_ = std::make_unique<Ort::Session>(shared_ort_env(), onnx_path.string().c_str(), opts);
 #endif
     Ort::AllocatorWithDefaultOptions alloc;
     const size_t n_in = session_->GetInputCount();
@@ -149,7 +154,6 @@ class SileroOnnxVadImpl final : public VadEngine {
     return prob;
   }
 
-  Ort::Env env_;
   std::unique_ptr<Ort::Session> session_;
   bool is_v5_ = false;
   float threshold_ = 0.55f;

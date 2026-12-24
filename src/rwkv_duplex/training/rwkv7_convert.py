@@ -126,13 +126,21 @@ def load_blinkdl_pth_into_fla(
     if dtype is None:
         dtype = torch.bfloat16
 
-    weights = torch.load(str(pth_path), map_location="cpu", weights_only=True)
+    try:
+        weights = torch.load(str(pth_path), map_location="cpu", weights_only=True, mmap=True)
+    except TypeError:
+        weights = torch.load(str(pth_path), map_location="cpu", weights_only=True)
     cfg_dict = infer_rwkv7_config_dict(weights)
     original_shapes = {k: tuple(v.shape) for k, v in weights.items()}
 
     config = RWKV7Config(**cfg_dict)
     config.torch_dtype = "bfloat16" if dtype == torch.bfloat16 else "float16"
-    model = AutoModelForCausalLM.from_config(config).to(dtype=dtype)
+    prev_default_dtype = torch.get_default_dtype()
+    torch.set_default_dtype(dtype)
+    try:
+        model = AutoModelForCausalLM.from_config(config)
+    finally:
+        torch.set_default_dtype(prev_default_dtype)
     model_sd = model.state_dict()
 
     for b_name, tensor in weights.items():

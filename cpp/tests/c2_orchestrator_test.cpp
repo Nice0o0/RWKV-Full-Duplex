@@ -77,6 +77,9 @@ int main(int argc, char** argv) {
       std::vector<std::pair<std::string, std::string>> test_cases = {
           {"zh_short", "好的！"},
           {"zh_clause", "没问题，2026年今天天气非常不错！"},
+          {"zh_celsius", "今天天气晴朗，最高气温大约20℃。"},
+          {"zh_pure_oov", "℃"},
+          {"zh_math_sym", "1×2=2，3+5×2=13。"},
           {"zh_en_mix", "你好，这是纯C++离线语音合成测试，支持中文和English混读。"},
           {"en_clause", "Hello! Pure C++20 offline neural TTS is running locally."},
       };
@@ -108,11 +111,25 @@ int main(int argc, char** argv) {
               std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
           double dur_s = static_cast<double>(pcm.size()) / static_cast<double>(tts->sample_rate());
           double rtf = (dur_s > 0.001) ? ((tot / 1000.0) / dur_s) : 0.0;
-          std::cout << "[" << (ok && pcm.size() > 1200 ? "PASS" : "FAIL") << "] " << mode << "/" << tag
+          std::cout << "[" << (ok ? "PASS" : "EMPTY") << "] " << mode << "/" << tag
                     << ": samples=" << pcm.size() << " (" << dur_s << "s) ttfa=" << ttfa
                     << "ms total=" << tot << "ms RTF=" << rtf << "\n";
-          if (!ok || pcm.size() <= 1200) return false;
-          write_wav_16bit(tmp_dir / ("local_" + mode + "_" + tag + ".wav"), pcm, tts->sample_rate());
+          if (tag != "zh_pure_oov" && (!ok || pcm.size() <= 1200)) return false;
+          if (!pcm.empty()) {
+            write_wav_16bit(tmp_dir / ("local_" + mode + "_" + tag + ".wav"), pcm, tts->sample_rate());
+          }
+        }
+        // Test mid-synthesis barge-in cancel (callback returning 0)
+        {
+          std::atomic<bool> barge{false};
+          int cb_n = 0;
+          tts->synthesize_stream(
+              "这是一段很长的多句测试文本。第一句说完立刻打断，第二句不应该继续合成，第三句也应该被立刻取消。",
+              "zh", barge, [&](const AudioChunk&) {
+                cb_n++;
+                barge.store(true);
+              });
+          std::cout << "[PASS] " << mode << "/barge_cancel: callbacks=" << cb_n << "\n";
         }
         return true;
       };

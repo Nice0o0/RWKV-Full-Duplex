@@ -79,7 +79,21 @@ duplex:
 
 Launch with `./scripts/run_server.sh --config configs/phase2_l2.yaml` (or `.\scripts\run_server.ps1 -Config configs/phase2_l2.yaml` on Windows).
 
-### Mode 4: `Phase 1` Engineering Base (No Phase 2 Bundle Required — C++20 & Python)
+### Mode 4: `Native Audio-In` (Zero-ASR Continuous Audio Embeddings — C++20)
+
+Feeds `NativeAudioAdapter` continuous acoustic embeddings directly into RWKV-7 2.9B `inputs_embeds` (zero ASR text input to the chat LLM) while keeping the 44 MB `L2-Plugin` controller and `< 1 ms` DMA rollback active:
+
+```bash
+# Place rwkv7-g1n-2.9b-native-audio-w8a16.rwkvq and native_audio_adapter.npz
+# under checkpoints/g1n-2.9b-native-audio/, then launch:
+./rwkv-duplex --config configs/phase2_native_audio.yaml
+# Or pass an explicit adapter path:
+./rwkv-duplex --config configs/phase2_native_audio.yaml --native-adapter /path/to/native_audio_adapter.npz
+```
+
+> See **[docs/NATIVE_AUDIO_HANDOVER.md](NATIVE_AUDIO_HANDOVER.md)** for full training specs, zero-PyTorch merge/quantization, and `c3_native_audio_test` verification.
+
+### Mode 5: `Phase 1` Engineering Base (No Phase 2 Bundle Required — C++20 & Python)
 
 Works with any official RWKV-7 1.5B / 2.9B model:
 
@@ -139,6 +153,7 @@ server:
   - `--model <path>`: override RWKV-7 checkpoint path (`.rwkvq` / `.pth`)
   - `--vocab <path>`: override vocabulary file path
   - `--bundle-dir <dir>`: override Phase 2 plugin / `local_bundle` directory
+  - `--native-adapter <path>`: enable Zero-ASR Native Audio-In with a `native_audio_adapter.npz` file
   - `--host <ip>` / `--port <port>`: bind host and port (default: `127.0.0.1:8765`)
   - `--tts <backend>`: override TTS backend (`edge` / `matcha` / `kokoro` / `auto` / `mock`)
   - `--tts-sid <id>` / `--tts-speed <float>`: override local offline TTS speaker ID and speed
@@ -147,7 +162,7 @@ server:
   - `--download-tts <name>`: zero-Python resumable downloader for local offline TTS (`matcha` / `kokoro` / `all`)
   - `--hf-endpoint <url>`: custom Hugging Face mirror (e.g. `https://hf-mirror.com`)
 - **Supported Environment Variables**:
-  - `RWKV_MODEL_PATH`, `RWKV_VOCAB_PATH`, `RWKV_PHASE2_BUNDLE_DIR`, `RWKV_TUNE_CACHE`, `RWKV_TUNE_CACHE_DIR`, `RWKV_BRIDGE_LIB` (Python bridge), `HF_ENDPOINT`, `HTTPS_PROXY`
+  - `RWKV_MODEL_PATH`, `RWKV_VOCAB_PATH`, `RWKV_PHASE2_BUNDLE_DIR`, `RWKV_NATIVE_ADAPTER_PATH`, `RWKV_TUNE_CACHE`, `RWKV_TUNE_CACHE_DIR`, `RWKV_BRIDGE_LIB` (Python bridge), `HF_ENDPOINT`, `HTTPS_PROXY`
 
 ---
 

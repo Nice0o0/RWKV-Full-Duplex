@@ -305,7 +305,7 @@ std::string NpyArray::scalar_utf8() const {
     }
     return out;
   }
-  if (descr.size() >= 2 && descr[1] == 'S') {
+  if (descr.size() >= 2 && (descr[1] == 'S' || descr == "|u1" || descr == "u1")) {
     size_t len = raw_bytes.size();
     while (len > 0 && raw_bytes[len - 1] == 0) --len;
     return std::string(reinterpret_cast<const char*>(raw_bytes.data()), len);

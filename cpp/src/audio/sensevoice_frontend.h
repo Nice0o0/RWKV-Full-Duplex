@@ -69,6 +69,79 @@ class CausalAudioProjector {
   std::vector<float> prompt_4_auto_;  // [4 * 560]
 };
 
+// Pure-C++ Eigen3 mirror of `NativeAudioAdapter` (SenseVoice 4-headers + speech -> RWKV-7 pre-ln0)
+class NativeAudioAdapter {
+ public:
+  NativeAudioAdapter() = default;
+  static NativeAudioAdapter from_npz(const std::filesystem::path& npz_path);
+
+  bool loaded() const { return loaded_; }
+  int encoder_dim() const { return encoder_dim_; }
+  int rwkv_dim() const { return rwkv_dim_; }
+  int downsample_stride() const { return downsample_stride_; }
+  int num_header_tokens() const { return num_header_tokens_; }
+  bool has_prompt_4_auto() const { return prompt_4_auto_.size() == 4 * 560; }
+  const std::vector<float>& prompt_4_auto() const { return prompt_4_auto_; }
+
+  // Project `headers [4, D_enc]` + `speech [t_raw, D_enc]` -> `[4 + ceil(t_raw/stride), D_rwkv]` FP16 bits.
+  std::vector<uint16_t> project_f16(
+      const float* headers_4x512,
+      const float* speech_tx512,
+      int t_raw,
+      int& out_tokens) const;
+
+ private:
+  struct ResBlockWeights {
+    int kernel_size = 5;
+    int ffn_dim = 1024;
+    std::vector<float> norm_w;   // [D_enc]
+    std::vector<float> norm_b;   // [D_enc]
+    std::vector<float> dw_w;     // [D_enc, K] row-major
+    std::vector<float> dw_b;     // [D_enc]
+    std::vector<float> pw1_w_t;  // [D_enc, ffn_dim]
+    std::vector<float> pw1_b;    // [ffn_dim]
+    std::vector<float> pw2_w_t;  // [ffn_dim, D_enc]
+    std::vector<float> pw2_b;    // [D_enc]
+  };
+
+  bool loaded_ = false;
+  int encoder_dim_ = 512;
+  int rwkv_dim_ = 2560;
+  int downsample_stride_ = 2;
+  int num_header_tokens_ = 4;
+  int header_hidden_dim_ = 1024;
+  int mlp_hidden_dim_ = 2560;
+  float header_scale_ = 0.15f;
+  float out_scale_ = 0.15f;
+
+  // Global 4-header branch
+  std::vector<float> header_norm_w_;
+  std::vector<float> header_norm_b_;
+  std::vector<float> header_fc1_w_t_;
+  std::vector<float> header_fc1_b_;
+  std::vector<float> header_fc2_w_t_;
+  std::vector<float> header_fc2_b_;
+
+  // Speech sequence branch
+  std::vector<float> down_conv_mat_;  // [stride * D_enc, D_enc]
+  std::vector<float> down_conv_b_;    // [D_enc]
+  std::vector<ResBlockWeights> res_blocks_;
+  std::vector<float> out_norm_w_;
+  std::vector<float> out_norm_b_;
+  std::vector<float> fc1_w_t_;
+  std::vector<float> fc1_b_;
+  std::vector<float> fc2_w_t_;
+  std::vector<float> fc2_b_;
+  std::vector<float> prompt_4_auto_;  // [4 * 560]
+};
+
+struct NativeUtteranceResult {
+  std::vector<uint16_t> embeds_f16;   // [num_tokens * rwkv_dim] pre-ln0 continuous audio embeddings
+  int num_tokens = 0;
+  SenseVoiceRichResult rich;          // Optional UI subtitle + 4-header non-speech shield / lang hint
+  double adapter_ms = 0.0;
+};
+
 // Pure-C++ mirror of `SenseVoiceCtcDecoder` (4-header lang/emotion/event/itn + greedy BPE CTC)
 class SenseVoiceCtcDecoder {
  public:
@@ -108,7 +181,8 @@ class SenseVoiceFrontend {
       const std::filesystem::path& projector_npz_path,
       const std::filesystem::path& ctc_npz_path = {},
       int intra_op_threads = 4,
-      int lookback_slices = 4);
+      int lookback_slices = 4,
+      const std::filesystem::path& native_adapter_npz_path = {});
 
   void reset();
 
@@ -116,6 +190,7 @@ class SenseVoiceFrontend {
   int slice_samples() const { return slice_samples_; }
   int audio_tokens_per_slice() const { return 3; }
   bool has_ctc_asr() const { return ctc_.loaded(); }
+  bool has_native_audio_adapter() const { return native_adapter_.loaded(); }
   bool include_rich_ctx() const { return projector_.include_rich_ctx(); }
 
   // Feed one 360ms (5760-sample) 16kHz PCM slice -> `[3, rwkv_dim]` FP16 embeddings.
@@ -128,14 +203,22 @@ class SenseVoiceFrontend {
       const std::string& language = "auto",
       bool use_itn = true) const;
 
+  // Single-pass Native Audio-In: runs SenseVoiceSmall ONNX once -> continuous [4+T_out, 2560] FP16
+  // embeddings via NativeAudioAdapter + optional CTC subtitle/non-speech shield metadata!
+  NativeUtteranceResult encode_utterance_native_f16(
+      const float* pcm_16k,
+      size_t num_samples,
+      const std::string& language = "auto",
+      bool use_itn = true) const;
+
  private:
   std::vector<float> run_encoder(const float* feats, int t_frames, int feat_dim, int& out_frames, int& out_dim) const;
 
   KaldiLfrFrontend lfr_;
   CausalAudioProjector projector_;
+  NativeAudioAdapter native_adapter_;
   SenseVoiceCtcDecoder ctc_;
 
-  Ort::Env env_;
   mutable std::unique_ptr<Ort::Session> session_;
   mutable std::mutex ort_mutex_;
 

@@ -20,7 +20,8 @@ Built around a **pure C++20 zero-Python standalone runtime** and a **44 MB hot-p
 
 - **Pure C++20 Zero-Python Runtime & Multi-Backend Live-Switchable TTS**: statically links unmodified `RWKV-Infer4CUDA` (0 upstream edits) and bundles CUDA / cuBLAS / ONNX Runtime / `sherpa-onnx` / WebRTC libraries; implements bidirectional 48 kHz Opus audio (`libdatachannel` + `libopus`) preserving browser-native AEC/NS/AGC, with both **smooth streaming Edge-TTS** (**238 – 343 ms** warm TTFA, ZH/EN/YUE/JA/KO routing) and pure Apache-2.0 **local offline neural TTS** (**Matcha-icefall-zh-en** at 41–113 ms on CPU and **Kokoro-v1.1-zh** with 103 speakers), hot-swappable directly from the Web UI top bar.
 - **44 MB Hot-Pluggable L2 Control Plugin (`[L2-Plugin]`)**: keeps the official RWKV-7 2.9B backbone 100% frozen, using a `34 MB` rich-context projector + `10 MB` RWKV-7 State Tuning initial state (`+12.9%` ablation lift) + `15 KB` linear control head (bypassing the 65536-vocab `lm_head`, **8.8 – 9.1 ms** GPU step) with zero-shot cross-version drop-in transfer (`G1n` → `G1m` with 0.00% drop).
-- **SenseVoice 4-Header Rich Perception & Noise Shield**: extracts `[lang, emotion, event, itn]` from the same CPU INT8 pass with zero extra VRAM, blocking false triggers from cough/sneeze/breath/BGM/applause, injecting non-neutral empathy cues silently into the RWKV-7 state, and pairing continuous 240 ms pre-roll with cross-turn decayed repetition penalties.
+- **SenseVoice 4-Header Rich Perception & Noise Shield**: extracts `[lang, emotion, event, itn]` from the same CPU INT8 pass with zero extra VRAM, blocking false triggers from cough/sneeze/breath/BGM/applause, injecting non-neutral empathy cues silently into the RWKV-7 state, and pairing continuous 240 ms pre-roll with decaying cross-turn repetition penalties.
+- **Experimental Native Audio-In Modality (`[NativeAudio + L2-Plugin]`, Zero-ASR)**: adds a `13.65M`-param (`52 MB`) pure C++20 Eigen3 `NativeAudioAdapter` (`14–18 ms` CPU, `cos = 1.000000` parity vs PyTorch) that feeds SenseVoice 4-prompt continuous speech embeddings (8.33 Hz) straight into RWKV-7 2.9B `inputs_embeds` with zero ASR text input while cooperating with the 44 MB L2-Plugin controller and `< 1 ms` rollback (for general production intelligence, default zero-degradation `L2-Plugin` remains recommended).
 - **Zero-VRAM State Ring Buffer & Live Debug Console**: retains 64 full RWKV-7 snapshots in `cudaHostAlloc` pinned host RAM (Capture **0.81 ms** / Restore **0.84–1.05 ms**, bit-exact `max_abs_diff == 0.0`) for playback-PTS rollback on barge-in; web UI adds playback-synced three-state subtitles and a rollback-synced **RWKV Raw Context Inspector**.
 
 ### L2-Plugin vs. L2-Hybrid Architecture Diagrams
@@ -66,7 +67,24 @@ flowchart LR
 | **Projector Input** | `6×512` acoustic + **`[emo_vec, event_vec]` 1024d** residual | `6×512` acoustic frames only |
 | **Transfer & Packaging** | **Zero-shot cross-version drop-in** (official 2.9B + 44 MB plugin) | Tied to base; HF ships **3.06 GB all-in-one** (supports `L2-Pure`) |
 
-> See full design rationale & ablations in **[docs/ARCHITECTURE_EN.md](docs/ARCHITECTURE_EN.md)**.
+#### Native Audio-In + L2-Plugin Architecture (Zero-ASR Continuous Audio Embeddings)
+
+```mermaid
+flowchart LR
+    Mic["Browser WebRTC<br/>Mic<br/>(AEC 16kHz)"] --> VAD["Silero VAD +<br/>Near-field Gate +<br/>PID Gate"]
+    VAD -->|"360ms Sliding Window"| CtrlSV["SenseVoiceSmall<br/>+ Rich Projector<br/>(34MB)"]
+    CtrlSV -->|"3-step hidden -> 15KB<br/>ctrl_head (9ms)"| Ctrl["L2-Plugin<br/>Control State<br/>(_l2_ctrl_state)"]
+    VAD -->|"EOT / Barge-in Utterance"| UtSV["SenseVoiceSmall<br/>4-Prompt Encoder<br/>[4+T, 512]"]
+    UtSV -->|"Continuous Embeddings"| Adp["NativeAudioAdapter<br/>(52MB Eigen3, ~15ms)<br/>-> [4+ceil(T/2), 2560]"]
+    UtSV -.->|"Zero-cost reuse<br/>UI caption & shield only"| Ctc["25MB CTC Caption<br/>(Not fed to RWKV)"]
+    Ctrl --> Orch["DuplexOrchestrator"]
+    Adp -->|"forward_embeds_f16<br/>(Zero-ASR Audio-In)"| Chat["RWKV-7 2.9B<br/>Native-Audio W8A16<br/>+ StateRingBuffer"]
+    Orch <--> Chat
+    Chat --> TTS["Edge-TTS / Matcha /<br/>Kokoro (Local Offline)<br/>-> WebRTC 48kHz"]
+    Ctrl -.->|"Substantive Barge-in -> 1ms Rollback"| Chat
+```
+
+> See full design rationale & ablations in **[docs/ARCHITECTURE_EN.md](docs/ARCHITECTURE_EN.md)**; full Native Audio-In 360h dataset pipeline, hyperparameters & benchmarks live in **[docs/NATIVE_AUDIO_HANDOVER.md](docs/NATIVE_AUDIO_HANDOVER.md)**.
 
 ---
 
@@ -118,6 +136,7 @@ docker compose up --build
 | Mode | Config | Runtime | Required Weights | Best For |
 | :--- | :--- | :---: | :--- | :--- |
 | **L2-Plugin (Default)** | `configs/phase2_plugin.yaml` | C++20 / Python | Any official 2.9B + `plugin_v1/` (44 MB) + `SenseVoice` | **Production default**: 0% text loss, cross-version drop-in, noise/emotion shield |
+| **Native Audio-In (Zero-ASR)** | `configs/phase2_native_audio.yaml` | C++20 | Native-Audio 2.9B W8A16 + `native_audio_adapter.npz` (52 MB) + `plugin_v1/` | **Direct audio embeddings**: zero ASR text input to chat LLM, bilingual audio QA, paired with 44 MB L2-Plugin |
 | **L2-Hybrid** | `configs/phase2_l2.yaml` | C++20 / Python | HF `rwkv7-g1n-2.9b-l2-w8a16.rwkvq` (3.06 GB) + `local_bundle/` | All-in-one HF merged weights with no external official backbone |
 | **L2-Pure** | `configs/phase2_l2.yaml` (`pure_l2`) | Python | Same as `L2-Hybrid` | ASR-free end-to-end audio research & alignment evaluation |
 | **Phase 1 Base** | `configs/default.yaml` | C++20 / Python | Any official RWKV-7 1.5B / 2.9B | Lightweight baseline without Phase 2 audio bundle |
@@ -159,7 +178,7 @@ Measured on **RTX 5070 Ti Laptop GPU (12 GB, `sm_120`)** with zero local PyTorch
 RWKV-Full-Duplex/
 ├── cpp/                     # Pure C++20 zero-Python cross-platform server (rwkv-duplex)
 ├── web/                     # Browser WebRTC voice UI, three-state subtitles & RWKV raw context viewer
-├── configs/                 # phase2_plugin.yaml (default) / phase2_l2.yaml / default.yaml / local.example.yaml
+├── configs/                 # phase2_plugin.yaml (default) / phase2_native_audio.yaml / phase2_l2.yaml / default.yaml
 ├── assets/                  # Bundled RWKV World vocabulary (rwkv_vocab_v20230424.txt)
 ├── scripts/                 # Windows/Linux packaging scripts, Colab trainers, benchmarks & setup helpers
 ├── native/                  # C++/CUDA C ABI bridge for the optional Python dev runtime
@@ -177,5 +196,6 @@ RWKV-Full-Duplex/
 - **Deployment, Weights & YAML Configuration Guide** (HF weight inventory / all 4 modes / YAML overrides / source build / Python dev): **[docs/DEPLOYMENT_GUIDE_EN.md](docs/DEPLOYMENT_GUIDE_EN.md)**
 - **Architecture & L2 Implementation Details** (L2-Plugin vs. L2-Hybrid / State Ring Buffer / 4-Header Shield / C++20 Runtime): **[docs/ARCHITECTURE_EN.md](docs/ARCHITECTURE_EN.md)**
 - **Phase 2 Cloud Training & Quantization Guide** (Colab L4 plugin training / 3-stage LoRA / quantization): **[docs/PHASE2_L2_GUIDE_EN.md](docs/PHASE2_L2_GUIDE_EN.md)**
+- **Native Audio-In (Zero-ASR) Training & Handover Guide** (360h dataset / `NativeAudioAdapter` / multi-turn & contextual training / C++20 verification): **[docs/NATIVE_AUDIO_HANDOVER.md](docs/NATIVE_AUDIO_HANDOVER.md)**
 - **Inference Engine & Weights**: **[RWKV-Infer4CUDA](https://github.com/Nice0o0/RWKV-Infer4CUDA)** · **[Hugging Face Weights](https://huggingface.co/Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex)**
 - **License**: Released under the **[Apache License 2.0](LICENSE)**.

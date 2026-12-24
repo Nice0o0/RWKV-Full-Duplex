@@ -10,6 +10,9 @@
 
 namespace rwkv_duplex {
 
+// Process-wide singleton Ort::Env (ONNX Runtime forbids multiple Ort::Env instances in one process)
+Ort::Env& shared_ort_env();
+
 struct VadResult {
   bool is_speech = false;
   float prob = 0.0f;

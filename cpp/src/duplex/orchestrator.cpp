@@ -291,11 +291,18 @@ void DuplexOrchestrator::emit_json(const std::string& payload) {
 void DuplexOrchestrator::emit_session_info() {
   auto info = engine_.info();
   bool has_sv_ctc = (frontend_ != nullptr && frontend_->has_ctc_asr());
-  std::string asr_label = (l2_hybrid_ && has_sv_ctc)
-                              ? "SenseVoiceSmall-CTC-ONNX (Local C++)"
-                              : "Browser/Injected-ASR";
+  bool has_native_audio = is_native_audio_in();
+  std::string asr_label = has_native_audio
+                              ? "SenseVoiceSmall -> NativeAudioAdapter (Zero-ASR Audio-In)"
+                              : ((l2_hybrid_ && has_sv_ctc)
+                                     ? "SenseVoiceSmall-CTC-ONNX (Local C++)"
+                                     : "Browser/Injected-ASR");
   std::string backend_label = engine_.name();
-  if (is_l2_plugin()) {
+  if (has_native_audio && is_l2_plugin()) {
+    backend_label += " [NativeAudio + L2-Plugin C++]";
+  } else if (has_native_audio) {
+    backend_label += " [NativeAudio C++]";
+  } else if (is_l2_plugin()) {
     backend_label += " [L2-Plugin C++]";
   } else if (l2_hybrid_) {
     backend_label += " [L2-Hybrid C++]";
@@ -697,7 +704,15 @@ void DuplexOrchestrator::process_phase2_hybrid_audio_frame(
 
       if (should_eot) {
         SenseVoiceRichResult rich;
-        if (frontend_->has_ctc_asr()) {
+        std::vector<uint16_t> native_embeds;
+        int native_toks = 0;
+        if (is_native_audio_in()) {
+          auto na = frontend_->encode_utterance_native_f16(
+              utt_pcm.data(), utt_pcm.size(), cfg_.duplex.phase2_asr_language, true);
+          native_embeds = std::move(na.embeds_f16);
+          native_toks = na.num_tokens;
+          rich = std::move(na.rich);
+        } else if (frontend_->has_ctc_asr()) {
           rich = frontend_->transcribe_pcm_rich(
               utt_pcm.data(), utt_pcm.size(), cfg_.duplex.phase2_asr_language, true);
         } else {
@@ -715,6 +730,12 @@ void DuplexOrchestrator::process_phase2_hybrid_audio_frame(
         if (use_rich && rich.is_non_speech_noise()) {
           std::lock_guard<std::mutex> lk(ctrl_mu_);
           fsm_.transition(DuplexState::IDLE, "l2_non_speech:" + rich.event);
+        } else if (!native_embeds.empty() && native_toks > 4) {
+          // Zero-ASR Native Audio-In: feed continuous [4 + T_out, 2560] embeddings directly into RWKV-7!
+          std::string display = !clean.empty() ? clean : ("[语音输入 · " + std::to_string(native_toks) + " tok]");
+          std::string tts_lang =
+              (use_rich && StreamingTextChunker::utf8_char_count(clean) >= 4) ? rich.lang_code() : "";
+          trigger_assistant_turn(display, display, tts_lang, std::move(native_embeds), native_toks);
         } else if (clean.empty() || !StreamingTextChunker::has_speakable_content(clean)) {
           std::lock_guard<std::mutex> lk(ctrl_mu_);
           fsm_.transition(DuplexState::IDLE, "l2_empty_utterance");
@@ -785,7 +806,15 @@ void DuplexOrchestrator::process_phase2_hybrid_audio_frame(
         ov_sil = l2_overlap_silence_ms_;
       }
       SenseVoiceRichResult rich_ov;
-      if (frontend_->has_ctc_asr()) {
+      std::vector<uint16_t> native_ov_embeds;
+      int native_ov_toks = 0;
+      if (is_native_audio_in()) {
+        auto na = frontend_->encode_utterance_native_f16(
+            ov_copy.data(), ov_copy.size(), cfg_.duplex.phase2_asr_language, true);
+        native_ov_embeds = std::move(na.embeds_f16);
+        native_ov_toks = na.num_tokens;
+        rich_ov = std::move(na.rich);
+      } else if (frontend_->has_ctc_asr()) {
         rich_ov = frontend_->transcribe_pcm_rich(
             ov_copy.data(), ov_copy.size(), cfg_.duplex.phase2_asr_language, true);
       }
@@ -809,7 +838,8 @@ void DuplexOrchestrator::process_phase2_hybrid_audio_frame(
                                   StreamingTextChunker::utf8_char_count(overlap_text) >= 4)
                                      ? rich_ov.lang_code()
                                      : "";
-          trigger_assistant_turn(overlap_text, llm_text, tts_lang);
+          trigger_assistant_turn(
+              overlap_text, llm_text, tts_lang, std::move(native_ov_embeds), native_ov_toks);
           return;
         }
       }
@@ -1162,7 +1192,9 @@ std::optional<RollbackResult> DuplexOrchestrator::execute_barge_in_rollback(cons
 void DuplexOrchestrator::trigger_assistant_turn(
     const std::string& display_user_text,
     const std::string& llm_user_text,
-    const std::string& preferred_tts_lang) {
+    const std::string& preferred_tts_lang,
+    std::vector<uint16_t> native_audio_embeds_f16,
+    int native_audio_tokens) {
   cancel_active_turn("superseded_by_new_turn");
 
   int turn_id = 0;
@@ -1260,8 +1292,12 @@ void DuplexOrchestrator::trigger_assistant_turn(
     }
   });
   turn->gen_thread = std::thread([this, turn, prompt_text = std::move(prompt_text),
-                                  interrupted_prev, pre_assistant_cont]() mutable {
-    generate_turn_worker(turn, std::move(prompt_text), interrupted_prev, pre_assistant_cont);
+                                  interrupted_prev, pre_assistant_cont,
+                                  native_embeds = std::move(native_audio_embeds_f16),
+                                  native_audio_tokens]() mutable {
+    generate_turn_worker(
+        turn, std::move(prompt_text), interrupted_prev, pre_assistant_cont,
+        std::move(native_embeds), native_audio_tokens);
   });
 }
 
@@ -1269,7 +1305,9 @@ void DuplexOrchestrator::generate_turn_worker(
     std::shared_ptr<TurnContext> turn,
     std::string prompt_user_text,
     bool interrupted_prev,
-    bool pre_assistant_cont) {
+    bool pre_assistant_cont,
+    std::vector<uint16_t> native_audio_embeds_f16,
+    int native_audio_tokens) {
   StreamingTextChunker chunker;
   const auto sampling = cfg_.sampling;
 
@@ -1285,23 +1323,56 @@ void DuplexOrchestrator::generate_turn_worker(
       ctx_before_turn = rwkv_context_;
     }
 
+    const bool use_native_audio =
+        (!native_audio_embeds_f16.empty() && native_audio_tokens > 0);
     std::string user_part;
-    if (pre_assistant_cont) {
+    std::string user_display_part;
+    if (use_native_audio) {
+      // Exact match with Stage 2 Native Spoken QA format:
+      //   "System: ...\n\nUser: <audio_embeds [4+T_out, 2560]>\n\nAssistant:"
+      if (pre_assistant_cont) {
+        user_part = "\n";
+      } else {
+        bool has_prior = interrupted_prev || has_system_prefilled_ || turn->turn_id > 1;
+        if (!has_prior) {
+          user_part = "User: ";
+        } else if (ctx_before_turn.size() >= 2 &&
+                   ctx_before_turn.compare(ctx_before_turn.size() - 2, 2, "\n\n") == 0) {
+          user_part = "User: ";
+        } else if (!ctx_before_turn.empty() && ctx_before_turn.back() == '\n') {
+          user_part = "\nUser: ";
+        } else {
+          user_part = "\n\nUser: ";
+        }
+      }
+      user_display_part =
+          user_part + "[NativeAudio: " + std::to_string(native_audio_tokens) + " tok" +
+          (prompt_user_text.empty() ? "]" : (" | " + prompt_user_text + "]"));
+    } else if (pre_assistant_cont) {
       user_part = format_user_continuation(prompt_user_text);
+      user_display_part = user_part;
     } else if (interrupted_prev) {
       user_part = format_user_only(prompt_user_text, true, ctx_before_turn);
+      user_display_part = user_part;
     } else {
       user_part = format_user_only(
           prompt_user_text, has_system_prefilled_ || turn->turn_id > 1, ctx_before_turn);
+      user_display_part = user_part;
     }
 
-    const std::string ctx_after_user = ctx_before_turn + user_part;
+    const std::string ctx_after_user = ctx_before_turn + user_display_part;
     const std::string ctx_after_open = ctx_after_user + kAssistantOpenPrefix;
     int open_elapsed = 0;
     run_gpu([&]() {
       engine_.decay_sampler(*state_, 0.65f, prev_open_toks, 0.9f);
       auto user_ids = engine_.encode(user_part);
-      engine_.forward_prefill(*state_, user_ids, cfg_.rwkv.prefill_chunk_size);
+      if (!user_ids.empty()) {
+        engine_.forward_prefill(*state_, user_ids, cfg_.rwkv.prefill_chunk_size);
+      }
+      if (use_native_audio) {
+        engine_.forward_embeds_f16(
+            *state_, native_audio_embeds_f16.data(), native_audio_tokens, true);
+      }
       ring_.capture(*state_, turn->turn_id, engine_.get_elapsed(*state_), "", true, true, ctx_after_user);
       auto open_ids = engine_.encode(kAssistantOpenPrefix);
       engine_.forward_prefill(*state_, open_ids, cfg_.rwkv.prefill_chunk_size);

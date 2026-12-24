@@ -79,7 +79,21 @@ duplex:
 
 随后通过 Python 端启动：`./scripts/run_server.sh --config configs/phase2_l2.yaml`（Windows 使用 `.\scripts\run_server.ps1 -Config configs/phase2_l2.yaml`）。
 
-### 模式四：`Phase 1` 工程基座（无需 Phase 2 插件包，C++20 / Python 均支持）
+### 模式四：`Native Audio-In`（零-ASR 连续音频向量直喂主模型，C++20 支持）
+
+主对话状态直接接收 `NativeAudioAdapter` 输出的连续声学向量（跳过 CTC 文本输入），同时复用 44 MB `L2-Plugin` 实时控场与 `< 1 ms` 回滚：
+
+```bash
+# 放置原生音频权重（rwkv7-g1n-2.9b-native-audio-w8a16.rwkvq 与 native_audio_adapter.npz）
+# 到 checkpoints/g1n-2.9b-native-audio/，直接启动：
+./rwkv-duplex --config configs/phase2_native_audio.yaml
+# 或显式覆盖适配器路径：
+./rwkv-duplex --config configs/phase2_native_audio.yaml --native-adapter /path/to/native_audio_adapter.npz
+```
+
+> 完整训练流程、零-PyTorch 合并量化与 `c3_native_audio_test` 端到端验证见 **[docs/NATIVE_AUDIO_HANDOVER.md](NATIVE_AUDIO_HANDOVER.md)**。
+
+### 模式五：`Phase 1` 工程基座（无需 Phase 2 插件包，C++20 / Python 均支持）
 
 适配任意官方 RWKV-7 1.5B / 2.9B 模型：
 
@@ -139,6 +153,7 @@ server:
   - `--model <path>`：覆盖 RWKV-7 权重路径（`.rwkvq` / `.pth`）
   - `--vocab <path>`：覆盖词表路径
   - `--bundle-dir <dir>`：覆盖 Phase 2 插件 / `local_bundle` 目录
+  - `--native-adapter <path>`：指定 `native_audio_adapter.npz` 开启零-ASR 原生音频输入模式
   - `--host <ip>` / `--port <port>`：覆盖监听地址与端口（默认 `127.0.0.1:8765`）
   - `--tts <backend>`：覆盖 TTS 后端（`edge` / `matcha` / `kokoro` / `auto` / `mock`）
   - `--tts-sid <id>` / `--tts-speed <float>`：覆盖本地离线 TTS 说话人 ID 与语速
@@ -147,7 +162,7 @@ server:
   - `--download-tts <name>`：零 Python 断点续传拉取本地离线 TTS 模型（`matcha` / `kokoro` / `all`）
   - `--hf-endpoint <url>`：指定 HuggingFace 镜像（如 `https://hf-mirror.com`）
 - **支持的环境变量**：
-  - `RWKV_MODEL_PATH`、`RWKV_VOCAB_PATH`、`RWKV_PHASE2_BUNDLE_DIR`、`RWKV_TUNE_CACHE`、`RWKV_TUNE_CACHE_DIR`、`RWKV_BRIDGE_LIB`（Python 桥接用）、`HF_ENDPOINT`、`HTTPS_PROXY`
+  - `RWKV_MODEL_PATH`、`RWKV_VOCAB_PATH`、`RWKV_PHASE2_BUNDLE_DIR`、`RWKV_NATIVE_ADAPTER_PATH`、`RWKV_TUNE_CACHE`、`RWKV_TUNE_CACHE_DIR`、`RWKV_BRIDGE_LIB`（Python 桥接用）、`HF_ENDPOINT`、`HTTPS_PROXY`
 
 ---
 

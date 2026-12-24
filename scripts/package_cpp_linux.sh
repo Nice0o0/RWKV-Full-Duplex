@@ -48,7 +48,7 @@ fi
 
 cp -r "${REPO_ROOT}/web" "${OUT_DIR}/web"
 cp "${REPO_ROOT}/assets/rwkv_vocab_v20230424.txt" "${OUT_DIR}/assets/"
-for cfg in phase2_plugin.yaml phase2_l2.yaml default.yaml local.example.yaml; do
+for cfg in phase2_plugin.yaml phase2_native_audio.yaml phase2_l2.yaml default.yaml local.example.yaml; do
   [[ -f "${REPO_ROOT}/configs/${cfg}" ]] && cp "${REPO_ROOT}/configs/${cfg}" "${OUT_DIR}/configs/"
 done
 [[ -f "${REPO_ROOT}/LICENSE" ]] && cp "${REPO_ROOT}/LICENSE" "${OUT_DIR}/"

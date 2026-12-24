@@ -47,7 +47,8 @@ DuplexHttpServer::DuplexHttpServer(const AppConfig& config, std::unique_ptr<Rwkv
     if (phase2_assets_.available) {
       std::cout << "[server] Phase 2 L2 bundle ready: "
                 << phase2_assets_.encoder_onnx.parent_path().string()
-                << " (plugin_head=" << (phase2_assets_.ctrl_head ? "yes" : "no")
+                << " (native_audio_in=" << (std::filesystem::exists(phase2_assets_.native_adapter_npz) ? "yes" : "no")
+                << ", plugin_head=" << (phase2_assets_.ctrl_head ? "yes" : "no")
                 << ", state_tuning=" << (std::filesystem::exists(phase2_assets_.ctrl_init_state_pth) ? "yes" : "no")
                 << ")\n";
     } else {

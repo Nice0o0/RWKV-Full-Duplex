@@ -61,6 +61,36 @@ bool text_has_cjk(const std::string& s) {
   return false;
 }
 
+std::string normalize_local_tts_text(const std::string& raw, bool is_zh) {
+  std::string out = raw;
+  auto replace_all = [&](const std::string& from, const std::string& to) {
+    size_t pos = 0;
+    while ((pos = out.find(from, pos)) != std::string::npos) {
+      out.replace(pos, from.size(), to);
+      pos += to.size();
+    }
+  };
+  if (is_zh) {
+    replace_all("℃", "摄氏度");
+    replace_all("°C", "摄氏度");
+    replace_all("°c", "摄氏度");
+    replace_all("℉", "华氏度");
+    replace_all("°F", "华氏度");
+    replace_all("×", "乘以");
+    replace_all("÷", "除以");
+    replace_all("=", "等于");
+    replace_all("+", "加");
+  } else {
+    replace_all("℃", " degrees Celsius");
+    replace_all("°C", " degrees Celsius");
+    replace_all("℉", " degrees Fahrenheit");
+    replace_all("×", " times ");
+    replace_all("÷", " divided by ");
+    replace_all("=", " equals ");
+  }
+  return out;
+}
+
 std::string path_utf8(const std::filesystem::path& p) {
   auto u8 = p.u8string();
   return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
@@ -464,14 +494,17 @@ bool SherpaLocalTtsBackend::synthesize_stream(
 #else
   if (text.empty() || cancel_flag.load() || !engine_ || !engine_->handle) return false;
 
+  const bool has_cjk = text_has_cjk(text);
+  const std::string lang = to_lower_ascii(preferred_lang);
+  const bool want_en = (!has_cjk && (lang.empty() || lang == "en"));
+  const std::string spoken_text = normalize_local_tts_text(text, !want_en);
+  if (spoken_text.empty()) return false;
+
   int32_t sid = 0;
   if (speaker_id_ >= 0) {
     sid = std::clamp(speaker_id_, 0, engine_->num_speakers - 1);
   } else if (kind_ == SherpaTtsKind::Kokoro) {
     // kokoro-multi-lang-v1_1: 0=af_maple (EN female), 3=zf_001 (ZH female)
-    const bool has_cjk = text_has_cjk(text);
-    const std::string lang = to_lower_ascii(preferred_lang);
-    const bool want_en = (!has_cjk && (lang.empty() || lang == "en"));
     sid = want_en ? 0 : std::min(3, engine_->num_speakers - 1);
   }
 
@@ -491,7 +524,7 @@ bool SherpaLocalTtsBackend::synthesize_stream(
   if (cancel_flag.load()) return true;
 
   const SherpaOnnxGeneratedAudio* audio = SherpaOnnxOfflineTtsGenerateWithConfig(
-      engine_->handle, text.c_str(), &gen_cfg, &sherpa_progress_callback, &cb_ctx);
+      engine_->handle, spoken_text.c_str(), &gen_cfg, &sherpa_progress_callback, &cb_ctx);
 
   bool ok = cb_ctx.emitted_any;
   if (audio) {

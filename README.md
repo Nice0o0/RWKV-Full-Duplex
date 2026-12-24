@@ -21,6 +21,7 @@
 - **纯 C++20 零 Python 引擎 & 多后端可切换 TTS**：静态链接未修改的上游 `RWKV-Infer4CUDA`（0 行改动），便携包内置 CUDA / cuBLAS / ONNX Runtime / `sherpa-onnx` / WebRTC 动态库；基于 `libdatachannel` + `libopus` 保留浏览器原生回声消除，同时内置**平滑流式 Edge-TTS**（按需预热首声 **238 – 343 ms**，自动路由中/英/粤/日/韩音色）与纯 Apache-2.0 **本地离线神经网络 TTS**（**Matcha-icefall-zh-en** 41–113 ms 极速 CPU 合成、**Kokoro-v1.1-zh** 103 音色），支持在 Web UI 顶栏通话前及通话中一键无感热切换。
 - **44 MB 热插拔 L2 控制插件（`[L2-Plugin]`）**：100% 冻结官方 RWKV-7 2.9B 底座，仅通过 `34 MB` 富上下文投影器 + `10 MB` RWKV-7 State Tuning 初始状态（消融 `+12.9%`）+ `15 KB` 独立控制头（跳过 65536 词表 `lm_head`，单切片 GPU 仅 **8.8 – 9.1 ms**）实现原生轮次/抢话控制，支持跨官方底座零样本热插拔（`G1n` → `G1m` 零掉点）。
 - **SenseVoice 四头富感知与抗误打断护盾**：单次 CPU INT8 前向零额外显存同步提取 `[lang, emotion, event, itn]`，自动过滤咳嗽/喷嚏/叹气/BGM/掌声误打断，将非中性情绪无感注入 RWKV-7 状态引导共情回复，并配合 240 ms 全状态 Pre-roll 与跨轮衰减重复惩罚保障对话稳定。
+- **实验性原生音频输入模态（`[NativeAudio + L2-Plugin]`，Zero-ASR）**：提供 `13.65M` 参数（`52 MB`）纯 C++20 Eigen3 `NativeAudioAdapter`（CPU 仅 `14–18 ms`，与 PyTorch 数值对齐 `cos = 1.000000`），支持将 SenseVoice 4-Prompt 连续声学表征（8.33 Hz）直接注入 RWKV-7 2.9B `inputs_embeds`（主对话零 ASR 文本输入，并与 44 MB L2-Plugin 控场及 `< 1 ms` 回滚协同；生产通用对话仍首选无智力损失的默认 `L2-Plugin`）。
 - **Zero-VRAM State Ring Buffer 毫秒回滚与调试台**：在 `cudaHostAlloc` 页锁定内存维护 64 槽位完整状态快照（Capture **0.81 ms** / Restore **0.84–1.05 ms**，逐比特无损），抢话时精准回滚至用户听达最后一字；Web 控制台提供播放进度 1:1 同步的三态字幕与实时 **`RWKV 原始上下文` 查看器**。
 
 ### L2-Plugin 与 L2-Hybrid 架构对照图
@@ -66,7 +67,24 @@ flowchart LR
 | **音频投影输入** | `6×512` 声学帧 + **`[emo_vec, event_vec]` 1024d** 残差融合 | 仅 `6×512` 声学帧 |
 | **跨版本热插拔 / 依赖** | **支持跨官方底座零掉点**（需自备官方 2.9B + 44 MB 插件） | 绑定底座，HF 直接提供 **3.06 GB 整模型**（支持切 `L2-Pure`） |
 
-> 完整设计推导与消融细节见 **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**。
+#### Native Audio-In + L2-Plugin 架构（零-ASR 连续音频向量直喂主对话）
+
+```mermaid
+flowchart LR
+    Mic["浏览器 WebRTC<br/>麦克风<br/>(AEC 16kHz)"] --> VAD["Silero VAD +<br/>近场门控 +<br/>PID Gate"]
+    VAD -->|"360ms 滑动窗"| CtrlSV["SenseVoiceSmall<br/>+ Rich Projector<br/>(34MB)"]
+    CtrlSV -->|"3步 hidden -> 15KB<br/>ctrl_head (9ms)"| Ctrl["L2-Plugin<br/>控场状态<br/>(_l2_ctrl_state)"]
+    VAD -->|"EOT / 打断整句"| UtSV["SenseVoiceSmall<br/>4-Prompt 编码<br/>[4+T, 512]"]
+    UtSV -->|"连续声学向量"| Adp["NativeAudioAdapter<br/>(52MB Eigen3, ~15ms)<br/>-> [4+ceil(T/2), 2560]"]
+    UtSV -.->|"零额外耗时复用<br/>仅作 UI 字幕与护盾"| Ctc["25MB CTC 字幕<br/>(不喂给 RWKV)"]
+    Ctrl --> Orch["DuplexOrchestrator<br/>全双工编排器"]
+    Adp -->|"forward_embeds_f16<br/>(零 ASR 直喂)"| Chat["RWKV-7 2.9B<br/>Native-Audio W8A16<br/>+ StateRingBuffer"]
+    Orch <--> Chat
+    Chat --> TTS["Edge-TTS / Matcha /<br/>Kokoro (本地离线)<br/>-> WebRTC 48kHz"]
+    Ctrl -.->|"实质抢话 -> 1ms 精准回滚"| Chat
+```
+
+> 完整设计推导与消融细节见 **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**；原生音频模态 360h 特征管线、多阶段训练超参与实测详情见 **[docs/NATIVE_AUDIO_HANDOVER.md](docs/NATIVE_AUDIO_HANDOVER.md)**。
 
 ---
 
@@ -118,6 +136,7 @@ docker compose up --build
 | 模式 | 配置文件 | 运行时支持 | 所需权重 | 适用场景 |
 | :--- | :--- | :---: | :--- | :--- |
 | **L2-Plugin（默认）** | `configs/phase2_plugin.yaml` | C++20 / Python | 任意官方 2.9B + `plugin_v1/` (44 MB) + `SenseVoice` | **首选生产模式**：零智力损失、跨版本热插拔、富感知护盾 |
+| **Native Audio-In（Zero-ASR）** | `configs/phase2_native_audio.yaml` | C++20 | Native-Audio 2.9B W8A16 + `native_audio_adapter.npz` (52 MB) + `plugin_v1/` | **原生音频直喂模式**：主模型零 ASR 文本输入、中英文语音直懂、协同 44 MB 控场 |
 | **L2-Hybrid** | `configs/phase2_l2.yaml` | C++20 / Python | HF `rwkv7-g1n-2.9b-l2-w8a16.rwkvq` (3.06 GB) + `local_bundle/` | 无需自备官方底座，直接用 HF 合并整权重 |
 | **L2-Pure** | `configs/phase2_l2.yaml` (`pure_l2`) | Python | 同 `L2-Hybrid` | 无 ASR 端到端纯音频研究验证 |
 | **Phase 1 工程基座** | `configs/default.yaml` | C++20 / Python | 任意官方 RWKV-7 1.5B / 2.9B | 无需 Phase 2 插件的轻量基线部署 |
@@ -159,7 +178,7 @@ docker compose up --build
 RWKV-Full-Duplex/
 ├── cpp/                     # 纯 C++20 零 Python 跨平台全双工服务器 (rwkv-duplex)
 ├── web/                     # 浏览器 WebRTC 实时通话界面、三态字幕与 RWKV 原始上下文查看器
-├── configs/                 # phase2_plugin.yaml (默认) / phase2_l2.yaml / default.yaml / local.example.yaml
+├── configs/                 # phase2_plugin.yaml (默认) / phase2_native_audio.yaml / phase2_l2.yaml / default.yaml
 ├── assets/                  # 内置 RWKV World 词表 (rwkv_vocab_v20230424.txt)
 ├── scripts/                 # Windows/Linux 打包脚本、Colab 训练脚本、评测基准与配置工具
 ├── native/                  # Python 开发版使用的 C++/CUDA C ABI 桥接库
@@ -177,5 +196,6 @@ RWKV-Full-Duplex/
 - **部署、权重与 YAML 配置手册**（HF 权重全览 / 四种模式启用 / YAML 覆盖 / 源码编译 / Python 开发版）：**[docs/DEPLOYMENT_GUIDE.md](docs/DEPLOYMENT_GUIDE.md)**
 - **系统架构与 L2 实现原理**（L2-Plugin vs L2-Hybrid 详解 / State Ring Buffer / 四头富感知 / C++20 引擎）：**[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**
 - **Phase 2 云端训练与量化手册**（Colab L4 单阶段插件训练 / 三阶段 LoRA 微调 / 量化部署）：**[docs/PHASE2_L2_GUIDE.md](docs/PHASE2_L2_GUIDE.md)**
+- **原生音频模态（Zero-ASR）训练与交接手册**（360h 数据集 / `NativeAudioAdapter` / 两阶段 + 多轮上下文微调 / C++20 对齐验证）：**[docs/NATIVE_AUDIO_HANDOVER.md](docs/NATIVE_AUDIO_HANDOVER.md)**
 - **底层推理引擎与权重仓库**：**[RWKV-Infer4CUDA](https://github.com/Nice0o0/RWKV-Infer4CUDA)** · **[HuggingFace 权重](https://huggingface.co/Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex)**
 - **开源协议**：本项目基于 **[Apache License 2.0](LICENSE)** 协议开源。

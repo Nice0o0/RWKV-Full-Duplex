@@ -199,6 +199,9 @@ AppConfig AppConfig::load(const std::filesystem::path& yaml_path, bool load_loca
     read_str_env(n, "phase2_bundle_dir", cfg.duplex.phase2_bundle_dir);
     const std::string env_b = get_env("RWKV_PHASE2_BUNDLE_DIR");
     if (!env_b.empty()) cfg.duplex.phase2_bundle_dir = env_b;
+    read_str_env(n, "phase2_native_adapter_path", cfg.duplex.phase2_native_adapter_path);
+    const std::string env_na = get_env("RWKV_NATIVE_ADAPTER_PATH");
+    if (!env_na.empty()) cfg.duplex.phase2_native_adapter_path = env_na;
     read_str_env(n, "phase2_mode", cfg.duplex.phase2_mode);
     read_str_env(n, "phase2_asr_language", cfg.duplex.phase2_asr_language);
     read_opt(n, "phase2_use_rich_tags", cfg.duplex.phase2_use_rich_tags);

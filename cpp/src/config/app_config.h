@@ -34,6 +34,7 @@ struct DuplexConfig {
   int ring_buffer_capacity = 64;
   int snapshot_interval_chars = 4;
   std::string phase2_bundle_dir = "checkpoints/g1n-2.9b-l2-plugin/local_bundle";
+  std::string phase2_native_adapter_path;  // Optional native_audio_adapter.npz for zero-ASR native audio-in
   std::string phase2_mode = "hybrid";
   std::string phase2_asr_language = "auto";
   bool phase2_use_rich_tags = true;

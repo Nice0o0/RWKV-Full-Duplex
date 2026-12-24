@@ -74,6 +74,7 @@ struct SharedPhase2Assets {
   std::filesystem::path frontend_npz;
   std::filesystem::path projector_npz;
   std::filesystem::path ctc_npz;
+  std::filesystem::path native_adapter_npz;
   std::filesystem::path ctrl_head_npz;
   std::filesystem::path ctrl_init_state_pth;
   std::shared_ptr<ControlHead> ctrl_head;

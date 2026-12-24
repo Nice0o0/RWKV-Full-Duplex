@@ -4,7 +4,9 @@
 #include "server/http_server.h"
 
 #include <csignal>
+#include <exception>
 #include <filesystem>
+#include <iomanip>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -26,8 +28,30 @@ void signal_handler(int /*sig*/) {
   }
 }
 
+#ifdef _WIN32
+LONG WINAPI unhandled_exception_logger(EXCEPTION_POINTERS* ep) {
+  const DWORD code = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionCode : 0;
+  void* addr = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionAddress : nullptr;
+  char mod_path[MAX_PATH] = "unknown";
+  uintptr_t rva = 0;
+  HMODULE hmod = nullptr;
+  if (addr && GetModuleHandleExA(
+                  GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                  reinterpret_cast<LPCSTR>(addr), &hmod) &&
+      hmod) {
+    GetModuleFileNameA(hmod, mod_path, MAX_PATH);
+    rva = reinterpret_cast<uintptr_t>(addr) - reinterpret_cast<uintptr_t>(hmod);
+  }
+  std::cerr << "\n[CRASH] Unhandled SEH exception 0x" << std::hex << code
+            << " at " << addr << " (module=" << mod_path << " + 0x" << rva
+            << ", tid=" << std::dec << GetCurrentThreadId() << ")\n"
+            << std::flush;
+  return EXCEPTION_EXECUTE_HANDLER;
+}
+#endif
+
 #ifndef RWKV_DUPLEX_VERSION
-#define RWKV_DUPLEX_VERSION "0.3.0"
+#define RWKV_DUPLEX_VERSION "0.4.0"
 #endif
 
 void print_usage(const char* prog) {
@@ -41,6 +65,7 @@ void print_usage(const char* prog) {
       << "  --model <path>        Path to official RWKV-7 model (.rwkvq or .pth)\n"
       << "  --vocab <path>        Path to rwkv_vocab_v20230424.txt\n"
       << "  --bundle-dir <dir>    Path to Phase 2 L2 local_bundle directory\n"
+      << "  --native-adapter <p>  Path to native_audio_adapter.npz (enables Zero-ASR Native Audio-In)\n"
       << "  --host <ip>           Bind host (default: 127.0.0.1)\n"
       << "  --port <port>         Bind port (default: 8765)\n"
       << "  --mock                Run with MockRWKVEngine (no GPU or weights required)\n"
@@ -60,12 +85,18 @@ int main(int argc, char** argv) {
 #ifdef _WIN32
   SetConsoleOutputCP(CP_UTF8);
   SetConsoleCP(CP_UTF8);
+  SetUnhandledExceptionFilter(unhandled_exception_logger);
 #endif
+  std::set_terminate([]() {
+    std::cerr << "\n[CRASH] std::terminate() invoked!\n" << std::flush;
+    std::abort();
+  });
 
   std::string config_arg;
   std::string model_arg;
   std::string vocab_arg;
   std::string bundle_arg;
+  std::string native_adapter_arg;
   std::string host_arg;
   int port_arg = -1;
   bool mock_mode = false;
@@ -99,6 +130,8 @@ int main(int argc, char** argv) {
       vocab_arg = next_val("--vocab");
     } else if (a == "--bundle-dir") {
       bundle_arg = next_val("--bundle-dir");
+    } else if (a == "--native-adapter") {
+      native_adapter_arg = next_val("--native-adapter");
     } else if (a == "--host") {
       host_arg = next_val("--host");
     } else if (a == "--port") {
@@ -156,6 +189,9 @@ int main(int argc, char** argv) {
     }
     if (!bundle_arg.empty()) {
       cfg.duplex.phase2_bundle_dir = bundle_arg;
+    }
+    if (!native_adapter_arg.empty()) {
+      cfg.duplex.phase2_native_adapter_path = native_adapter_arg;
     }
     if (!host_arg.empty()) {
       cfg.server.host = host_arg;

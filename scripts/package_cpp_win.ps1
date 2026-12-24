@@ -162,7 +162,7 @@ Copy-Item (Join-Path $RepoRoot "web") (Join-Path $OutDir "web") -Recurse -Force
 New-Item -ItemType Directory -Force -Path (Join-Path $OutDir "assets") | Out-Null
 Copy-Item (Join-Path $RepoRoot "assets\rwkv_vocab_v20230424.txt") (Join-Path $OutDir "assets") -Force
 New-Item -ItemType Directory -Force -Path (Join-Path $OutDir "configs") | Out-Null
-foreach ($cfg in @("phase2_plugin.yaml", "phase2_l2.yaml", "default.yaml", "local.example.yaml")) {
+foreach ($cfg in @("phase2_plugin.yaml", "phase2_native_audio.yaml", "phase2_l2.yaml", "default.yaml", "local.example.yaml")) {
   $src = Join-Path $RepoRoot "configs\$cfg"
   if (Test-Path $src) { Copy-Item $src (Join-Path $OutDir "configs") -Force }
 }

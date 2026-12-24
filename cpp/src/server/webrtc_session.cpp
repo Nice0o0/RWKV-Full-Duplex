@@ -241,6 +241,14 @@ SharedPhase2Assets SharedPhase2Assets::discover(const AppConfig& cfg) {
   assets.frontend_npz = bundle_dir / "sensevoice_frontend.npz";
   assets.projector_npz = bundle_dir / "audio_projector.npz";
   assets.ctc_npz = bundle_dir / "sensevoice_ctc.npz";
+  if (!cfg.duplex.phase2_native_adapter_path.empty()) {
+    assets.native_adapter_npz = AppConfig::resolve_path(cfg.duplex.phase2_native_adapter_path, cfg.root_dir);
+  } else {
+    auto auto_na = bundle_dir / "native_audio_adapter.npz";
+    if (std::filesystem::exists(auto_na)) {
+      assets.native_adapter_npz = auto_na;
+    }
+  }
   assets.ctrl_head_npz = bundle_dir / "ctrl_head.npz";
   assets.ctrl_init_state_pth = bundle_dir / "ctrl_init_state.pth";
 
@@ -284,13 +292,18 @@ WebRtcSession::WebRtcSession(
         phase2_assets.encoder_onnx,
         phase2_assets.frontend_npz,
         phase2_assets.projector_npz,
-        std::filesystem::exists(phase2_assets.ctc_npz) ? phase2_assets.ctc_npz : std::filesystem::path{});
+        std::filesystem::exists(phase2_assets.ctc_npz) ? phase2_assets.ctc_npz : std::filesystem::path{},
+        4,
+        4,
+        std::filesystem::exists(phase2_assets.native_adapter_npz) ? phase2_assets.native_adapter_npz
+                                                                  : std::filesystem::path{});
     head = phase2_assets.ctrl_head;
     if (std::filesystem::exists(phase2_assets.ctrl_init_state_pth)) {
       init_state = phase2_assets.ctrl_init_state_pth;
     }
     std::cout << "[" << session_id_ << "] Loaded Phase 2 L2 frontend (ctc="
               << (fe->has_ctc_asr() ? "yes" : "no")
+              << ", native_audio_in=" << (fe->has_native_audio_adapter() ? "yes" : "no")
               << ", plugin_head=" << (head && head->loaded() ? "yes" : "no")
               << ", state_tuning=" << (!init_state.empty() ? "yes" : "no") << ")\n";
   }
@@ -577,7 +590,13 @@ void WebRtcSession::inbound_audio_loop() {
     auto pcm_16k = resampler.process(decode_buf.data(), static_cast<size_t>(decoded));
     pcm_16k_fifo.insert(pcm_16k_fifo.end(), pcm_16k.begin(), pcm_16k.end());
     while (pcm_16k_fifo.size() >= kChunk16k && !closed_.load()) {
-      orchestrator_->process_audio_frame(pcm_16k_fifo.data(), kChunk16k, 16000);
+      try {
+        orchestrator_->process_audio_frame(pcm_16k_fifo.data(), kChunk16k, 16000);
+      } catch (const std::exception& exc) {
+        std::cerr << "[" << session_id_ << "] inbound audio error: " << exc.what() << "\n";
+      } catch (...) {
+        std::cerr << "[" << session_id_ << "] inbound audio unknown error\n";
+      }
       pcm_16k_fifo.erase(pcm_16k_fifo.begin(), pcm_16k_fifo.begin() + static_cast<std::ptrdiff_t>(kChunk16k));
     }
   }

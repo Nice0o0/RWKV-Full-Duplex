@@ -6,7 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
 
-set(_RWKV_DUPLEX_VERSION "0.3.0")
+set(_RWKV_DUPLEX_VERSION "0.4.0")
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../VERSION")
   file(READ "${CMAKE_CURRENT_SOURCE_DIR}/../VERSION" _RWKV_DUPLEX_VERSION)
   string(STRIP "${_RWKV_DUPLEX_VERSION}" _RWKV_DUPLEX_VERSION)
@@ -274,3 +274,8 @@ rwkv_stage_runtime_libs(c1_parity_test)
 add_executable(c2_orchestrator_test tests/c2_orchestrator_test.cpp)
 target_link_libraries(c2_orchestrator_test PRIVATE rwkv_duplex_core)
 rwkv_stage_runtime_libs(c2_orchestrator_test)
+
+# Milestone C3 verification executable: Native Audio-In Eigen3 Adapter Parity + Local RTX GPU Zero-ASR E2E!
+add_executable(c3_native_audio_test tests/c3_native_audio_test.cpp)
+target_link_libraries(c3_native_audio_test PRIVATE rwkv_duplex_core)
+rwkv_stage_runtime_libs(c3_native_audio_test)
