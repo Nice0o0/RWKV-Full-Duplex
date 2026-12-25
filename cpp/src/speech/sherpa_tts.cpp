@@ -21,6 +21,10 @@
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 namespace rwkv_duplex {
 
 namespace {
@@ -61,6 +65,28 @@ bool text_has_cjk(const std::string& s) {
   return false;
 }
 
+bool has_speakable_tts_chars(const std::string& s) {
+  const auto* p = reinterpret_cast<const unsigned char*>(s.data());
+  const size_t n = s.size();
+  for (size_t i = 0; i < n;) {
+    if ((p[i] & 0x80) == 0) {
+      if (std::isalnum(p[i])) return true;
+      i += 1;
+    } else if ((p[i] & 0xE0) == 0xC0 && i + 1 < n) {
+      i += 2;
+    } else if ((p[i] & 0xF0) == 0xE0 && i + 2 < n) {
+      uint32_t cp = ((p[i] & 0x0F) << 12) | ((p[i + 1] & 0x3F) << 6) | (p[i + 2] & 0x3F);
+      if ((cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3400 && cp <= 0x4DBF)) return true;
+      i += 3;
+    } else if ((p[i] & 0xF8) == 0xF0 && i + 3 < n) {
+      i += 4;
+    } else {
+      i += 1;
+    }
+  }
+  return false;
+}
+
 std::string normalize_local_tts_text(const std::string& raw, bool is_zh) {
   std::string out = raw;
   auto replace_all = [&](const std::string& from, const std::string& to) {
@@ -70,6 +96,33 @@ std::string normalize_local_tts_text(const std::string& raw, bool is_zh) {
       pos += to.size();
     }
   };
+  auto replace_ci_word = [&](const std::string& word_lower, const std::string& to) {
+    std::string low = to_lower_ascii(out);
+    size_t pos = 0;
+    while ((pos = low.find(word_lower, pos)) != std::string::npos) {
+      const bool left_ok = (pos == 0 || !std::isalnum(static_cast<unsigned char>(low[pos - 1])));
+      const size_t end = pos + word_lower.size();
+      const bool right_ok = (end >= low.size() || !std::isalnum(static_cast<unsigned char>(low[end])));
+      if (left_ok && right_ok) {
+        out.replace(pos, word_lower.size(), to);
+        low.replace(pos, word_lower.size(), to);
+        pos += to.size();
+      } else {
+        pos += 1;
+      }
+    }
+  };
+
+  // Strip OOV quotes/markdown/brackets that sherpa-onnx Matcha skips and logs as OOV
+  for (const char* sym : {"“", "”", "‘", "’", "《", "》", "【", "】", "（", "）", "—", "–",
+                          "\"", "'", "`", "*", "#", "_", "<", ">", "[", "]", "{", "}", "(", ")"}) {
+    replace_all(sym, " ");
+  }
+
+  // Handle C++ before replacing '+' so "C++" reads cleanly instead of "C加加" confusion
+  replace_all("C++", is_zh ? " c 加加 " : " c plus plus ");
+  replace_all("c++", is_zh ? " c 加加 " : " c plus plus ");
+
   if (is_zh) {
     replace_all("℃", "摄氏度");
     replace_all("°C", "摄氏度");
@@ -80,15 +133,63 @@ std::string normalize_local_tts_text(const std::string& raw, bool is_zh) {
     replace_all("÷", "除以");
     replace_all("=", "等于");
     replace_all("+", "加");
+    replace_all("-", " ");
   } else {
-    replace_all("℃", " degrees Celsius");
-    replace_all("°C", " degrees Celsius");
-    replace_all("℉", " degrees Fahrenheit");
+    replace_all("℃", " degrees celsius");
+    replace_all("°C", " degrees celsius");
+    replace_all("℉", " degrees fahrenheit");
     replace_all("×", " times ");
     replace_all("÷", " divided by ");
     replace_all("=", " equals ");
+    replace_all("-", " ");
   }
-  return out;
+
+  // Expand common tech acronyms / compound names into lowercase lexicon-valid words/letters
+  replace_ci_word("github", " git hub ");
+  replace_ci_word("openai", " open a i ");
+  replace_ci_word("chatgpt", " chat g p t ");
+  replace_ci_word("deepseek", " deep seek ");
+  replace_ci_word("webrtc", " web r t c ");
+  replace_ci_word("rwkv", " r w k v ");
+  replace_ci_word("json", " j son ");
+  replace_ci_word("xml", " x m l ");
+  replace_ci_word("html", " h t m l ");
+  replace_ci_word("css", " c s s ");
+  replace_ci_word("sql", " s q l ");
+  replace_ci_word("api", " a p i ");
+  replace_ci_word("http", " h t t p ");
+  replace_ci_word("https", " h t t p s ");
+  replace_ci_word("url", " u r l ");
+  replace_ci_word("cpu", " c p u ");
+  replace_ci_word("gpu", " g p u ");
+  replace_ci_word("llm", " l l m ");
+  replace_ci_word("rnn", " r n n ");
+  replace_ci_word("asr", " a s r ");
+  replace_ci_word("tts", " t t s ");
+  replace_ci_word("vad", " v a d ");
+  replace_ci_word("onnx", " o n n x ");
+  replace_ci_word("ai", " a i ");
+
+  // Matcha's merged US-English lexicon is lowercase-only; lowercase ASCII so 'Python' -> 'python'
+  out = to_lower_ascii(std::move(out));
+
+  // Collapse repeated ASCII spaces cleanly
+  std::string collapsed;
+  collapsed.reserve(out.size());
+  bool prev_space = true;
+  for (char ch : out) {
+    if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+      if (!prev_space) {
+        collapsed.push_back(' ');
+        prev_space = true;
+      }
+    } else {
+      collapsed.push_back(ch);
+      prev_space = false;
+    }
+  }
+  while (!collapsed.empty() && collapsed.back() == ' ') collapsed.pop_back();
+  return collapsed;
 }
 
 std::string path_utf8(const std::filesystem::path& p) {
@@ -480,6 +581,32 @@ void SherpaLocalTtsBackend::warmup_async() {
 #endif
 }
 
+#ifdef RWKV_HAS_SHERPA_ONNX
+namespace {
+
+const SherpaOnnxGeneratedAudio* call_sherpa_tts_safe(
+    const SherpaOnnxOfflineTts* handle,
+    const char* text,
+    const SherpaOnnxGenerationConfig* gen_cfg,
+    SherpaOnnxGeneratedAudioProgressCallbackWithArg cb,
+    void* arg,
+    unsigned long* out_seh_code) {
+  if (out_seh_code) *out_seh_code = 0;
+#ifdef _WIN32
+  __try {
+    return SherpaOnnxOfflineTtsGenerateWithConfig(handle, text, gen_cfg, cb, arg);
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    if (out_seh_code) *out_seh_code = GetExceptionCode();
+    return nullptr;
+  }
+#else
+  return SherpaOnnxOfflineTtsGenerateWithConfig(handle, text, gen_cfg, cb, arg);
+#endif
+}
+
+}  // namespace
+#endif
+
 bool SherpaLocalTtsBackend::synthesize_stream(
     const std::string& text,
     const std::string& preferred_lang,
@@ -498,7 +625,7 @@ bool SherpaLocalTtsBackend::synthesize_stream(
   const std::string lang = to_lower_ascii(preferred_lang);
   const bool want_en = (!has_cjk && (lang.empty() || lang == "en"));
   const std::string spoken_text = normalize_local_tts_text(text, !want_en);
-  if (spoken_text.empty()) return false;
+  if (spoken_text.empty() || !has_speakable_tts_chars(spoken_text)) return true;
 
   int32_t sid = 0;
   if (speaker_id_ >= 0) {
@@ -523,8 +650,14 @@ bool SherpaLocalTtsBackend::synthesize_stream(
   std::lock_guard<std::mutex> lk(engine_->synth_mu);
   if (cancel_flag.load()) return true;
 
-  const SherpaOnnxGeneratedAudio* audio = SherpaOnnxOfflineTtsGenerateWithConfig(
-      engine_->handle, spoken_text.c_str(), &gen_cfg, &sherpa_progress_callback, &cb_ctx);
+  unsigned long seh_code = 0;
+  const SherpaOnnxGeneratedAudio* audio = call_sherpa_tts_safe(
+      engine_->handle, spoken_text.c_str(), &gen_cfg, &sherpa_progress_callback, &cb_ctx, &seh_code);
+  if (seh_code != 0) {
+    std::cerr << "[LocalTTS] Caught internal sherpa-onnx SEH 0x" << std::hex << seh_code << std::dec
+              << " on text='" << spoken_text << "' (skipped safely)\n";
+    return true;
+  }
 
   bool ok = cb_ctx.emitted_any;
   if (audio) {

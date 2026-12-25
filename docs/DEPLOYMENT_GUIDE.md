@@ -13,7 +13,8 @@
 | HF 路径 | 体积 | 包含内容与用途 | 适用模式 |
 | :--- | ---: | :--- | :--- |
 | `plugin_v1/` | **44.06 MB**（推理必需） | `audio_projector.npz`（34.04 MB，富上下文投影器）+ `ctrl_init_state.pth`（10.01 MB，State Tuning 初始状态）+ `ctrl_head.npz`（15.5 KB，3 路控制头）；另附研究用 `audio_projector.pt`（34.04 MB）与 `summary.json` | **`L2-Plugin`**（挂载任意官方原版 2.9B） |
-| `native_audio_v1/` | **52.10 MB** + **2.99 GiB** | `native_audio_adapter.npz`（52.10 MB，纯 C++20 Eigen3 零-ASR 声学适配器）+ `rwkv7-g1n-2.9b-native-audio-w8a16.rwkvq`（2.99 GiB，`40/60 WiSE-FT` 融合量化整模型） | **`Native Audio-In`**（实验性零-ASR 原生音频输入） |
+| `native_audio_v2/` | **52.10 MB** + **2.99 GiB** + **90.18 MB** | **推荐原生音频 v2.1.1**：`native_audio_adapter.npz`（52.10 MB，纯 C++20 Eigen3 零-ASR 适配器）+ `rwkv7-g1n-2.9b-native-audio-v2.1.1-w8a16.rwkvq`（2.99 GiB，在线冻结 G1n KL 自蒸馏量化整模型）+ `native_audio_lora_delta.npz`（90.18 MB 独立 LoRA 增量）+ `metrics.json` | **`Native Audio-In`**（推荐零-ASR 原生音频输入） |
+| `native_audio_v1/` | **52.10 MB** + **2.99 GiB** | 早期归档基线：`native_audio_adapter.npz`（52.10 MB）+ `rwkv7-g1n-2.9b-native-audio-w8a16.rwkvq`（2.99 GiB，`40/60 WiSE-FT` 融合量化整模型） | **`Native Audio-In`**（v1 归档兼容） |
 | `local_bundle/` | **271.8 MB** | `sensevoice_encoder.onnx`（214.48 MB，CPU INT8）+ `sensevoice_ctc.npz`（25.33 MB，四头 CTC）+ `sensevoice_frontend.npz`（6.3 KB）；另含 `audio_projector.npz`（32.03 MB，供 LoRA 合并版使用） | **`L2-Plugin`**（用 SenseVoice 三件套） / **`L2-Hybrid`** & **`L2-Pure`**（用全部 4 件） |
 | `rwkv7-g1n-2.9b-l2-w8a16.rwkvq` | **3.06 GB** | 三阶段 LoRA 合并后的完整 L2 2.9B W8A16 量化权重（开箱直跑，无需自备官方底座） | **`L2-Hybrid`** / **`L2-Pure`** |
 | `rwkv7_l2_duplex_merged.pth` | **5.62 GB** | 未量化 BF16 LoRA 合并版完整权重（支持自行重定量化或继续微调） | **`L2-Hybrid`** / **`L2-Pure`** / 二次微调 |
@@ -26,7 +27,7 @@
 | **官方 RWKV-7 权重**（`.rwkvq` 推荐，或 `.pth`） | `models/`（自动发现，优先 `.rwkvq`） | **`L2-Plugin` / `Phase 1` 必选** | 从 BlinkDL HuggingFace 下载 `.pth`，可用 `RWKV-Infer4CUDA` 的 `rwkv_quantize` 转为 W8A16 `.rwkvq` |
 | **RWKV World 词表** | `assets/rwkv_vocab_v20230424.txt` | **已内置** | 随仓库与 Release 便携包附带，无需手动配置 |
 | **Silero VAD ONNX**（2.2 MB） | `models/silero_vad.onnx` | 可选 | 运行 `rwkv-duplex --download-plugin` 时自动拉取；缺失时自动回退能量门限 RMS-VAD |
-| **本地离线 TTS 权重**（Matcha ~95 MB / Kokoro ~125 MB） | `models/matcha-icefall-zh-en/`、`models/kokoro-v1.1-zh/` | 可选 | 运行 `rwkv-duplex --download-tts matcha\|kokoro\|all` 一键拉取；默认使用云端 Edge-TTS，亦可在 Web UI 顶栏实时切换 |
+| **本地离线 TTS 权重**（Matcha ~95 MB / Kokoro ~125 MB） | `models/matcha-icefall-zh-en/`、`models/kokoro-v1.1-zh/` | 推荐（可选） | 运行 `rwkv-duplex --download-tts matcha\|kokoro\|all` 一键拉取；默认优先使用 Matcha，本地文件缺失时自动优雅回退云端 Edge-TTS，亦可在 Web UI 顶栏实时切换 |
 
 ---
 
@@ -85,15 +86,17 @@ duplex:
 主对话状态直接接收 `NativeAudioAdapter` 输出的连续声学向量（跳过 CTC 文本输入），同时复用 44 MB `L2-Plugin` 实时控场与 `< 1 ms` 回滚：
 
 ```bash
-# 1. 确保已通过 --download-plugin 拉取 SenseVoice ONNX 与 44 MB L2-Plugin
-# 2. 从 HuggingFace 仓库 native_audio_v1/ 下载 rwkv7-g1n-2.9b-native-audio-w8a16.rwkvq
+# 1. 确保已通过 --download-plugin 拉取 SenseVoice ONNX 与 44 MB L2-Plugin（推荐再执行 --download-tts matcha）
+# 2. 从 HuggingFace 仓库 native_audio_v2/ 下载 rwkv7-g1n-2.9b-native-audio-v2.1.1-w8a16.rwkvq
 #    与 native_audio_adapter.npz 到 checkpoints/g1n-2.9b-native-audio/，直接启动：
 ./rwkv-duplex --config configs/phase2_native_audio.yaml
-# 或显式覆盖适配器路径：
-./rwkv-duplex --config configs/phase2_native_audio.yaml --native-adapter /path/to/native_audio_adapter.npz
+# 或显式指定权重与适配器路径：
+./rwkv-duplex --config configs/phase2_native_audio.yaml \
+  --model /path/to/rwkv7-g1n-2.9b-native-audio-v2.1.1-w8a16.rwkvq \
+  --native-adapter /path/to/native_audio_adapter.npz
 ```
 
-> 完整训练流程、零-PyTorch 合并量化与 `c3_native_audio_test` 端到端验证见 **[docs/NATIVE_AUDIO_HANDOVER.md](NATIVE_AUDIO_HANDOVER.md)**。
+> v2.1.1 在线冻结 G1n KL 自蒸馏训练与评测记录见 **[docs/NATIVE_AUDIO_V2_PLAN.md](NATIVE_AUDIO_V2_PLAN.md)**；零-PyTorch 合并量化与 `c3_native_audio_test` 端到端验证见 **[docs/NATIVE_AUDIO_HANDOVER.md](NATIVE_AUDIO_HANDOVER.md)**。
 
 ### 模式五：`Phase 1` 工程基座（无需 Phase 2 插件包，C++20 / Python 均支持）
 
@@ -135,7 +138,7 @@ duplex:
     nearfield_rms_threshold: 0.018
     end_of_turn_silence_ms: 480
 speech:
-  tts_backend: "edge"               # edge | matcha | kokoro | auto | mock（Web UI 顶栏亦支持通话中热切换）
+  tts_backend: "matcha"             # matcha | kokoro | edge | auto | mock（缺失本地权重时自动回退 edge，Web UI 顶栏支持热切换）
   matcha_model_dir: "models/matcha-icefall-zh-en"
   kokoro_model_dir: "models/kokoro-v1.1-zh"
   local_tts_speaker_id: -1          # -1 自动（Kokoro: 3=中文女声 zf_001, 0=英文女声 af_maple; Matcha: 0）

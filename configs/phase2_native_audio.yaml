@@ -6,7 +6,7 @@
 rwkv:
   backend: "native"
   dll_path: "${RWKV_BRIDGE_LIB:-auto}"
-  model_path: "${RWKV_MODEL_PATH:-checkpoints/g1n-2.9b-native-audio/rwkv7-g1n-2.9b-native-audio-w8a16.rwkvq}"
+  model_path: "${RWKV_MODEL_PATH:-checkpoints/g1n-2.9b-native-audio/rwkv7-g1n-2.9b-native-audio-v2.1.1-w8a16.rwkvq}"
   vocab_path: "${RWKV_VOCAB_PATH:-assets/rwkv_vocab_v20230424.txt}"
   tune_cache: "${RWKV_TUNE_CACHE:-}"
   tune_cache_dir: "${RWKV_TUNE_CACHE_DIR:-cache/tune}"
@@ -67,7 +67,7 @@ speech:
   vad_backend: "auto"
   silero_onnx_path: "models/silero_vad.onnx"
   asr_backend: "auto"
-  tts_backend: "edge" # edge | matcha | kokoro | auto | mock (also switchable live in Web UI)
+  tts_backend: "matcha" # matcha | kokoro | edge | auto | mock (also switchable live in Web UI)
   kokoro_model_dir: "models/kokoro-v1.1-zh"
   matcha_model_dir: "models/matcha-icefall-zh-en"
   local_tts_speaker_id: -1

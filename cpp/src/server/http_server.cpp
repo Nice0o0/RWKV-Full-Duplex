@@ -58,7 +58,15 @@ DuplexHttpServer::DuplexHttpServer(const AppConfig& config, std::unique_ptr<Rwkv
   }
 
   // Validate & preload TTS backend once at startup (keeps local Kokoro/Matcha ONNX cached for 0ms session start)
-  tts_anchor_ = create_tts_backend(cfg_.speech, cfg_.root_dir);
+  try {
+    tts_anchor_ = create_tts_backend(cfg_.speech, cfg_.root_dir);
+  } catch (const std::exception& exc) {
+    std::cerr << "[server] Configured TTS '" << cfg_.speech.tts_backend
+              << "' unavailable at startup (" << exc.what()
+              << "); falling back to Edge-TTS.\n";
+    cfg_.speech.tts_backend = "edge";
+    tts_anchor_ = create_tts_backend(cfg_.speech, cfg_.root_dir);
+  }
   if (tts_anchor_) {
     active_tts_name_ = tts_anchor_->name();
     if (active_tts_name_.find("Matcha") != std::string::npos) {
@@ -128,9 +136,9 @@ bool DuplexHttpServer::run() {
     const bool has_kokoro = SherpaLocalTtsBackend::is_model_available(
         SherpaTtsKind::Kokoro, kokoro_dir, cfg_.root_dir);
     return nlohmann::json::array({
-        {{"id", "edge"}, {"label", "Edge-TTS (云端 · 音质佳)"}, {"available", true}},
         {{"id", "matcha"}, {"label", "Matcha-zh-en (本地 · 极速 ~50ms)"}, {"available", has_matcha}},
         {{"id", "kokoro"}, {"label", "Kokoro-v1.1-zh (本地 · 24kHz)"}, {"available", has_kokoro}},
+        {{"id", "edge"}, {"label", "Edge-TTS (云端 · 音质佳)"}, {"available", true}},
     });
   };
 

@@ -733,6 +733,7 @@ SenseVoiceFrontend::SenseVoiceFrontend(
 }
 
 void SenseVoiceFrontend::reset() {
+  std::lock_guard<std::mutex> lk(history_mutex_);
   history_.clear();
 }
 
@@ -769,15 +770,17 @@ std::vector<uint16_t> SenseVoiceFrontend::encode_timeslice_f16(
   if (copy_n > 0) {
     std::memcpy(slice.data(), pcm_16k, copy_n * sizeof(float));
   }
-  history_.push_back(std::move(slice));
-  while (static_cast<int>(history_.size()) > max_history_slices_) {
-    history_.pop_front();
-  }
-
   std::vector<float> window;
-  window.reserve(history_.size() * static_cast<size_t>(slice_samples_));
-  for (const auto& h : history_) {
-    window.insert(window.end(), h.begin(), h.end());
+  {
+    std::lock_guard<std::mutex> lk(history_mutex_);
+    history_.push_back(std::move(slice));
+    while (static_cast<int>(history_.size()) > max_history_slices_) {
+      history_.pop_front();
+    }
+    window.reserve(history_.size() * static_cast<size_t>(slice_samples_));
+    for (const auto& h : history_) {
+      window.insert(window.end(), h.begin(), h.end());
+    }
   }
 
   int t_lfr = 0, d_lfr = 0;

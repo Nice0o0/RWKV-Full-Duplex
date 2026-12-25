@@ -12,17 +12,17 @@
 系统采用 **纯 C++20 零 Python 独立引擎** 与 **44 MB 热插拔 L2 控制插件**，通过浏览器原生 WebRTC（AEC/NS/AGC）实现低延迟双工通话：支持边听边说、实时附和识别、非人声防误打断、情绪共情感知，以及基于 Pinned CPU RAM State Ring Buffer 的 **1 ms 级无损上下文回滚**；同时提供**实验性零-ASR 原生音频输入模态（`Native Audio-In`）**，可通过 `52 MB` `NativeAudioAdapter` 将连续声学向量直接喂入 RWKV-7 2.9B 进行端到端语音对话。
 
 > **开源权重仓库**：🤗 **[Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex](https://huggingface.co/Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex)**  
-> 包含 **`plugin_v1/`（44 MB 热插拔插件，挂接任意官方原版 RWKV-7 2.9B，零文本智力损失，默认推荐）**、**`native_audio_v1/`（实验性零-ASR 原生音频适配器 `52 MB` + 量化整模型 `2.99 GiB`）**、**`local_bundle/`（SenseVoice 零 PyTorch 前端）**，以及开箱即用的 L2 LoRA 合并版 W8A16（`3.06 GB`）、BF16（`5.62 GB`）与独立 LoRA（`90 MB`）。完整文件清单见 **[部署与权重手册](docs/DEPLOYMENT_GUIDE.md)**。
+> 包含 **`plugin_v1/`（44 MB 热插拔插件，挂接任意官方原版 RWKV-7 2.9B，零文本智力损失，默认推荐）**、**`native_audio_v2/`（推荐原生音频 v2.1.1：在线冻结 G1n KL 自蒸馏，`52 MB` 适配器 + `2.99 GiB` 量化整模型 + `90 MB` 独立 LoRA；旧版 `native_audio_v1/` 归档保留）**、**`local_bundle/`（SenseVoice 零 PyTorch 前端）**，以及开箱即用的 L2 LoRA 合并版 W8A16（`3.06 GB`）、BF16（`5.62 GB`）与独立 LoRA（`90 MB`）。完整文件清单见 **[部署与权重手册](docs/DEPLOYMENT_GUIDE.md)**。
 
 ---
 
 ## 核心架构与能力
 
-- **纯 C++20 零 Python 引擎 & 多后端可切换 TTS**：静态链接未修改的上游 `RWKV-Infer4CUDA`（0 行改动），便携包内置 CUDA / cuBLAS / ONNX Runtime / `sherpa-onnx` / WebRTC 动态库；基于 `libdatachannel` + `libopus` 保留浏览器原生回声消除，同时内置**平滑流式 Edge-TTS**（按需预热首声 **238 – 343 ms**，自动路由中/英/粤/日/韩音色）与纯 Apache-2.0 **本地离线神经网络 TTS**（**Matcha-icefall-zh-en** 41–113 ms 极速 CPU 合成、**Kokoro-v1.1-zh** 103 音色），支持在 Web UI 顶栏通话前及通话中一键无感热切换。
+- **纯 C++20 零 Python 引擎 & 多后端可切换 TTS**：静态链接未修改的上游 `RWKV-Infer4CUDA`（0 行改动），便携包内置 CUDA / cuBLAS / ONNX Runtime / `sherpa-onnx` / WebRTC 动态库；基于 `libdatachannel` + `libopus` 保留浏览器原生回声消除，默认优先使用纯 Apache-2.0 **本地离线神经网络 TTS**（**Matcha-icefall-zh-en** 41–113 ms 极速 CPU 合成，内置标点/英文缩写归一化与 Windows SEH 防护，未下载本地模型时自动优雅回退云端 **Edge-TTS**），同时支持 **Kokoro-v1.1-zh**（103 音色）与**平滑流式 Edge-TTS**（按需预热首声 **238 – 343 ms**，中/英/粤/日/韩路由），支持在 Web UI 顶栏通话前及通话中一键无感热切换。
 - **44 MB 热插拔 L2 控制插件（`[L2-Plugin]`）**：100% 冻结官方 RWKV-7 2.9B 底座，仅通过 `34 MB` 富上下文投影器 + `10 MB` RWKV-7 State Tuning 初始状态（消融 `+12.9%`）+ `15 KB` 独立控制头（跳过 65536 词表 `lm_head`，单切片 GPU 仅 **8.8 – 9.1 ms**）实现原生轮次/抢话控制，支持跨官方底座零样本热插拔（`G1n` → `G1m` 零掉点）。
-- **SenseVoice 四头富感知与抗误打断护盾**：单次 CPU INT8 前向零额外显存同步提取 `[lang, emotion, event, itn]`，自动过滤咳嗽/喷嚏/叹气/BGM/掌声误打断，将非中性情绪无感注入 RWKV-7 状态引导共情回复，并配合 240 ms 全状态 Pre-roll 与跨轮衰减重复惩罚保障对话稳定。
-- **实验性原生音频输入模态（`[NativeAudio + L2-Plugin]`，Zero-ASR）**：提供 `13.65M` 参数（`52 MB`）纯 C++20 Eigen3 `NativeAudioAdapter`（CPU 仅 `14–18 ms`，与 PyTorch 数值对齐 `cos = 1.000000`），支持将 SenseVoice 4-Prompt 连续声学表征（8.33 Hz）直接注入 RWKV-7 2.9B `inputs_embeds`（主对话零 ASR 文本输入，并与 44 MB L2-Plugin 控场及 `< 1 ms` 回滚协同；生产通用对话仍首选无智力损失的默认 `L2-Plugin`）。
-- **Zero-VRAM State Ring Buffer 毫秒回滚与调试台**：在 `cudaHostAlloc` 页锁定内存维护 64 槽位完整状态快照（Capture **0.81 ms** / Restore **0.84–1.05 ms**，逐比特无损），抢话时精准回滚至用户听达最后一字；Web 控制台提供播放进度 1:1 同步的三态字幕与实时 **`RWKV 原始上下文` 查看器**。
+- **SenseVoice 四头富感知与抗误打断护盾**：单次 CPU INT8 前向零额外显存同步提取 `[lang, emotion, event, itn]`，自动过滤咳嗽/喷嚏/叹气/BGM/掌声误打断，将非中性情绪无感注入 RWKV-7 状态引导共情回复，并配合 240 ms 全状态 Pre-roll、跨轮衰减重复惩罚与跨线程状态互斥锁保障长会话稳定。
+- **原生音频输入模态 v2.1.1（`[NativeAudio + L2-Plugin]`，Zero-ASR）**：提供 `13.65M` 参数（`52 MB`）纯 C++20 Eigen3 `NativeAudioAdapter`（CPU 仅 `14–18 ms`，与 PyTorch 数值对齐 `cos = 1.000000`），将 SenseVoice 4-Prompt 连续声学表征（8.33 Hz）直接注入 RWKV-7 2.9B `inputs_embeds`。v2.1.1 采用零额外显存在线冻结 G1n KL 自蒸馏 + 短麦底噪与双轮打断切话题清洗，实测 **`AISHELL-1` Test CER `0.86%`**、**`LibriSpeech` Val WER `6.48%`**、**短麦可靠度 `100%`（24/24）**、**打断切话题 `100%`（16/16）**、**纯文本 `text_iq_drift = -0.0561` 零退化**，并与 44 MB L2-Plugin 控场及 `< 1 ms` 回滚协同（生产通用对话亦可选零改动官方底座的默认 `L2-Plugin`）。
+- **Zero-VRAM State Ring Buffer 毫秒回滚与 Web 控制台**：在 `cudaHostAlloc` 页锁定内存维护 64 槽位完整状态快照（Capture **0.81 ms** / Restore **0.84–1.05 ms**，逐比特无损），抢话时精准回滚至用户听达最后一字；Web 控制台默认跟随系统浅色/深色主题（支持手动切换），内置播放进度 1:1 同步的三态字幕、实时 **`RWKV 原始上下文` 查看器**，以及通话中可热切换的独立 **自带降噪（NS/AGC）** 与 **回声消除（AEC）** 原始音频采集开关。
 
 ### L2-Plugin 与 L2-Hybrid 架构对照图
 
@@ -84,7 +84,7 @@ flowchart LR
     Ctrl -.->|"实质抢话 -> 1ms 精准回滚"| Chat
 ```
 
-> 完整设计推导与消融细节见 **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**；原生音频模态 360h 特征管线、多阶段训练超参与实测详情见 **[docs/NATIVE_AUDIO_HANDOVER.md](docs/NATIVE_AUDIO_HANDOVER.md)**。
+> 完整设计推导与消融细节见 **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**；原生音频模态 v2.1.1 在线冻结 G1n KL 自蒸馏方案与实测见 **[docs/NATIVE_AUDIO_V2_PLAN.md](docs/NATIVE_AUDIO_V2_PLAN.md)**，早期 360h 特征管线与 C++20 对齐交接见 **[docs/NATIVE_AUDIO_HANDOVER.md](docs/NATIVE_AUDIO_HANDOVER.md)**。
 
 ---
 
@@ -102,13 +102,13 @@ flowchart LR
 # 1. 下载 44 MB L2 控制插件与 SenseVoice 前端（国内网络可加 --hf-endpoint https://hf-mirror.com）
 .\rwkv-duplex.exe --download-plugin
 
-# 2.（可选）下载本地离线 TTS 权重（Matcha 极速中英 ~95 MB / Kokoro 103 音色 ~125 MB / all）
+# 2. 下载默认本地离线 TTS 权重（Matcha 极速中英 ~95 MB，未下载时自动回退云端 Edge-TTS；另支持 kokoro / all）
 .\rwkv-duplex.exe --download-tts matcha
 
-# 3. 启动全双工服务（指向任意官方原版 RWKV-7 2.9B .rwkvq；可加 --tts matcha|kokoro|edge 或在网页顶栏实时切换）
+# 3. 启动全双工服务（指向任意官方原版 RWKV-7 2.9B .rwkvq；默认优先 Matcha，可加 --tts matcha|kokoro|edge 或在网页顶栏实时切换）
 .\rwkv-duplex.exe --model models\g1n-2.9b-w8a16.rwkvq
 
-# 4. 浏览器打开 http://127.0.0.1:8765，点击「开始 WebRTC 通话 (AEC)」即可对话
+# 4. 浏览器打开 http://127.0.0.1:8765，点击「开始 WebRTC 通话」即可对话（状态栏可按需开关自带降噪 NS/AGC 与回声消除 AEC）
 ```
 
 ```bash
@@ -196,6 +196,7 @@ RWKV-Full-Duplex/
 - **部署、权重与 YAML 配置手册**（HF 权重全览 / 四种模式启用 / YAML 覆盖 / 源码编译 / Python 开发版）：**[docs/DEPLOYMENT_GUIDE.md](docs/DEPLOYMENT_GUIDE.md)**
 - **系统架构与 L2 实现原理**（L2-Plugin vs L2-Hybrid 详解 / State Ring Buffer / 四头富感知 / C++20 引擎）：**[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**
 - **Phase 2 云端训练与量化手册**（Colab L4 单阶段插件训练 / 三阶段 LoRA 微调 / 量化部署）：**[docs/PHASE2_L2_GUIDE.md](docs/PHASE2_L2_GUIDE.md)**
-- **原生音频模态（Zero-ASR）训练与交接手册**（360h 数据集 / `NativeAudioAdapter` / 两阶段 + 多轮上下文微调 / C++20 对齐验证）：**[docs/NATIVE_AUDIO_HANDOVER.md](docs/NATIVE_AUDIO_HANDOVER.md)**
+- **原生音频模态 v2.1.1 在线自蒸馏方案与实测记录**（GPU CTC 清洗 / 冻结 G1n KL 自蒸馏 / 短麦底噪与打断切话题清洗 / 检查点归档）：**[docs/NATIVE_AUDIO_V2_PLAN.md](docs/NATIVE_AUDIO_V2_PLAN.md)**
+- **原生音频模态（Zero-ASR）基础管线与交接手册**（360h 数据集 / `NativeAudioAdapter` / C++20 Eigen3 对齐验证）：**[docs/NATIVE_AUDIO_HANDOVER.md](docs/NATIVE_AUDIO_HANDOVER.md)**
 - **底层推理引擎与权重仓库**：**[RWKV-Infer4CUDA](https://github.com/Nice0o0/RWKV-Infer4CUDA)** · **[HuggingFace 权重](https://huggingface.co/Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex)**
 - **开源协议**：本项目基于 **[Apache License 2.0](LICENSE)** 协议开源。

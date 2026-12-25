@@ -69,7 +69,7 @@ speech:
   silero_onnx_path: "models/silero_vad.onnx"
   asr_backend: "auto"
   sherpa_model_dir: "models/sherpa-onnx-streaming-zipformer-bilingual-zh-en"
-  tts_backend: "edge" # edge | matcha | kokoro | auto | mock (also switchable live in Web UI)
+  tts_backend: "matcha" # matcha | kokoro | edge | auto | mock (also switchable live in Web UI)
   kokoro_model_dir: "models/kokoro-v1.1-zh"
   matcha_model_dir: "models/matcha-icefall-zh-en"
   local_tts_speaker_id: -1 # -1 = auto (Kokoro: 3=zf_001 ZH, 0=af_maple EN; Matcha: 0)

@@ -4,6 +4,17 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>RWKV-Full-Duplex · 实时全双工语音控制台</title>
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("rwkv_duplex_theme");
+        var theme = (saved === "light" || saved === "dark")
+          ? saved
+          : (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
+        document.documentElement.setAttribute("data-theme", theme);
+      } catch (_) {}
+    })();
+  </script>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
@@ -12,58 +23,87 @@
       <div class="brand">
         <span class="dot" id="connDot"></span>
         <h1>RWKV-Full-Duplex</h1>
-        <span class="badge" id="modelBadge">等待连接...</span>
+        <div class="brand-badges" id="brandBadges" title="等待连接...">
+          <span class="badge badge-model" id="modelBadge">等待连接...</span>
+          <span class="badge badge-spec hidden" id="specBadge"></span>
+        </div>
       </div>
       <div class="controls">
         <div class="tts-picker" title="选择语音合成引擎（支持通话前或通话中热切换）">
           <span class="tts-label">TTS</span>
           <select id="selTts" class="select-tts">
-            <option value="edge">Edge-TTS (云端 · 音质佳)</option>
-            <option value="matcha">Matcha-zh-en (本地 · 极速)</option>
+            <option value="matcha" selected>Matcha-zh-en (本地 · 极速 ~50ms)</option>
             <option value="kokoro">Kokoro-v1.1-zh (本地 · 24kHz)</option>
+            <option value="edge">Edge-TTS (云端 · 音质佳)</option>
           </select>
         </div>
-        <button id="btnConnect" class="btn primary">开始 WebRTC 通话 (AEC)</button>
+        <button id="btnTheme" class="btn ghost theme-btn" type="button" title="切换浅色 / 深色主题">☀ 浅色</button>
+        <button id="btnConnect" class="btn primary">开始 WebRTC 通话</button>
         <button id="btnMuteMic" class="btn ghost" disabled>麦克风: 开</button>
         <button id="btnDisconnect" class="btn danger" disabled>挂断</button>
-        <button id="btnReset" class="btn ghost" disabled>重置会话 State</button>
+        <button id="btnReset" class="btn ghost" disabled>重置会话</button>
       </div>
     </header>
 
     <section class="status-strip">
-      <div class="fsm-box">
-        <span class="label">全双工状态机 (FSM)</span>
-        <div class="fsm-pills" id="fsmPills">
-          <span class="pill active" data-state="IDLE">IDLE</span>
-          <span class="pill" data-state="LISTENING">LISTENING</span>
-          <span class="pill" data-state="SPEAKING">SPEAKING</span>
-          <span class="pill" data-state="ARBITRATING">ARBITRATING</span>
-          <span class="pill" data-state="ROLLING_BACK">ROLLING_BACK</span>
+      <div class="status-left">
+        <div class="fsm-box">
+          <div class="card-head">
+            <span class="label">全双工状态机 (FSM)</span>
+            <span id="fsmReason" class="sub-chip">等待连接</span>
+          </div>
+          <div class="fsm-pills" id="fsmPills">
+            <span class="pill active" data-state="IDLE">IDLE</span>
+            <span class="pill" data-state="LISTENING">LISTENING</span>
+            <span class="pill" data-state="SPEAKING">SPEAKING</span>
+            <span class="pill" data-state="ARBITRATING">ARBITRATING</span>
+            <span class="pill" data-state="ROLLING_BACK">ROLLING_BACK</span>
+          </div>
+          <div class="pid-sub mono-dim" id="fsmSub">支持随时语音打断与 &lt;1ms DMA 状态回滚</div>
         </div>
-      </div>
 
-      <div class="pid-box">
-        <span class="label">PID 静音状态冻结 (S_t = S_t-1)</span>
-        <div class="pid-row">
-          <span id="pidStatus" class="pid-badge frozen">FROZEN</span>
-          <span id="pidSkipped" class="mono-dim">skipped 0 frames</span>
-          <label class="toggle">
-            <input type="checkbox" id="chkPidGate" checked />
-            <span>启用门控</span>
-          </label>
+        <div class="pid-box">
+          <div class="card-head">
+            <span class="label">PID 静音状态冻结 (S_t = S_t-1)</span>
+            <label class="switch compact" title="开启后在静音段冻结 RWKV 状态，防止底噪漂移">
+              <input type="checkbox" id="chkPidGate" checked />
+              <span class="switch-track"><span class="switch-thumb"></span></span>
+              <span class="switch-text">启用门控</span>
+            </label>
+          </div>
+          <div class="pid-row">
+            <span id="pidStatus" class="pid-badge frozen">FROZEN</span>
+            <span id="pidSkipped" class="mono-dim">skipped 0 silence frames</span>
+          </div>
+          <div class="pid-sub mono-dim" id="pidSub">静音段自动冻结隐状态，零算力漂移</div>
         </div>
       </div>
 
       <div class="vad-box">
-        <span class="label">麦克风 & 近场抗旁人门限 (Browser AEC 已强制开启)</span>
+        <div class="card-head">
+          <span class="label">麦克风 & 原始音频采集</span>
+          <span id="micModeBadge" class="mic-mode-badge" title="当前浏览器麦克风预处理状态">AEC + 降噪</span>
+        </div>
         <div class="meter-row">
           <div class="meter-track"><div id="vadMeter" class="meter-fill"></div></div>
-          <span id="vadProb" class="mono-dim">0.00</span>
+          <span id="vadProb" class="mono-dim">0.00 | rms 0.000</span>
         </div>
         <div class="meter-row">
           <span class="mono-dim">近场门限 RMS:</span>
-          <input type="range" id="rngNearfield" min="0.004" max="0.060" step="0.002" value="0.018" style="flex:1;" />
+          <input type="range" id="rngNearfield" class="rms-slider" min="0.000" max="0.060" step="0.002" value="0.018" />
           <span id="lblNearfield" class="mono-dim">0.018</span>
+        </div>
+        <div class="mic-switches">
+          <label class="switch compact" title="关闭后禁用浏览器自带降噪 (NS) 与自动增益 (AGC)，避免轻声/环境音/音乐被滤掉">
+            <input type="checkbox" id="chkNoiseSuppression" checked />
+            <span class="switch-track"><span class="switch-thumb"></span></span>
+            <span class="switch-text">自带降噪 (NS/AGC)</span>
+          </label>
+          <label class="switch compact" title="外放时建议开启以消除扬声器回声；戴耳机时关闭可与关闭降噪一起获得 100% 原始音频">
+            <input type="checkbox" id="chkEchoCancel" checked />
+            <span class="switch-track"><span class="switch-thumb"></span></span>
+            <span class="switch-text">回声消除 (AEC)</span>
+          </label>
         </div>
       </div>
     </section>
@@ -83,9 +123,10 @@
         </div>
 
         <div class="input-bar">
-          <label class="toggle small" title="未下载本地 Zipformer ASR 模型时，可使用浏览器自带语音识别辅助实时转写">
+          <label class="switch compact" title="未下载本地 Zipformer ASR 模型时，可使用浏览器自带语音识别辅助实时转写">
             <input type="checkbox" id="chkBrowserAsr" />
-            <span>浏览器 ASR 辅助</span>
+            <span class="switch-track"><span class="switch-thumb"></span></span>
+            <span class="switch-text">浏览器 ASR 辅助</span>
           </label>
           <input id="txtInput" type="text" placeholder="输入文本直接对话，或在助手说话中途输入新指令测试打断回滚..." />
           <button id="btnSendText" class="btn primary" disabled>发送</button>

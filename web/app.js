@@ -16,8 +16,88 @@
   const btnMuteMic = $("btnMuteMic");
   const btnDisconnect = $("btnDisconnect");
   const btnReset = $("btnReset");
+  const btnTheme = $("btnTheme");
   const selTts = $("selTts");
   let micMuted = false;
+
+  const sysLightQuery = window.matchMedia ? window.matchMedia("(prefers-color-scheme: light)") : null;
+
+  function getSystemTheme() {
+    return sysLightQuery && sysLightQuery.matches ? "light" : "dark";
+  }
+
+  function applyTheme(theme, persist = false) {
+    const t = theme === "light" ? "light" : "dark";
+    document.documentElement.setAttribute("data-theme", t);
+    if (persist) {
+      try {
+        localStorage.setItem("rwkv_duplex_theme", t);
+      } catch (_) {}
+    }
+    if (btnTheme) {
+      btnTheme.textContent = t === "light" ? "☾ 深色" : "☀ 浅色";
+      btnTheme.title = t === "light" ? "切换到深色主题（默认跟随系统）" : "切换到浅色主题（默认跟随系统）";
+    }
+  }
+
+  let savedTheme = null;
+  try {
+    savedTheme = localStorage.getItem("rwkv_duplex_theme");
+  } catch (_) {}
+  applyTheme(savedTheme === "light" || savedTheme === "dark" ? savedTheme : getSystemTheme(), false);
+
+  if (sysLightQuery) {
+    const onSysChange = () => {
+      try {
+        const curSaved = localStorage.getItem("rwkv_duplex_theme");
+        if (curSaved !== "light" && curSaved !== "dark") {
+          applyTheme(getSystemTheme(), false);
+        }
+      } catch (_) {}
+    };
+    if (typeof sysLightQuery.addEventListener === "function") {
+      sysLightQuery.addEventListener("change", onSysChange);
+    }
+  }
+
+  if (btnTheme) {
+    btnTheme.addEventListener("click", () => {
+      const cur = document.documentElement.getAttribute("data-theme") || "dark";
+      applyTheme(cur === "light" ? "dark" : "light", true);
+    });
+  }
+
+  function updateHeaderModelBadges(backendStr, specSuffix = "") {
+    const raw = String(backendStr || "").trim();
+    const modelEl = $("modelBadge");
+    const specEl = $("specBadge");
+    const wrapEl = $("brandBadges");
+    const fullText = specSuffix ? `${raw} · ${specSuffix}` : raw;
+    if (wrapEl) wrapEl.title = fullText;
+
+    // Extract concise model name from e.g. "RWKV-Infer4CUDA (rwkv7-g1n-2.9b-native-audio-v2.1.1-w8a16.rwkvq) [NativeAudio + L2-Plugin C++]"
+    const parenMatch = raw.match(/\(([^)]+)\)/);
+    const bracketMatch = raw.match(/\[([^\]]+)\]/);
+    let modelShort = parenMatch ? parenMatch[1].replace(/\.(rwkvq|pth)$/i, "") : raw.replace(/\s*\[[^\]]+\]\s*/g, "").trim();
+    let modePart = bracketMatch ? bracketMatch[1].replace(/\s*C\+\+\s*/i, "").trim() : "";
+    let specParts = [];
+    if (modePart) specParts.push(modePart);
+    if (specSuffix) specParts.push(specSuffix);
+
+    if (modelEl) {
+      modelEl.textContent = modelShort || raw || "等待连接...";
+      modelEl.title = fullText;
+    }
+    if (specEl) {
+      if (specParts.length > 0) {
+        specEl.textContent = specParts.join(" · ");
+        specEl.title = fullText;
+        specEl.classList.remove("hidden");
+      } else {
+        specEl.classList.add("hidden");
+      }
+    }
+  }
   const btnSendText = $("btnSendText");
   const btnBackchannel = $("btnBackchannel");
   const btnBargeIn = $("btnBargeIn");
@@ -41,9 +121,120 @@
   const txtInput = $("txtInput");
   const chkPidGate = $("chkPidGate");
   const chkBrowserAsr = $("chkBrowserAsr");
+  const chkNoiseSuppression = $("chkNoiseSuppression");
+  const chkEchoCancel = $("chkEchoCancel");
+  const micModeBadge = $("micModeBadge");
   const rngNearfield = $("rngNearfield");
   const lblNearfield = $("lblNearfield");
   const remoteAudio = $("remoteAudio");
+
+  function getMicAudioConstraints() {
+    const ns = chkNoiseSuppression ? chkNoiseSuppression.checked : true;
+    const aec = chkEchoCancel ? chkEchoCancel.checked : true;
+    return {
+      channelCount: 1,
+      sampleRate: 48000,
+      echoCancellation: aec,
+      noiseSuppression: ns,
+      autoGainControl: ns,
+    };
+  }
+
+  function updateMicModeBadge() {
+    if (!micModeBadge) return;
+    const ns = chkNoiseSuppression ? chkNoiseSuppression.checked : true;
+    const aec = chkEchoCancel ? chkEchoCancel.checked : true;
+    let label = "AEC + 降噪";
+    let isRaw = false;
+    if (!ns && !aec) {
+      label = "原始音频 RAW";
+      isRaw = true;
+    } else if (!ns && aec) {
+      label = "仅 AEC (无降噪)";
+      isRaw = true;
+    } else if (ns && !aec) {
+      label = "仅降噪 (无 AEC)";
+    }
+    micModeBadge.textContent = label;
+    micModeBadge.classList.toggle("raw", isRaw);
+  }
+
+  try {
+    const savedNs = localStorage.getItem("rwkv_duplex_ns");
+    const savedAec = localStorage.getItem("rwkv_duplex_aec");
+    if (chkNoiseSuppression && (savedNs === "0" || savedNs === "1")) {
+      chkNoiseSuppression.checked = savedNs === "1";
+    }
+    if (chkEchoCancel && (savedAec === "0" || savedAec === "1")) {
+      chkEchoCancel.checked = savedAec === "1";
+    }
+  } catch (_) {}
+  updateMicModeBadge();
+
+  async function applyLiveMicConstraints() {
+    const c = getMicAudioConstraints();
+    try {
+      localStorage.setItem("rwkv_duplex_ns", c.noiseSuppression ? "1" : "0");
+      localStorage.setItem("rwkv_duplex_aec", c.echoCancellation ? "1" : "0");
+    } catch (_) {}
+    updateMicModeBadge();
+
+    if (!pc || !localStream) {
+      addLog(
+        `麦克风采集设置已更新 (降噪NS/AGC=${c.noiseSuppression ? "开" : "关"}, 回声消除AEC=${c.echoCancellation ? "开" : "关"})，通话时生效`,
+        "info"
+      );
+      return;
+    }
+
+    const oldTrack = localStream.getAudioTracks()[0];
+    let hotApplied = false;
+    if (oldTrack && typeof oldTrack.applyConstraints === "function") {
+      try {
+        await oldTrack.applyConstraints({
+          echoCancellation: c.echoCancellation,
+          noiseSuppression: c.noiseSuppression,
+          autoGainControl: c.autoGainControl,
+        });
+        const actual = oldTrack.getSettings ? oldTrack.getSettings() : {};
+        if (
+          (actual.noiseSuppression === undefined || actual.noiseSuppression === c.noiseSuppression) &&
+          (actual.echoCancellation === undefined || actual.echoCancellation === c.echoCancellation)
+        ) {
+          hotApplied = true;
+        }
+      } catch (_) {
+        hotApplied = false;
+      }
+    }
+
+    if (!hotApplied) {
+      try {
+        const newStream = await navigator.mediaDevices.getUserMedia({ audio: c });
+        const newTrack = newStream.getAudioTracks()[0];
+        if (newTrack) {
+          newTrack.enabled = !micMuted;
+          const sender = pc.getSenders().find((s) => s.track && s.track.kind === "audio");
+          if (sender) {
+            await sender.replaceTrack(newTrack);
+          }
+          localStream.getTracks().forEach((t) => t.stop());
+          localStream = newStream;
+          hotApplied = true;
+        }
+      } catch (err) {
+        addLog(`实时切换麦克风原始音频失败: ${err.message}`, "rb");
+        return;
+      }
+    }
+
+    const curTrack = localStream.getAudioTracks()[0];
+    const st = curTrack && curTrack.getSettings ? curTrack.getSettings() : c;
+    addLog(
+      `已实时切换麦克风模式 (NS=${st.noiseSuppression ?? c.noiseSuppression}, AGC=${st.autoGainControl ?? c.autoGainControl}, AEC=${st.echoCancellation ?? c.echoCancellation})`,
+      "info"
+    );
+  }
 
   function addLog(msg, cls = "") {
     const el = document.createElement("div");
@@ -190,7 +381,7 @@
   function handleServerEvent(ev) {
     switch (ev.type) {
       case "session_info":
-        $("modelBadge").textContent = `${ev.backend} · L${ev.num_layers}/C${ev.hidden_size}`;
+        updateHeaderModelBadges(ev.backend, `L${ev.num_layers}/C${ev.hidden_size}`);
         $("stackMeta").textContent =
           `VAD: ${ev.vad_backend}\nASR: ${ev.asr_backend}\nTTS: ${ev.tts_backend}\n` +
           `State Snapshot: ${(ev.state_bytes_per_slot / (1024 * 1024)).toFixed(2)} MB/slot · TimeSlice=${ev.timeslice_ms}ms`;
@@ -214,6 +405,10 @@
 
       case "state_transition":
         setFsmState(ev.new_state);
+        if ($("fsmReason")) {
+          $("fsmReason").textContent = ev.reason || ev.new_state;
+          $("fsmReason").title = `${ev.prev_state} -> ${ev.new_state} (${ev.reason || ""})`;
+        }
         updatePidBadge(ev.pid_frozen, ev.skipped_silence_frames);
         addLog(`FSM ${ev.prev_state} -> ${ev.new_state} (${ev.reason})`, "fsm");
         // Reset Chrome Web Speech interim buffer after server auto-endpoints LISTENING
@@ -275,6 +470,12 @@
     el.textContent = frozen ? "FROZEN" : "ACTIVE";
     el.className = `pid-badge ${frozen ? "frozen" : "active"}`;
     $("pidSkipped").textContent = `skipped ${skipped} silence frames`;
+    const sub = $("pidSub");
+    if (sub) {
+      sub.textContent = frozen
+        ? "静音段已冻结隐状态 (S_t = S_t-1)，零算力漂移"
+        : "语音活跃中，RWKV 实时步进隐状态";
+    }
   }
 
   function startBrowserAsr() {
@@ -317,17 +518,20 @@
     btnConnect.disabled = true;
     btnConnect.textContent = "正在连接 WebRTC...";
     try {
-      addLog("正在请求麦克风权限 (强制开启 AEC/NS/AGC)...", "info");
+      const micConstraints = getMicAudioConstraints();
+      addLog(
+        `正在请求麦克风权限 (降噪NS/AGC=${micConstraints.noiseSuppression ? "开" : "关"}, AEC=${micConstraints.echoCancellation ? "开" : "关"})...`,
+        "info"
+      );
       localStream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          channelCount: 1,
-          sampleRate: 48000,
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
+        audio: micConstraints,
       });
-      addLog("麦克风已就绪 (AEC 已启用)", "info");
+      const trk = localStream.getAudioTracks()[0];
+      const st = trk && trk.getSettings ? trk.getSettings() : micConstraints;
+      addLog(
+        `麦克风已就绪 (NS=${st.noiseSuppression ?? micConstraints.noiseSuppression}, AGC=${st.autoGainControl ?? micConstraints.autoGainControl}, AEC=${st.echoCancellation ?? micConstraints.echoCancellation})`,
+        "info"
+      );
     } catch (err) {
       addLog(`麦克风不可用 (${err.message})，改用无麦数据通道模式连接`, "rb");
       localStream = null;
@@ -344,7 +548,7 @@
       addLog(`PeerConnection 状态: ${pc.connectionState}`, "fsm");
       if (pc.connectionState === "failed" || pc.connectionState === "closed") {
         setConnectedUi(false);
-        btnConnect.textContent = "开始 WebRTC 通话 (AEC)";
+        btnConnect.textContent = "开始 WebRTC 通话";
       }
     };
 
@@ -404,7 +608,7 @@
       body: JSON.stringify({
         sdp: pc.localDescription.sdp,
         type: pc.localDescription.type,
-        tts_backend: selTts ? selTts.value : "edge",
+        tts_backend: selTts ? selTts.value : "matcha",
       }),
     });
     if (!resp.ok) {
@@ -430,8 +634,9 @@
       sessionId = null;
     }
     setConnectedUi(false);
-    btnConnect.textContent = "开始 WebRTC 通话 (AEC)";
+    btnConnect.textContent = "开始 WebRTC 通话";
     setFsmState("IDLE");
+    if ($("fsmReason")) $("fsmReason").textContent = "已断开";
     addLog("已挂断 WebRTC 会话");
   }
 
@@ -485,6 +690,17 @@
   chkPidGate.addEventListener("change", () => {
     sendDc({ type: "toggle_pid_gate", enabled: chkPidGate.checked });
   });
+
+  if (chkNoiseSuppression) {
+    chkNoiseSuppression.addEventListener("change", () => {
+      applyLiveMicConstraints();
+    });
+  }
+  if (chkEchoCancel) {
+    chkEchoCancel.addEventListener("change", () => {
+      applyLiveMicConstraints();
+    });
+  }
 
   rngNearfield.addEventListener("input", () => {
     const v = Number(rngNearfield.value);
@@ -544,7 +760,8 @@
     .then((r) => r.json())
     .then((d) => {
       if (d.backend) {
-        $("modelBadge").textContent = `${d.backend} · 就绪`;
+        const spec = (d.num_layers && d.hidden_size) ? `L${d.num_layers}/C${d.hidden_size}` : "就绪";
+        updateHeaderModelBadges(d.backend, spec);
       }
       if (selTts && Array.isArray(d.tts_options) && d.tts_options.length > 0) {
         selTts.innerHTML = "";

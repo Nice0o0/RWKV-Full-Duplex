@@ -225,6 +225,7 @@ class SenseVoiceFrontend {
   int slice_samples_ = 5760;  // 360ms @ 16kHz
   int frames_per_slice_ = 6;  // 360ms / 60ms
   int max_history_slices_ = 5;  // 4 lookback + 1 current = 1.80s
+  mutable std::mutex history_mutex_;
   std::deque<std::vector<float>> history_;
 };
 

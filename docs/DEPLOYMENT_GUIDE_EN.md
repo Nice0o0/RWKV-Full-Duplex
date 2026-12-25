@@ -13,7 +13,8 @@ All pre-trained assets are hosted at 🤗 **[Nice0o0/RWKV7-G1n-2.9B-L2-FullDuple
 | HF Path | Size | Contents & Purpose | Compatible Modes |
 | :--- | ---: | :--- | :--- |
 | `plugin_v1/` | **44.06 MB** (inference) | `audio_projector.npz` (34.04 MB rich-ctx projector) + `ctrl_init_state.pth` (10.01 MB State Tuning state) + `ctrl_head.npz` (15.5 KB 3-way head); also includes PyTorch `audio_projector.pt` (34.04 MB) & `summary.json` | **`L2-Plugin`** (attaches to any official 2.9B) |
-| `native_audio_v1/` | **52.10 MB** + **2.99 GiB** | `native_audio_adapter.npz` (52.10 MB pure C++20 Eigen3 zero-ASR acoustic adapter) + `rwkv7-g1n-2.9b-native-audio-w8a16.rwkvq` (2.99 GiB `40/60 WiSE-FT` quantized model) | **`Native Audio-In`** (experimental Zero-ASR native audio input) |
+| `native_audio_v2/` | **52.10 MB** + **2.99 GiB** + **90.18 MB** | **Recommended Native Audio v2.1.1**: `native_audio_adapter.npz` (52.10 MB pure C++20 Eigen3 zero-ASR adapter) + `rwkv7-g1n-2.9b-native-audio-v2.1.1-w8a16.rwkvq` (2.99 GiB online frozen-G1n KL self-distilled W8A16 model) + `native_audio_lora_delta.npz` (90.18 MB standalone LoRA delta) + `metrics.json` | **`Native Audio-In`** (recommended Zero-ASR native audio input) |
+| `native_audio_v1/` | **52.10 MB** + **2.99 GiB** | Earlier archived baseline: `native_audio_adapter.npz` (52.10 MB) + `rwkv7-g1n-2.9b-native-audio-w8a16.rwkvq` (2.99 GiB `40/60 WiSE-FT` quantized model) | **`Native Audio-In`** (v1 archived) |
 | `local_bundle/` | **271.8 MB** | `sensevoice_encoder.onnx` (214.48 MB CPU INT8) + `sensevoice_ctc.npz` (25.33 MB 4-header CTC) + `sensevoice_frontend.npz` (6.3 KB); plus `audio_projector.npz` (32.03 MB) for merged LoRA weights | **`L2-Plugin`** (uses SenseVoice 3 files) / **`L2-Hybrid`** & **`L2-Pure`** (uses all 4) |
 | `rwkv7-g1n-2.9b-l2-w8a16.rwkvq` | **3.06 GB** | Ready-to-run 3-stage merged LoRA L2 2.9B W8A16 weights (no external official backbone needed) | **`L2-Hybrid`** / **`L2-Pure`** |
 | `rwkv7_l2_duplex_merged.pth` | **5.62 GB** | Unquantized BF16 merged LoRA weights (for custom re-quantization or continued fine-tuning) | **`L2-Hybrid`** / **`L2-Pure`** / Fine-tuning |
@@ -26,7 +27,7 @@ All pre-trained assets are hosted at 🤗 **[Nice0o0/RWKV7-G1n-2.9B-L2-FullDuple
 | **Official RWKV-7 Weights** (`.rwkvq` recommended, or `.pth`) | `models/` (auto-discovered, `.rwkvq` preferred) | **`L2-Plugin` / `Phase 1`** | Download official `.pth` from BlinkDL Hugging Face; quantize to W8A16 `.rwkvq` via `rwkv_quantize` in `RWKV-Infer4CUDA` |
 | **RWKV World Vocabulary** | `assets/rwkv_vocab_v20230424.txt` | **Bundled** | Included in repo and portable release archives |
 | **Silero VAD ONNX** (2.2 MB) | `models/silero_vad.onnx` | Optional | Fetched automatically by `rwkv-duplex --download-plugin`; falls back to RMS energy VAD if absent |
-| **Local Offline TTS Models** (Matcha ~95 MB / Kokoro ~125 MB) | `models/matcha-icefall-zh-en/`, `models/kokoro-v1.1-zh/` | Optional | Fetched by `rwkv-duplex --download-tts matcha\|kokoro\|all`; defaults to Edge-TTS and is live-switchable in the Web UI |
+| **Local Offline TTS Models** (Matcha ~95 MB / Kokoro ~125 MB) | `models/matcha-icefall-zh-en/`, `models/kokoro-v1.1-zh/` | Recommended (Optional) | Fetched by `rwkv-duplex --download-tts matcha\|kokoro\|all`; Matcha is the default backend with automatic graceful fallback to cloud Edge-TTS if not downloaded, and is live-switchable in the Web UI |
 
 ---
 
@@ -85,15 +86,17 @@ Launch with `./scripts/run_server.sh --config configs/phase2_l2.yaml` (or `.\scr
 Feeds `NativeAudioAdapter` continuous acoustic embeddings directly into RWKV-7 2.9B `inputs_embeds` (zero ASR text input to the chat LLM) while keeping the 44 MB `L2-Plugin` controller and `< 1 ms` DMA rollback active:
 
 ```bash
-# 1. Ensure SenseVoice ONNX + 44 MB L2-Plugin are fetched via --download-plugin
-# 2. Download native_audio_v1/{rwkv7-g1n-2.9b-native-audio-w8a16.rwkvq,native_audio_adapter.npz}
+# 1. Ensure SenseVoice ONNX + 44 MB L2-Plugin are fetched via --download-plugin (and optionally --download-tts matcha)
+# 2. Download native_audio_v2/{rwkv7-g1n-2.9b-native-audio-v2.1.1-w8a16.rwkvq,native_audio_adapter.npz}
 #    from Hugging Face into checkpoints/g1n-2.9b-native-audio/, then launch:
 ./rwkv-duplex --config configs/phase2_native_audio.yaml
-# Or pass an explicit adapter path:
-./rwkv-duplex --config configs/phase2_native_audio.yaml --native-adapter /path/to/native_audio_adapter.npz
+# Or pass explicit weight and adapter paths:
+./rwkv-duplex --config configs/phase2_native_audio.yaml \
+  --model /path/to/rwkv7-g1n-2.9b-native-audio-v2.1.1-w8a16.rwkvq \
+  --native-adapter /path/to/native_audio_adapter.npz
 ```
 
-> See **[docs/NATIVE_AUDIO_HANDOVER.md](NATIVE_AUDIO_HANDOVER.md)** for full training specs, zero-PyTorch merge/quantization, and `c3_native_audio_test` verification.
+> See **[docs/NATIVE_AUDIO_V2_PLAN.md](NATIVE_AUDIO_V2_PLAN.md)** for v2.1.1 online frozen-G1n KL self-distillation & benchmarks, and **[docs/NATIVE_AUDIO_HANDOVER.md](NATIVE_AUDIO_HANDOVER.md)** for zero-PyTorch merge/quantization and `c3_native_audio_test` verification.
 
 ### Mode 5: `Phase 1` Engineering Base (No Phase 2 Bundle Required — C++20 & Python)
 
@@ -135,7 +138,7 @@ duplex:
     nearfield_rms_threshold: 0.018
     end_of_turn_silence_ms: 480
 speech:
-  tts_backend: "edge"               # edge | matcha | kokoro | auto | mock (also live-switchable in Web UI)
+  tts_backend: "matcha"             # matcha | kokoro | edge | auto | mock (auto-falls back to edge if local weights missing; live-switchable in Web UI)
   matcha_model_dir: "models/matcha-icefall-zh-en"
   kokoro_model_dir: "models/kokoro-v1.1-zh"
   local_tts_speaker_id: -1          # -1 = auto (Kokoro: 3=zf_001 ZH, 0=af_maple EN; Matcha: 0)
