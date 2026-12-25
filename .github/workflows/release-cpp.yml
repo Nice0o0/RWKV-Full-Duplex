@@ -388,14 +388,16 @@ jobs:
             # 1. Download the 44 MB L2-Plugin + SenseVoice ONNX frontend (optional mirror: --hf-endpoint https://hf-mirror.com)
             ./rwkv-duplex --download-plugin
 
-            # 2. (Optional) Download local offline neural TTS weights (Matcha ~95 MB, Kokoro ~125 MB, or all)
+            # 2. Download default local offline neural TTS weights (Matcha ~95 MB; auto-falls back to Edge-TTS if omitted; also supports kokoro / all)
             ./rwkv-duplex --download-tts matcha
 
             # 3. Launch the WebRTC server with any unmodified official RWKV-7 2.9B .rwkvq
-            #    Switch Edge-TTS / Matcha / Kokoro live in the Web UI, or pass --tts matcha|kokoro|edge
+            #    Switch Matcha / Kokoro / Edge-TTS, ZH/EN UI, Light/Dark theme, and raw audio NS/AGC & AEC live in the Web UI
             ./rwkv-duplex --model /path/to/g1n-2.9b-w8a16.rwkvq
             # Open http://127.0.0.1:8765 in Chrome / Edge
             ```
+
+            > **Native Audio-In v2.1.1 (Zero-ASR)** weights (`native_audio_v2/`) and the 44 MB `plugin_v1/` are hosted on Hugging Face: [Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex](https://huggingface.co/Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex).
           files: |
             release-assets/rwkv-duplex-win-x64.zip
             release-assets/rwkv-duplex-linux-x64.tar.gz

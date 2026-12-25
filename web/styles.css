@@ -303,6 +303,7 @@ body {
 .btn.ghost:hover:not(:disabled) { background: var(--ghost-hover); }
 .btn.tiny { height: 24px; padding: 0 8px; font-size: 11px; border-radius: 6px; }
 .theme-btn { padding: 0 10px; }
+.lang-btn { padding: 0 9px; min-width: 44px; font-weight: 700; letter-spacing: 0.3px; }
 
 /* Status Strip — strictly aligned with main-grid (1.55fr left | 1fr right, 14px gap) */
 .status-strip {

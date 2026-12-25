@@ -12,6 +12,12 @@
           ? saved
           : (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
         document.documentElement.setAttribute("data-theme", theme);
+        var savedLang = localStorage.getItem("rwkv_duplex_lang");
+        var lang = (savedLang === "zh" || savedLang === "en")
+          ? savedLang
+          : (((navigator.language || navigator.userLanguage || "zh").toLowerCase().indexOf("zh") === 0) ? "zh" : "en");
+        document.documentElement.setAttribute("data-lang", lang);
+        document.documentElement.lang = lang === "en" ? "en" : "zh-CN";
       } catch (_) {}
     })();
   </script>
@@ -29,7 +35,7 @@
         </div>
       </div>
       <div class="controls">
-        <div class="tts-picker" title="选择语音合成引擎（支持通话前或通话中热切换）">
+        <div class="tts-picker" id="ttsPicker" data-i18n-title="tts_picker_title" title="选择语音合成引擎（支持通话前或通话中热切换）">
           <span class="tts-label">TTS</span>
           <select id="selTts" class="select-tts">
             <option value="matcha" selected>Matcha-zh-en (本地 · 极速 ~50ms)</option>
@@ -37,11 +43,12 @@
             <option value="edge">Edge-TTS (云端 · 音质佳)</option>
           </select>
         </div>
+        <button id="btnLang" class="btn ghost lang-btn" type="button" title="Switch UI to English">EN</button>
         <button id="btnTheme" class="btn ghost theme-btn" type="button" title="切换浅色 / 深色主题">☀ 浅色</button>
         <button id="btnConnect" class="btn primary">开始 WebRTC 通话</button>
         <button id="btnMuteMic" class="btn ghost" disabled>麦克风: 开</button>
-        <button id="btnDisconnect" class="btn danger" disabled>挂断</button>
-        <button id="btnReset" class="btn ghost" disabled>重置会话</button>
+        <button id="btnDisconnect" class="btn danger" disabled data-i18n="btn_disconnect">挂断</button>
+        <button id="btnReset" class="btn ghost" disabled data-i18n="btn_reset">重置会话</button>
       </div>
     </header>
 
@@ -49,7 +56,7 @@
       <div class="status-left">
         <div class="fsm-box">
           <div class="card-head">
-            <span class="label">全双工状态机 (FSM)</span>
+            <span class="label" data-i18n="fsm_title">全双工状态机 (FSM)</span>
             <span id="fsmReason" class="sub-chip">等待连接</span>
           </div>
           <div class="fsm-pills" id="fsmPills">
@@ -59,16 +66,16 @@
             <span class="pill" data-state="ARBITRATING">ARBITRATING</span>
             <span class="pill" data-state="ROLLING_BACK">ROLLING_BACK</span>
           </div>
-          <div class="pid-sub mono-dim" id="fsmSub">支持随时语音打断与 &lt;1ms DMA 状态回滚</div>
+          <div class="pid-sub mono-dim" id="fsmSub" data-i18n="fsm_sub">支持随时语音打断与 &lt;1ms DMA 状态回滚</div>
         </div>
 
         <div class="pid-box">
           <div class="card-head">
-            <span class="label">PID 静音状态冻结 (S_t = S_t-1)</span>
-            <label class="switch compact" title="开启后在静音段冻结 RWKV 状态，防止底噪漂移">
+            <span class="label" data-i18n="pid_title">PID 静音状态冻结 (S_t = S_t-1)</span>
+            <label class="switch compact" data-i18n-title="pid_gate_title" title="开启后在静音段冻结 RWKV 状态，防止底噪漂移">
               <input type="checkbox" id="chkPidGate" checked />
               <span class="switch-track"><span class="switch-thumb"></span></span>
-              <span class="switch-text">启用门控</span>
+              <span class="switch-text" data-i18n="pid_enable">启用门控</span>
             </label>
           </div>
           <div class="pid-row">
@@ -81,28 +88,28 @@
 
       <div class="vad-box">
         <div class="card-head">
-          <span class="label">麦克风 & 原始音频采集</span>
-          <span id="micModeBadge" class="mic-mode-badge" title="当前浏览器麦克风预处理状态">AEC + 降噪</span>
+          <span class="label" data-i18n="mic_title">麦克风 &amp; 原始音频采集</span>
+          <span id="micModeBadge" class="mic-mode-badge" data-i18n-title="mic_mode_title" title="当前浏览器麦克风预处理状态">AEC + 降噪</span>
         </div>
         <div class="meter-row">
           <div class="meter-track"><div id="vadMeter" class="meter-fill"></div></div>
           <span id="vadProb" class="mono-dim">0.00 | rms 0.000</span>
         </div>
         <div class="meter-row">
-          <span class="mono-dim">近场门限 RMS:</span>
+          <span class="mono-dim" data-i18n="nearfield_label">近场门限 RMS:</span>
           <input type="range" id="rngNearfield" class="rms-slider" min="0.000" max="0.060" step="0.002" value="0.018" />
           <span id="lblNearfield" class="mono-dim">0.018</span>
         </div>
         <div class="mic-switches">
-          <label class="switch compact" title="关闭后禁用浏览器自带降噪 (NS) 与自动增益 (AGC)，避免轻声/环境音/音乐被滤掉">
+          <label class="switch compact" data-i18n-title="ns_title" title="关闭后禁用浏览器自带降噪 (NS) 与自动增益 (AGC)，避免轻声/环境音/音乐被滤掉">
             <input type="checkbox" id="chkNoiseSuppression" checked />
             <span class="switch-track"><span class="switch-thumb"></span></span>
-            <span class="switch-text">自带降噪 (NS/AGC)</span>
+            <span class="switch-text" data-i18n="ns_label">自带降噪 (NS/AGC)</span>
           </label>
-          <label class="switch compact" title="外放时建议开启以消除扬声器回声；戴耳机时关闭可与关闭降噪一起获得 100% 原始音频">
+          <label class="switch compact" data-i18n-title="aec_title" title="外放时建议开启以消除扬声器回声；戴耳机时关闭可与关闭降噪一起获得 100% 原始音频">
             <input type="checkbox" id="chkEchoCancel" checked />
             <span class="switch-track"><span class="switch-thumb"></span></span>
-            <span class="switch-text">回声消除 (AEC)</span>
+            <span class="switch-text" data-i18n="aec_label">回声消除 (AEC)</span>
           </label>
         </div>
       </div>
@@ -111,41 +118,41 @@
     <main class="main-grid">
       <section class="panel chat-panel">
         <div class="panel-header">
-          <h2>实时全双工对话流</h2>
+          <h2 data-i18n="chat_title">实时全双工对话流</h2>
           <div class="legend">
-            <span class="leg-item"><i class="sw committed"></i>已听达 (Committed)</span>
-            <span class="leg-item"><i class="sw spec"></i>超前生成 (Speculative)</span>
-            <span class="leg-item"><i class="sw disc"></i>打断回滚丢弃 (Rolled Back)</span>
+            <span class="leg-item"><i class="sw committed"></i><span data-i18n="leg_committed">已听达 (Committed)</span></span>
+            <span class="leg-item"><i class="sw spec"></i><span data-i18n="leg_spec">超前生成 (Speculative)</span></span>
+            <span class="leg-item"><i class="sw disc"></i><span data-i18n="leg_disc">打断回滚丢弃 (Rolled Back)</span></span>
           </div>
         </div>
         <div id="transcriptList" class="transcript-list">
-          <div class="empty-hint">点击右上角“开始 WebRTC 通话”即可通过麦克风对话，或在下方直接发送文本 / 模拟打断与附和。</div>
+          <div class="empty-hint" data-i18n="empty_hint">点击右上角“开始 WebRTC 通话”即可通过麦克风对话，或在下方直接发送文本 / 模拟打断与附和。</div>
         </div>
 
         <div class="input-bar">
-          <label class="switch compact" title="未下载本地 Zipformer ASR 模型时，可使用浏览器自带语音识别辅助实时转写">
+          <label class="switch compact" data-i18n-title="browser_asr_title" title="未下载本地 Zipformer ASR 模型时，可使用浏览器自带语音识别辅助实时转写">
             <input type="checkbox" id="chkBrowserAsr" />
             <span class="switch-track"><span class="switch-thumb"></span></span>
-            <span class="switch-text">浏览器 ASR 辅助</span>
+            <span class="switch-text" data-i18n="browser_asr">浏览器 ASR 辅助</span>
           </label>
-          <input id="txtInput" type="text" placeholder="输入文本直接对话，或在助手说话中途输入新指令测试打断回滚..." />
-          <button id="btnSendText" class="btn primary" disabled>发送</button>
-          <button id="btnBackchannel" class="btn ghost" disabled title="在助手说话时发送附和，验证不断播、不污染状态">附和 (嗯,对)</button>
-          <button id="btnBargeIn" class="btn warn" disabled title="立即触发打断级联取消与 RWKV State Ring Buffer 回滚">强制打断</button>
+          <input id="txtInput" type="text" data-i18n-placeholder="input_placeholder" placeholder="输入文本直接对话，或在助手说话中途输入新指令测试打断回滚..." />
+          <button id="btnSendText" class="btn primary" disabled data-i18n="btn_send">发送</button>
+          <button id="btnBackchannel" class="btn ghost" disabled data-i18n="btn_backchannel" data-i18n-title="backchannel_title" title="在助手说话时发送附和，验证不断播、不污染状态">附和 (嗯,对)</button>
+          <button id="btnBargeIn" class="btn warn" disabled data-i18n="btn_barge_in" data-i18n-title="barge_in_title" title="立即触发打断级联取消与 RWKV State Ring Buffer 回滚">强制打断</button>
         </div>
       </section>
 
       <aside class="side-stack">
         <section class="panel metrics-panel">
-          <div class="panel-header"><h2>实时性能与 State Ring Buffer</h2></div>
+          <div class="panel-header"><h2 data-i18n="metrics_title">实时性能与 State Ring Buffer</h2></div>
           <div class="metrics-grid">
-            <div class="metric"><span class="m-label">首声延迟 TTFA</span><strong id="mTtfa">-- ms</strong></div>
-            <div class="metric"><span class="m-label">打断切换 Barge-in</span><strong id="mBargeIn">-- ms</strong></div>
-            <div class="metric"><span class="m-label">RWKV Decode</span><strong id="mDecode">-- ms/tok</strong></div>
-            <div class="metric"><span class="m-label">Ring DMA Capture</span><strong id="mCapture">-- ms</strong></div>
-            <div class="metric"><span class="m-label">Ring DMA Restore</span><strong id="mRestore">-- ms</strong></div>
-            <div class="metric"><span class="m-label">Ring 槽位占用</span><strong id="mRingSlots">0 / 64</strong></div>
-            <div class="metric wide"><span class="m-label">GPU 显存 (VRAM)</span><strong id="mVram">-- MB</strong></div>
+            <div class="metric"><span class="m-label" data-i18n="m_ttfa">首声延迟 TTFA</span><strong id="mTtfa">-- ms</strong></div>
+            <div class="metric"><span class="m-label" data-i18n="m_barge_in">打断切换 Barge-in</span><strong id="mBargeIn">-- ms</strong></div>
+            <div class="metric"><span class="m-label" data-i18n="m_decode">RWKV Decode</span><strong id="mDecode">-- ms/tok</strong></div>
+            <div class="metric"><span class="m-label" data-i18n="m_capture">Ring DMA Capture</span><strong id="mCapture">-- ms</strong></div>
+            <div class="metric"><span class="m-label" data-i18n="m_restore">Ring DMA Restore</span><strong id="mRestore">-- ms</strong></div>
+            <div class="metric"><span class="m-label" data-i18n="m_ring_slots">Ring 槽位占用</span><strong id="mRingSlots">0 / 64</strong></div>
+            <div class="metric wide"><span class="m-label" data-i18n="m_vram">GPU 显存 (VRAM)</span><strong id="mVram">-- MB</strong></div>
           </div>
           <div id="stackMeta" class="stack-meta">VAD / ASR / TTS 信息将在连接后显示</div>
         </section>
@@ -153,13 +160,13 @@
         <section class="panel log-panel">
           <div class="panel-header">
             <div class="tab-bar">
-              <button id="tabLog" class="tab-btn active">状态转移日志</button>
-              <button id="tabContext" class="tab-btn">RWKV 原始上下文 <span id="ctxTokensBadge" class="ctx-badge">0 tok</span></button>
+              <button id="tabLog" class="tab-btn active" data-i18n="tab_log">状态转移日志</button>
+              <button id="tabContext" class="tab-btn"><span data-i18n="tab_context">RWKV 原始上下文</span> <span id="ctxTokensBadge" class="ctx-badge">0 tok</span></button>
             </div>
             <div class="tab-actions">
-              <button id="btnClearLog" class="btn tiny ghost">清空</button>
-              <button id="btnCopyCtx" class="btn tiny ghost hidden">复制</button>
-              <button id="btnExpandCtx" class="btn tiny ghost hidden">放大</button>
+              <button id="btnClearLog" class="btn tiny ghost" data-i18n="btn_clear">清空</button>
+              <button id="btnCopyCtx" class="btn tiny ghost hidden" data-i18n="btn_copy">复制</button>
+              <button id="btnExpandCtx" class="btn tiny ghost hidden" data-i18n="btn_expand">放大</button>
             </div>
           </div>
           <div id="eventLog" class="event-log"></div>
@@ -175,10 +182,10 @@
     <div id="ctxModal" class="modal-backdrop hidden">
       <div class="modal-card">
         <div class="panel-header">
-          <h2>RWKV-7 隐状态原始上下文（实时同步回滚） <span id="ctxModalTokens" class="ctx-badge">0 tok</span></h2>
+          <h2><span data-i18n="modal_title">RWKV-7 隐状态原始上下文（实时同步回滚）</span> <span id="ctxModalTokens" class="ctx-badge">0 tok</span></h2>
           <div class="tab-actions">
-            <button id="btnModalCopyCtx" class="btn tiny ghost">复制原文</button>
-            <button id="btnModalClose" class="btn tiny danger">关闭</button>
+            <button id="btnModalCopyCtx" class="btn tiny ghost" data-i18n="btn_copy_raw">复制原文</button>
+            <button id="btnModalClose" class="btn tiny danger" data-i18n="btn_close">关闭</button>
           </div>
         </div>
         <div class="ctx-meta" id="ctxModalMeta">等待会话初始化...</div>

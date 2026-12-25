@@ -3,7 +3,7 @@
 [简体中文](README.md) | [English](README_EN.md)
 
 [![Release](https://img.shields.io/github/v/release/Nice0o0/RWKV-Full-Duplex?include_prereleases&label=Releases)](https://github.com/Nice0o0/RWKV-Full-Duplex/releases)
-[![HuggingFace](https://img.shields.io/badge/HuggingFace-Weights%20%26%2044MB%20Plugin-FFD21E?logo=huggingface&logoColor=black)](https://huggingface.co/Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex)
+[![HuggingFace](https://img.shields.io/badge/HuggingFace-Weights%20%26%20Plugins-FFD21E?logo=huggingface&logoColor=FFD21E)](https://huggingface.co/Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex)
 [![Engine](https://img.shields.io/badge/Engine-C%2B%2B20%20%2B%20CUDA%2012.9-00599C)](https://github.com/Nice0o0/RWKV-Infer4CUDA)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
@@ -18,73 +18,46 @@
 
 ## 核心架构与能力
 
-- **纯 C++20 零 Python 引擎 & 多后端可切换 TTS**：静态链接未修改的上游 `RWKV-Infer4CUDA`（0 行改动），便携包内置 CUDA / cuBLAS / ONNX Runtime / `sherpa-onnx` / WebRTC 动态库；基于 `libdatachannel` + `libopus` 保留浏览器原生回声消除，默认优先使用纯 Apache-2.0 **本地离线神经网络 TTS**（**Matcha-icefall-zh-en** 41–113 ms 极速 CPU 合成，内置标点/英文缩写归一化与 Windows SEH 防护，未下载本地模型时自动优雅回退云端 **Edge-TTS**），同时支持 **Kokoro-v1.1-zh**（103 音色）与**平滑流式 Edge-TTS**（按需预热首声 **238 – 343 ms**，中/英/粤/日/韩路由），支持在 Web UI 顶栏通话前及通话中一键无感热切换。
-- **44 MB 热插拔 L2 控制插件（`[L2-Plugin]`）**：100% 冻结官方 RWKV-7 2.9B 底座，仅通过 `34 MB` 富上下文投影器 + `10 MB` RWKV-7 State Tuning 初始状态（消融 `+12.9%`）+ `15 KB` 独立控制头（跳过 65536 词表 `lm_head`，单切片 GPU 仅 **8.8 – 9.1 ms**）实现原生轮次/抢话控制，支持跨官方底座零样本热插拔（`G1n` → `G1m` 零掉点）。
-- **SenseVoice 四头富感知与抗误打断护盾**：单次 CPU INT8 前向零额外显存同步提取 `[lang, emotion, event, itn]`，自动过滤咳嗽/喷嚏/叹气/BGM/掌声误打断，将非中性情绪无感注入 RWKV-7 状态引导共情回复，并配合 240 ms 全状态 Pre-roll、跨轮衰减重复惩罚与跨线程状态互斥锁保障长会话稳定。
-- **原生音频输入模态 v2.1.1（`[NativeAudio + L2-Plugin]`，Zero-ASR）**：提供 `13.65M` 参数（`52 MB`）纯 C++20 Eigen3 `NativeAudioAdapter`（CPU 仅 `14–18 ms`，与 PyTorch 数值对齐 `cos = 1.000000`），将 SenseVoice 4-Prompt 连续声学表征（8.33 Hz）直接注入 RWKV-7 2.9B `inputs_embeds`。v2.1.1 采用零额外显存在线冻结 G1n KL 自蒸馏 + 短麦底噪与双轮打断切话题清洗，实测 **`AISHELL-1` Test CER `0.86%`**、**`LibriSpeech` Val WER `6.48%`**、**短麦可靠度 `100%`（24/24）**、**打断切话题 `100%`（16/16）**、**纯文本 `text_iq_drift = -0.0561` 零退化**，并与 44 MB L2-Plugin 控场及 `< 1 ms` 回滚协同（生产通用对话亦可选零改动官方底座的默认 `L2-Plugin`）。
-- **Zero-VRAM State Ring Buffer 毫秒回滚与 Web 控制台**：在 `cudaHostAlloc` 页锁定内存维护 64 槽位完整状态快照（Capture **0.81 ms** / Restore **0.84–1.05 ms**，逐比特无损），抢话时精准回滚至用户听达最后一字；Web 控制台默认跟随系统浅色/深色主题（支持手动切换），内置播放进度 1:1 同步的三态字幕、实时 **`RWKV 原始上下文` 查看器**，以及通话中可热切换的独立 **自带降噪（NS/AGC）** 与 **回声消除（AEC）** 原始音频采集开关。
+- **纯 C++20 零 Python 引擎**：静态链接未修改的上游 `RWKV-Infer4CUDA`（0 行改动），便携包内置 CUDA / cuBLAS / ONNX Runtime / `sherpa-onnx` / WebRTC 依赖，仅需 NVIDIA 驱动（RTX 20–50，显存约 5.3 GB）解压即跑。
+- **44 MB 热插拔全双工控场（`L2-Plugin`，默认）**：100% 冻结官方 RWKV-7 2.9B 底座，以 `34 MB` 富上下文投影器 + `10 MB` State Tuning + `15 KB` 控制头实现 360 ms 轮次/抢话仲裁（GPU **8.8–9.1 ms**，跨 `G1n → G1m` 零掉点）；同次 SenseVoice CPU INT8 前向同步提取 `[lang, emotion, event, itn]`，过滤咳嗽/BGM 误打断并注入共情提示。
+- **零-ASR 原生音频输入 v2.1.1（`Native Audio-In`）**：通过 `52 MB` 纯 C++20 Eigen3 `NativeAudioAdapter`（CPU `14–18 ms`，对齐 PyTorch `cos = 1.000000`）将连续声学向量直接喂入 RWKV-7 `inputs_embeds`。经在线冻结 G1n KL 自蒸馏与短麦/打断切话题清洗，实测 **`AISHELL CER 0.86%`**、**短麦 & 切话题 `100%`**、**纯文本 `text_iq_drift = -0.0561` 零退化**。
+- **1 ms 无损回滚与多后端热切换 TTS**：在 Pinned CPU RAM 维护 64 槽位 State Ring Buffer（Capture **0.81 ms** / Restore **0.84 ms**，逐比特无损）；默认优先本地离线 **Matcha-zh-en**（41–113 ms，缺失模型自动回退 **Edge-TTS**），支持与 **Kokoro-v1.1-zh**（103 音色）及 **Edge-TTS** 通话中一键热切换。
+- **实时 WebRTC 控制台**：支持跟随系统的浅色/深色主题、中英文界面一键切换、播放进度 1:1 同步三态字幕、实时 `RWKV 原始上下文` 查看器，以及通话中可热切换的独立 **自带降噪（NS/AGC）** 与 **回声消除（AEC）** 原始音频开关。
 
-### L2-Plugin 与 L2-Hybrid 架构对照图
+### 系统总架构
 
-两种 L2 模式均基于**单份 RWKV-7 2.9B W8A16 权重 + 两个显存仅 10.81 MB 的隔离状态**（`_l2_ctrl_state` 专职每 360 ms 听觉轮次/打断控制，`_state` 隔离承接本地 SenseVoice 四头 CTC 字幕与 `< 1 ms` 状态回滚）：
-
-#### L2-Plugin 架构（44 MB 热插拔插件 + 100% 冻结官方原版 2.9B，默认推荐）
+单份 RWKV-7 2.9B W8A16 权重 + 两个仅 **10.81 MB** 的隔离隐状态（`_l2_ctrl_state` 负责 360 ms 实时听觉控场，`_state` 负责主对话与 `< 1 ms` 状态回滚）：
 
 ```mermaid
-flowchart LR
-    Mic["浏览器 WebRTC<br/>麦克风<br/>(AEC 16kHz)"] --> VAD["Silero VAD +<br/>近场门控 +<br/>PID Gate"]
-    VAD -->|"360ms 滑动窗<br/>(1.80s 左窗口)"| SV["SenseVoiceSmall<br/>ONNX (CPU INT8)<br/>+ 4-Prompt"]
-    SV -->|"6x512 声学帧 +<br/>[emo, event] 1024d"| Proj["Rich<br/>CausalProjector<br/>(34MB) -> 3x2560"]
-    Proj -->|"3 步<br/>forward_embeds_hidden_f16<br/>(8.8-9.1ms)"| Ctrl["冻结官方 2.9B +<br/>10MB State Tuning<br/>(_l2_ctrl_state)"]
-    Ctrl -->|"post-ln_out -><br/>15KB ctrl_head<br/>(3路 logits)"| Orch["DuplexOrchestrator<br/>全双工编排器"]
-    VAD -->|"整句/增量<br/>语音缓冲"| Rich["同份 SenseVoice ONNX<br/>+ 4-Prompt + 25MB CTC<br/>字幕/语种/情绪护盾"]
-    Rich --> Orch
-    Orch -->|"同份官方 2.9B<br/>主对话状态 _state<br/>(0% 智力损失)"| Chat["RWKV-7 2.9B<br/>流式生成 +<br/>StateRingBuffer<br/>(0.8ms DMA)"]
-    Chat -->|"多语种<br/>音色路由"| TTS["Edge-TTS / Matcha /<br/>Kokoro (本地离线)<br/>(ZH/EN/JA/KO/YUE)<br/>-> WebRTC 48kHz"]
-    Ctrl -.->|"实质抢话 -> 1ms 精准回滚"| Chat
+flowchart TB
+    Mic["浏览器 WebRTC 麦克风 (16 kHz · 可热切 NS/AGC 与 AEC)"] --> VAD["Silero VAD + 近场门控 + PID 静音冻结"]
+
+    VAD -->|"360ms 滑动窗"| CtrlSV["SenseVoiceSmall CPU INT8 + 44MB L2-Plugin"]
+    CtrlSV -->|"8.8–9.1 ms"| CtrlState["隔离控制态 _l2_ctrl_state (10.81 MB)<br/>3 路轮次 / 附和 / 抢话仲裁"]
+
+    VAD -->|"整句语音"| Mode{"主对话输入模态"}
+    Mode -->|"默认 L2-Plugin"| CtcPath["SenseVoice 四头 CTC 字幕<br/>+ 情绪 / 非人声事件护盾"]
+    Mode -->|"Native Audio-In v2.1.1"| AdpPath["52MB NativeAudioAdapter (Eigen3)<br/>Zero-ASR 连续向量直喂 inputs_embeds"]
+
+    CtcPath --> Orch["DuplexOrchestrator 全双工编排器"]
+    AdpPath --> Orch
+    CtrlState --> Orch
+
+    Orch --> Chat["RWKV-7 2.9B 主对话态 _state (10.81 MB)<br/>+ 64 槽位 Pinned RAM StateRingBuffer (0.8ms DMA)"]
+    CtrlState -.->|"实质抢话 -> 精准回滚至已听达字"| Chat
+    Chat --> TTS["热切换 TTS: Matcha (默认) / Kokoro / Edge-TTS -> WebRTC 48kHz"]
 ```
 
-#### L2-Hybrid 架构（LoRA 合并版 L2 2.9B 词表控制头 + 双状态融合）
+### 三种 L2 方案对比
 
-```mermaid
-flowchart LR
-    Mic["浏览器 WebRTC<br/>麦克风<br/>(AEC 16kHz)"] --> VAD["Silero VAD +<br/>近场门控 +<br/>PID Gate"]
-    VAD -->|"360ms 滑动窗<br/>(1.80s 左窗口)"| SV["SenseVoiceSmall<br/>ONNX (CPU INT8)<br/>纯声学无 4-Prompt"]
-    SV -->|"6x512<br/>纯声学帧"| Proj["CausalProjector<br/>(32MB) -><br/>3x2560"]
-    Proj -->|"5 步 (a_start+3+a_end)<br/>forward_embeds_f16<br/>(~14ms)"| Ctrl["LoRA 合并版<br/>L2 2.9B 控制状态<br/>(_l2_ctrl_state)"]
-    Ctrl -->|"LM Head 词表控制位<br/>(65532/65533/65534)<br/>+ 步进控制 Token"| Orch["DuplexOrchestrator<br/>全双工编排器"]
-    VAD -->|"整句/增量<br/>语音缓冲"| Rich["同份 SenseVoice ONNX<br/>+ 4-Prompt + 25MB CTC<br/>字幕/语种/情绪护盾"]
-    Rich --> Orch
-    Orch -->|"同份合并版 2.9B<br/>主对话状态 _state<br/>(与音频流隔离)"| Chat["RWKV-7 2.9B<br/>流式生成 +<br/>StateRingBuffer<br/>(0.8ms DMA)"]
-    Chat -->|"多语种<br/>音色路由"| TTS["Edge-TTS / Matcha /<br/>Kokoro (本地离线)<br/>(ZH/EN/JA/KO/YUE)<br/>-> WebRTC 48kHz"]
-    Ctrl -.->|"实质抢话 -> 1ms 精准回滚"| Chat
-```
+| 对比维度 | **L2-Plugin（默认推荐）** | **Native Audio-In v2.1.1（Zero-ASR）** | **L2-Hybrid（合并 LoRA 整权重）** |
+| :--- | :--- | :--- | :--- |
+| **底座改动与智力** | 官方原版 2.9B，**0 修改 / 0.00% 损失** | v2.1.1 在线 KL 自蒸馏整模型（纯文本零退化） | 合并 LoRA `r=32` + 尾部词表控制位 |
+| **主对话听觉输入** | SenseVoice 四头 CTC + 情绪/事件护盾 | `52 MB` `NativeAudioAdapter` 连续声学向量直喂 | SenseVoice 四头 CTC（可切换 `L2-Pure` 研究） |
+| **全双工控制脑** | `44 MB` 插件（State Tuning + `ctrl_head`，**~9 ms**） | 复用同一 `44 MB` `L2-Plugin` 控场（**~9 ms**） | LoRA + 完整 65536 词表 `lm_head`（**~14 ms**） |
+| **适用场景** | **通用生产首选**：最高智商、跨版本热插拔 | 端到端零-ASR 语音对话体验（`AISHELL 0.86%`） | 无需自备官方底座的 HF 整权重包 |
 
-| 核心差异 | **L2-Plugin（默认推荐）** | **L2-Hybrid（LoRA 合并版）** |
-| :--- | :--- | :--- |
-| **底座改动与智力影响** | **0 修改 / 0.00% 损失**（冻结官方原版 2.9B） | 合并 LoRA `r=32` + 尾部 6 个词表控制行 |
-| **控制脑与输出头** | **10 MB State Tuning** + **15 KB `ctrl_head`**（跳过 `lm_head`，**8.8–9.1 ms**） | LoRA 权重 + 完整 65536 词表 `lm_head` 读控制位（**~14 ms**） |
-| **音频投影输入** | `6×512` 声学帧 + **`[emo_vec, event_vec]` 1024d** 残差融合 | 仅 `6×512` 声学帧 |
-| **跨版本热插拔 / 依赖** | **支持跨官方底座零掉点**（需自备官方 2.9B + 44 MB 插件） | 绑定底座，HF 直接提供 **3.06 GB 整模型**（支持切 `L2-Pure`） |
-
-#### Native Audio-In + L2-Plugin 架构（零-ASR 连续音频向量直喂主对话）
-
-```mermaid
-flowchart LR
-    Mic["浏览器 WebRTC<br/>麦克风<br/>(AEC 16kHz)"] --> VAD["Silero VAD +<br/>近场门控 +<br/>PID Gate"]
-    VAD -->|"360ms 滑动窗"| CtrlSV["SenseVoiceSmall<br/>+ Rich Projector<br/>(34MB)"]
-    CtrlSV -->|"3步 hidden -> 15KB<br/>ctrl_head (9ms)"| Ctrl["L2-Plugin<br/>控场状态<br/>(_l2_ctrl_state)"]
-    VAD -->|"EOT / 打断整句"| UtSV["SenseVoiceSmall<br/>4-Prompt 编码<br/>[4+T, 512]"]
-    UtSV -->|"连续声学向量"| Adp["NativeAudioAdapter<br/>(52MB Eigen3, ~15ms)<br/>-> [4+ceil(T/2), 2560]"]
-    UtSV -.->|"零额外耗时复用<br/>仅作 UI 字幕与护盾"| Ctc["25MB CTC 字幕<br/>(不喂给 RWKV)"]
-    Ctrl --> Orch["DuplexOrchestrator<br/>全双工编排器"]
-    Adp -->|"forward_embeds_f16<br/>(零 ASR 直喂)"| Chat["RWKV-7 2.9B<br/>Native-Audio W8A16<br/>+ StateRingBuffer"]
-    Orch <--> Chat
-    Chat --> TTS["Edge-TTS / Matcha /<br/>Kokoro (本地离线)<br/>-> WebRTC 48kHz"]
-    Ctrl -.->|"实质抢话 -> 1ms 精准回滚"| Chat
-```
-
-> 完整设计推导与消融细节见 **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**；原生音频模态 v2.1.1 在线冻结 G1n KL 自蒸馏方案与实测见 **[docs/NATIVE_AUDIO_V2_PLAN.md](docs/NATIVE_AUDIO_V2_PLAN.md)**，早期 360h 特征管线与 C++20 对齐交接见 **[docs/NATIVE_AUDIO_HANDOVER.md](docs/NATIVE_AUDIO_HANDOVER.md)**。
+> 完整分层拓扑、状态机与消融实验见 **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**；原生音频 v2.1.1 在线自蒸馏方案与实测见 **[docs/NATIVE_AUDIO_V2_PLAN.md](docs/NATIVE_AUDIO_V2_PLAN.md)**，早期 360h 管线交接见 **[docs/NATIVE_AUDIO_HANDOVER.md](docs/NATIVE_AUDIO_HANDOVER.md)**。
 
 ---
 

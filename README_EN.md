@@ -3,7 +3,7 @@
 [English](README_EN.md) | [简体中文](README.md)
 
 [![Release](https://img.shields.io/github/v/release/Nice0o0/RWKV-Full-Duplex?include_prereleases&label=Releases)](https://github.com/Nice0o0/RWKV-Full-Duplex/releases)
-[![HuggingFace](https://img.shields.io/badge/HuggingFace-Weights%20%26%2044MB%20Plugin-FFD21E?logo=huggingface&logoColor=black)](https://huggingface.co/Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex)
+[![HuggingFace](https://img.shields.io/badge/HuggingFace-Weights%20%26%20Plugins-FFD21E?logo=huggingface&logoColor=FFD21E)](https://huggingface.co/Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex)
 [![Engine](https://img.shields.io/badge/Engine-C%2B%2B20%20%2B%20CUDA%2012.9-00599C)](https://github.com/Nice0o0/RWKV-Infer4CUDA)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
@@ -18,73 +18,46 @@ Built around a **pure C++20 zero-Python standalone runtime** and a **44 MB hot-p
 
 ## Architecture & Capabilities
 
-- **Pure C++20 Zero-Python Runtime & Multi-Backend Live-Switchable TTS**: statically links unmodified `RWKV-Infer4CUDA` (0 upstream edits) and bundles CUDA / cuBLAS / ONNX Runtime / `sherpa-onnx` / WebRTC libraries; implements bidirectional 48 kHz Opus audio (`libdatachannel` + `libopus`) preserving browser-native AEC/NS/AGC, defaulting to pure Apache-2.0 **local offline neural TTS** (**Matcha-icefall-zh-en** at 41–113 ms on CPU with built-in symbol/acronym normalization and Windows SEH protection, falling back gracefully to cloud **Edge-TTS** when local weights are not downloaded), alongside **Kokoro-v1.1-zh** (103 speakers) and **smooth streaming Edge-TTS** (**238 – 343 ms** warm TTFA, ZH/EN/YUE/JA/KO routing) — all hot-swappable directly from the Web UI top bar.
-- **44 MB Hot-Pluggable L2 Control Plugin (`[L2-Plugin]`)**: keeps the official RWKV-7 2.9B backbone 100% frozen, using a `34 MB` rich-context projector + `10 MB` RWKV-7 State Tuning initial state (`+12.9%` ablation lift) + `15 KB` linear control head (bypassing the 65536-vocab `lm_head`, **8.8 – 9.1 ms** GPU step) with zero-shot cross-version drop-in transfer (`G1n` → `G1m` with 0.00% drop).
-- **SenseVoice 4-Header Rich Perception & Noise Shield**: extracts `[lang, emotion, event, itn]` from the same CPU INT8 pass with zero extra VRAM, blocking false triggers from cough/sneeze/breath/BGM/applause, injecting non-neutral empathy cues silently into the RWKV-7 state, and pairing continuous 240 ms pre-roll, decaying cross-turn repetition penalties, and mutex-guarded audio history for long-session stability.
-- **Native Audio-In Modality v2.1.1 (`[NativeAudio + L2-Plugin]`, Zero-ASR)**: adds a `13.65M`-param (`52 MB`) pure C++20 Eigen3 `NativeAudioAdapter` (`14–18 ms` CPU, `cos = 1.000000` parity vs PyTorch) that feeds SenseVoice 4-prompt continuous speech embeddings (8.33 Hz) straight into RWKV-7 2.9B `inputs_embeds` with zero ASR text input. Trained via zero-extra-VRAM online frozen-G1n KL self-distillation plus short real-mic and 2-turn barge-in topic-pivot polish, v2.1.1 achieves **`0.86%` `AISHELL-1` Test CER**, **`6.48%` `LibriSpeech` Val WER**, **`100%` (24/24) short-mic reliability**, **`100%` (16/16) barge-in topic-pivot accuracy**, and **`-0.0561` pure-text `text_iq_drift`** (zero text IQ degradation) while cooperating with the 44 MB L2-Plugin controller and `< 1 ms` rollback.
-- **Zero-VRAM State Ring Buffer & Web Console**: retains 64 full RWKV-7 snapshots in `cudaHostAlloc` pinned host RAM (Capture **0.81 ms** / Restore **0.84–1.05 ms**, bit-exact `max_abs_diff == 0.0`) for playback-PTS rollback on barge-in; the Web UI defaults to following OS Light/Dark theme (with manual toggle), provides playback-synced three-state subtitles and a rollback-synced **RWKV Raw Context Inspector**, and exposes live hot-switchable **Noise Suppression (NS/AGC)** and **Echo Cancellation (AEC)** toggles for raw audio capture.
+- **Pure C++20 Zero-Python Engine**: statically links unmodified `RWKV-Infer4CUDA` (0 upstream edits) and bundles CUDA / cuBLAS / ONNX Runtime / `sherpa-onnx` / WebRTC dependencies — extract and run with only an NVIDIA GPU driver (RTX 20–50, ~5.3 GB VRAM).
+- **44 MB Hot-Pluggable Turn-Taking (`L2-Plugin`, Default)**: keeps the official RWKV-7 2.9B backbone 100% frozen, using a `34 MB` rich-context projector + `10 MB` State Tuning + `15 KB` linear control head for 360 ms turn/barge-in arbitration (**8.8–9.1 ms** GPU step, zero-shot `G1n → G1m` drop-in); the same SenseVoice CPU INT8 pass extracts `[lang, emotion, event, itn]` to block cough/BGM false triggers and inject empathy cues.
+- **Zero-ASR Native Audio-In v2.1.1 (`Native Audio-In`)**: feeds continuous speech embeddings directly into RWKV-7 `inputs_embeds` via a `52 MB` C++20 Eigen3 `NativeAudioAdapter` (`14–18 ms` CPU, `cos = 1.000000` vs PyTorch). Trained with online frozen-G1n KL self-distillation plus short-mic & barge-in topic-pivot polish, achieving **`0.86%` AISHELL CER**, **`100%` short-mic & topic-pivot accuracy**, and **`-0.0561` pure-text `text_iq_drift`** (zero text IQ loss).
+- **1 ms Bit-Exact State Rollback & Live-Switchable TTS**: keeps 64 full RWKV-7 snapshots in Pinned CPU RAM (Capture **0.81 ms** / Restore **0.84 ms**, bit-exact); defaults to offline **Matcha-zh-en** (41–113 ms CPU, graceful fallback to **Edge-TTS** if omitted), hot-swappable live with **Kokoro-v1.1-zh** (103 voices) and **Edge-TTS**.
+- **Real-Time WebRTC Console**: follows OS Light/Dark theme by default, offers instant **ZH / EN** UI language switching, playback-synced three-state subtitles, a live **RWKV Raw Context Inspector**, and mid-call hot-switchable **Noise Suppression (NS/AGC)** and **Echo Cancellation (AEC)** raw-audio toggles.
 
-### L2-Plugin vs. L2-Hybrid Architecture Diagrams
+### System Overview
 
-Both L2 modes share **one RWKV-7 2.9B W8A16 model with two isolated 10.81 MB states** (`_l2_ctrl_state` runs the 360 ms acoustic turn-taking loop; `_state` handles isolated SenseVoice 4-header CTC chat with `< 1 ms` rollback):
-
-#### L2-Plugin Architecture (44 MB Hot-Pluggable Plugin + 100% Frozen Official 2.9B — Recommended Default)
+One RWKV-7 2.9B W8A16 model shared across two isolated **10.81 MB** recurrent states (`_l2_ctrl_state` runs the 360 ms acoustic controller; `_state` drives chat generation and `< 1 ms` rollback):
 
 ```mermaid
-flowchart LR
-    Mic["Browser WebRTC<br/>Mic<br/>(AEC 16kHz)"] --> VAD["Silero VAD +<br/>Near-field Gate +<br/>PID Gate"]
-    VAD -->|"360ms Sliding Window<br/>(1.80s Lookback)"| SV["SenseVoiceSmall<br/>ONNX (CPU INT8)<br/>+ 4-Prompt"]
-    SV -->|"6x512 Speech +<br/>[emo, event] 1024d"| Proj["Rich<br/>CausalProjector<br/>(34MB) -> 3x2560"]
-    Proj -->|"3-step<br/>forward_embeds_hidden_f16<br/>(8.8-9.1ms)"| Ctrl["Frozen Official 2.9B +<br/>10MB State Tuning<br/>(_l2_ctrl_state)"]
-    Ctrl -->|"post-ln_out -><br/>15KB ctrl_head<br/>(3-way logits)"| Orch["DuplexOrchestrator"]
-    VAD -->|"Utterance<br/>PCM Buffer"| Rich["Shared SenseVoice ONNX<br/>+ 4-Prompt + 25MB CTC<br/>Text / Lang / Emotion Shield"]
-    Rich --> Orch
-    Orch -->|"Shared Official 2.9B<br/>Main State _state<br/>(0% text loss)"| Chat["RWKV-7 2.9B<br/>Streaming +<br/>StateRingBuffer<br/>(0.8ms DMA)"]
-    Chat -->|"Multilingual<br/>Voice Routing"| TTS["Edge-TTS / Matcha /<br/>Kokoro (Local Offline)<br/>(ZH/EN/JA/KO/YUE)<br/>-> WebRTC 48kHz"]
-    Ctrl -.->|"Substantive Barge-in -> 1ms Rollback"| Chat
+flowchart TB
+    Mic["Browser WebRTC Mic (16 kHz · Live NS/AGC & AEC Toggles)"] --> VAD["Silero VAD + Near-Field Gate + PID Silence Freeze"]
+
+    VAD -->|"360ms Sliding Window"| CtrlSV["SenseVoiceSmall CPU INT8 + 44MB L2-Plugin"]
+    CtrlSV -->|"8.8–9.1 ms"| CtrlState["Isolated Control State _l2_ctrl_state (10.81 MB)<br/>3-Way Turn / Backchannel / Barge-In Arbitration"]
+
+    VAD -->|"Utterance PCM"| Mode{"Chat Input Modality"}
+    Mode -->|"Default L2-Plugin"| CtcPath["SenseVoice 4-Header CTC Caption<br/>+ Emotion & Non-Speech Shield"]
+    Mode -->|"Native Audio-In v2.1.1"| AdpPath["52MB NativeAudioAdapter (Eigen3)<br/>Zero-ASR Continuous Embeddings -> inputs_embeds"]
+
+    CtcPath --> Orch["DuplexOrchestrator"]
+    AdpPath --> Orch
+    CtrlState --> Orch
+
+    Orch --> Chat["RWKV-7 2.9B Main State _state (10.81 MB)<br/>+ 64-Slot Pinned RAM StateRingBuffer (0.8ms DMA)"]
+    CtrlState -.->|"Substantive Barge-In -> Rollback to Heard Word"| Chat
+    Chat --> TTS["Live-Switchable TTS: Matcha (Default) / Kokoro / Edge-TTS -> WebRTC 48kHz"]
 ```
 
-#### L2-Hybrid Architecture (Merged LoRA L2 2.9B Vocab Control Head + Dual-State Fusion)
+### Comparison of L2 Audio Modes
 
-```mermaid
-flowchart LR
-    Mic["Browser WebRTC<br/>Mic<br/>(AEC 16kHz)"] --> VAD["Silero VAD +<br/>Near-field Gate +<br/>PID Gate"]
-    VAD -->|"360ms Sliding Window<br/>(1.80s Lookback)"| SV["SenseVoiceSmall<br/>ONNX (CPU INT8)<br/>Acoustic Only (No 4-Prompt)"]
-    SV -->|"6x512<br/>Acoustic Frames"| Proj["CausalProjector<br/>(32MB) -><br/>3x2560"]
-    Proj -->|"5-step (a_start+3+a_end)<br/>forward_embeds_f16<br/>(~14ms)"| Ctrl["Merged LoRA<br/>L2 2.9B Control State<br/>(_l2_ctrl_state)"]
-    Ctrl -->|"LM Head Vocab IDs<br/>(65532/65533/65534)<br/>+ Step Control Token"| Orch["DuplexOrchestrator"]
-    VAD -->|"Utterance<br/>PCM Buffer"| Rich["Shared SenseVoice ONNX<br/>+ 4-Prompt + 25MB CTC<br/>Text / Lang / Emotion Shield"]
-    Rich --> Orch
-    Orch -->|"Shared Merged 2.9B<br/>Main State _state<br/>(Isolated from Ctrl)"| Chat["RWKV-7 2.9B<br/>Streaming +<br/>StateRingBuffer<br/>(0.8ms DMA)"]
-    Chat -->|"Multilingual<br/>Voice Routing"| TTS["Edge-TTS / Matcha /<br/>Kokoro (Local Offline)<br/>(ZH/EN/JA/KO/YUE)<br/>-> WebRTC 48kHz"]
-    Ctrl -.->|"Substantive Barge-in -> 1ms Rollback"| Chat
-```
+| Dimension | **L2-Plugin (Recommended Default)** | **Native Audio-In v2.1.1 (Zero-ASR)** | **L2-Hybrid (Merged LoRA)** |
+| :--- | :--- | :--- | :--- |
+| **Backbone & Text IQ** | Unmodified official 2.9B (**0 edits / 0.00% loss**) | v2.1.1 online KL self-distilled model (zero text IQ loss) | Merged LoRA `r=32` + trailing vocab control rows |
+| **Chat Audio Input** | SenseVoice 4-header CTC + emotion/event shield | `52 MB` `NativeAudioAdapter` continuous embeddings | SenseVoice 4-header CTC (or `L2-Pure` research mode) |
+| **Turn Controller** | `44 MB` plugin (State Tuning + `ctrl_head`, **~9 ms**) | Reuses the same `44 MB` `L2-Plugin` (**~9 ms**) | LoRA + full 65536-vocab `lm_head` (**~14 ms**) |
+| **Best For** | **Production default**: peak intelligence, cross-version drop-in | End-to-end Zero-ASR speech chat (`0.86%` AISHELL CER) | All-in-one HF weights without external backbone |
 
-| Key Difference | **L2-Plugin (Recommended Default)** | **L2-Hybrid (Merged LoRA)** |
-| :--- | :--- | :--- |
-| **Backbone Edits & Text Loss** | **Zero edits / 0.00% loss** (frozen official 2.9B) | Merged LoRA `r=32` + 6 trailing vocab control rows |
-| **Controller & Readout** | **10 MB State Tuning** + **15 KB `ctrl_head`** (skips `lm_head`, **8.8–9.1 ms**) | LoRA weights + full 65536-vocab `lm_head` readout (**~14 ms**) |
-| **Projector Input** | `6×512` acoustic + **`[emo_vec, event_vec]` 1024d** residual | `6×512` acoustic frames only |
-| **Transfer & Packaging** | **Zero-shot cross-version drop-in** (official 2.9B + 44 MB plugin) | Tied to base; HF ships **3.06 GB all-in-one** (supports `L2-Pure`) |
-
-#### Native Audio-In + L2-Plugin Architecture (Zero-ASR Continuous Audio Embeddings)
-
-```mermaid
-flowchart LR
-    Mic["Browser WebRTC<br/>Mic<br/>(AEC 16kHz)"] --> VAD["Silero VAD +<br/>Near-field Gate +<br/>PID Gate"]
-    VAD -->|"360ms Sliding Window"| CtrlSV["SenseVoiceSmall<br/>+ Rich Projector<br/>(34MB)"]
-    CtrlSV -->|"3-step hidden -> 15KB<br/>ctrl_head (9ms)"| Ctrl["L2-Plugin<br/>Control State<br/>(_l2_ctrl_state)"]
-    VAD -->|"EOT / Barge-in Utterance"| UtSV["SenseVoiceSmall<br/>4-Prompt Encoder<br/>[4+T, 512]"]
-    UtSV -->|"Continuous Embeddings"| Adp["NativeAudioAdapter<br/>(52MB Eigen3, ~15ms)<br/>-> [4+ceil(T/2), 2560]"]
-    UtSV -.->|"Zero-cost reuse<br/>UI caption & shield only"| Ctc["25MB CTC Caption<br/>(Not fed to RWKV)"]
-    Ctrl --> Orch["DuplexOrchestrator"]
-    Adp -->|"forward_embeds_f16<br/>(Zero-ASR Audio-In)"| Chat["RWKV-7 2.9B<br/>Native-Audio W8A16<br/>+ StateRingBuffer"]
-    Orch <--> Chat
-    Chat --> TTS["Edge-TTS / Matcha /<br/>Kokoro (Local Offline)<br/>-> WebRTC 48kHz"]
-    Ctrl -.->|"Substantive Barge-in -> 1ms Rollback"| Chat
-```
-
-> See full design rationale & ablations in **[docs/ARCHITECTURE_EN.md](docs/ARCHITECTURE_EN.md)**; Native Audio-In v2.1.1 online frozen-G1n KL self-distillation & benchmarks live in **[docs/NATIVE_AUDIO_V2_PLAN.md](docs/NATIVE_AUDIO_V2_PLAN.md)**, and the 360h feature pipeline & C++20 handover live in **[docs/NATIVE_AUDIO_HANDOVER.md](docs/NATIVE_AUDIO_HANDOVER.md)**.
+> See full layered topology, FSM details & ablations in **[docs/ARCHITECTURE_EN.md](docs/ARCHITECTURE_EN.md)**; Native Audio-In v2.1.1 online self-distillation & benchmarks in **[docs/NATIVE_AUDIO_V2_PLAN.md](docs/NATIVE_AUDIO_V2_PLAN.md)**; earlier 360h handover in **[docs/NATIVE_AUDIO_HANDOVER.md](docs/NATIVE_AUDIO_HANDOVER.md)**.
 
 ---
 
