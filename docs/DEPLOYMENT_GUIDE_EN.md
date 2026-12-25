@@ -35,7 +35,7 @@ All pre-trained assets are hosted at 🤗 **[Nice0o0/RWKV7-G1n-2.9B-L2-FullDuple
 
 ### Mode 1: `L2-Plugin` (Recommended Default — C++20 & Python)
 
-Attaches the 44 MB plugin to any unmodified official RWKV-7 2.9B backbone (0% text degradation, cross-version compatible):
+Attaches the 44 MB plugin to any unmodified official RWKV-7 2.9B backbone (read-only official weights, cross-version compatible):
 
 ```bash
 # C++20 portable or source build (optional mirror: --hf-endpoint https://hf-mirror.com)
