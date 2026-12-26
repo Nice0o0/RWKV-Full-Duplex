@@ -570,7 +570,50 @@ int main(int argc, char** argv) {
         std::cerr << "[FAIL] restore_snapshot invalidate_after did not remove anchor!\n";
         return 1;
       }
-      std::cout << "[PASS] StateRingManager: dedup, empty-full preservation, future invalidation & direct restore verified.\n";
+
+      // Smart slot allocation: empty-slot reuse, prior-turn-first eviction, active is_turn_start
+      // preservation, turn_id=-1 exclusion, and no-forward-jump guard.
+      StateRingManager small_ring(*engine, 4);
+      auto t1_s0 = small_ring.capture(*st, 1, 10, "", true, true, "t1_start");
+      auto t1_s1 = small_ring.capture(*st, 1, 15, "T1句1。", false, false, "t1_c1");
+      small_ring.bind_audio_pts(t1_s1.snapshot_id, 0.0, 500.0);
+      auto t1_tmp = small_ring.capture(*st, -1, 16, "", false, false, "temp_anchor");
+      // Free t1_tmp -> next capture MUST reuse its freed slot without evicting t1_s0 or t1_s1
+      if (!small_ring.invalidate_snapshot(t1_tmp.snapshot_id)) {
+        std::cerr << "[FAIL] Failed to invalidate temp anchor!\n";
+        return 1;
+      }
+      auto t2_s0 = small_ring.capture(*st, 2, 20, "", true, true, "t2_start");
+      auto t2_s1 = small_ring.capture(*st, 2, 25, "T2句1。", false, false, "t2_c1");
+      small_ring.bind_audio_pts(t2_s1.snapshot_id, 500.0, 1000.0);
+      // Ring is now full (4/4: t1_s0, t1_s1, t2_s0, t2_s1). Next 5 Turn-2 captures + temp anchors
+      // must evict Turn 1 first, then oldest non-start Turn-2 slots, NEVER evicting t2_s0!
+      for (int k = 2; k <= 6; ++k) {
+        auto tmp_a = small_ring.capture(*st, -1, 25 + k, "", false, false, "tmp_loop");
+        auto ck = small_ring.capture(*st, 2, 25 + k, "T2句" + std::to_string(k) + "。", false, false, "t2_ck");
+        small_ring.bind_audio_pts(ck.snapshot_id, 500.0 * k, 500.0 * (k + 1));
+        small_ring.invalidate_snapshot(tmp_a.snapshot_id);
+      }
+      // Mid-Clause-1 playback (played_ms = 600 < 1000) MUST still find t2_s0 (is_turn_start)!
+      auto found_t2_start = small_ring.find_snapshot_for_pts(600.0, 2);
+      if (!found_t2_start.has_value() || !found_t2_start->is_turn_start ||
+          found_t2_start->snapshot_id != t2_s0.snapshot_id) {
+        std::cerr << "[FAIL] Active turn's is_turn_start was evicted under ring wrap-around!\n";
+        return 1;
+      }
+      // No-forward-jump guard & turn_id=-1 exclusion when turn_id is nullopt
+      StateRingManager future_ring(*engine, 4);
+      auto future_only = future_ring.capture(*st, 5, 30, "未来句。", false, false, "future_ctx");
+      future_ring.bind_audio_pts(future_only.snapshot_id, 1000.0, 2000.0);
+      auto tmp_neg = future_ring.capture(*st, -1, 29, "", false, false, "neg_anchor");
+      (void)tmp_neg;
+      auto must_be_null = future_ring.find_snapshot_for_pts(500.0, std::nullopt);
+      if (must_be_null.has_value()) {
+        std::cerr << "[FAIL] find_snapshot_for_pts jumped forward or picked turn_id=-1 anchor! snap="
+                  << must_be_null->snapshot_id << " turn=" << must_be_null->turn_id << "\n";
+        return 1;
+      }
+      std::cout << "[PASS] StateRingManager: dedup, empty-full, future invalidation, smart eviction & no-forward-jump verified.\n";
     }
 
     // Verify SenseVoiceRichResult bilingual emotion/event prompt tags (EN vs ZH)
@@ -648,7 +691,8 @@ int main(int argc, char** argv) {
       };
       class ScriptedRingPool final : public RwkvRingPool {
        public:
-        explicit ScriptedRingPool(int cap) : cap_(cap), slots_(static_cast<size_t>(cap)) {}
+        ScriptedRingPool(int cap, std::mutex* mu, std::vector<int>* last_restored)
+            : cap_(cap), slots_(static_cast<size_t>(cap)), mu_(mu), last_restored_(last_restored) {}
         int capacity() const override { return cap_; }
         uint64_t bytes_per_slot() const override { return 4096; }
         double capture(int idx, const RwkvState& src) override {
@@ -656,12 +700,19 @@ int main(int argc, char** argv) {
           return 0.05;
         }
         double restore(int idx, RwkvState& dst, bool) override {
-          dynamic_cast<ScriptedState&>(dst) = slots_.at(static_cast<size_t>(idx));
+          const auto& snap = slots_.at(static_cast<size_t>(idx));
+          dynamic_cast<ScriptedState&>(dst) = snap;
+          if (mu_ && last_restored_) {
+            std::lock_guard<std::mutex> lk(*mu_);
+            *last_restored_ = snap.history_tokens;
+          }
           return 0.05;
         }
        private:
         int cap_;
         std::vector<ScriptedState> slots_;
+        std::mutex* mu_ = nullptr;
+        std::vector<int>* last_restored_ = nullptr;
       };
       class ScriptedEngine final : public RwkvEngine {
        public:
@@ -759,10 +810,19 @@ int main(int argc, char** argv) {
           return script_[s.sample_idx++];
         }
         std::unique_ptr<RwkvRingPool> create_ring_pool(int cap) const override {
-          return std::make_unique<ScriptedRingPool>(cap);
+          return std::make_unique<ScriptedRingPool>(cap, &mu_, &last_restored_tokens_);
+        }
+        std::string last_restored_decoded() const {
+          std::vector<int> toks;
+          {
+            std::lock_guard<std::mutex> lk(mu_);
+            toks = last_restored_tokens_;
+          }
+          return decode(toks);
         }
        private:
         mutable std::mutex mu_;
+        mutable std::vector<int> last_restored_tokens_;
         RwkvModelInfo info_;
         std::unordered_map<int, std::string> id_to_piece_;
         std::vector<int> script_;
@@ -924,7 +984,7 @@ int main(int argc, char** argv) {
       }
 
       // (e) Clause-aligned snapshot: single token spanning clause boundary ("甲句。未播部分")
-      //     must bind Clause 1's snapshot strictly to "甲句。" without leaking pending_text()!
+      //     must align BOTH rwkv_context AND GPU/mock RNN state strictly to "甲句。"!
       const double t4_base_pts = s_sink.get_sent_pts_ms();
       s_sink.set_playing(true);
       s_sink.set_idle_ms(0.0);
@@ -934,15 +994,96 @@ int main(int argc, char** argv) {
       // Clause 1 = [t4_base_pts, t4_base_pts+200], Clause 2 = [t4_base_pts+200, t4_base_pts+400]
       s_orch.update_client_played_ms(t4_base_pts + 250.0);
       auto rb_boundary = s_orch.force_barge_in();
+      const std::string restored_e = s_engine.last_restored_decoded();
       if (!rb_boundary.has_value() || rb_boundary->kept_text != "甲句。" ||
-          rb_boundary->discarded_text != "未播部分") {
-        std::cerr << "[FAIL] Clause-aligned snapshot leaked pending_text! kept=\""
-                  << (rb_boundary ? rb_boundary->kept_text : "<null>") << "\" discarded=\""
-                  << (rb_boundary ? rb_boundary->discarded_text : "<null>") << "\"\n";
+          rb_boundary->discarded_text != "未播部分" ||
+          rb_boundary->target_meta.rwkv_context.find("未播部分") != std::string::npos ||
+          restored_e.find("未播部分") != std::string::npos ||
+          restored_e.size() < std::string("甲句。").size() ||
+          restored_e.compare(restored_e.size() - std::string("甲句。").size(),
+                             std::string("甲句。").size(), "甲句。") != 0) {
+        std::cerr << "[FAIL] Clause-aligned snapshot leaked pending_text into state/context! kept=\""
+                  << (rb_boundary ? rb_boundary->kept_text : "<null>") << "\" ctx=\""
+                  << (rb_boundary ? rb_boundary->target_meta.rwkv_context : "<null>")
+                  << "\" restored_state=\"" << restored_e << "\"\n";
         return 1;
       }
+
+      // (f) Multi-clause single token ("<think>甲句。</think>\n\n", "甲句。乙句。"):
+      //     rehearsed text inside <think> must NOT alias real clause, and rollback to Clause 1
+      //     must restore exact RNN state ending strictly at "甲句。" with zero "乙句。"!
+      const double t5_base_pts = s_sink.get_sent_pts_ms();
+      s_sink.set_playing(true);
+      s_sink.set_idle_ms(0.0);
+      s_engine.set_scripted_pieces({" ", "<think>甲句。</think>\n\n", "甲句。乙句。"});
+      s_orch.handle_text_turn("测试多句单token回退");
+      std::this_thread::sleep_for(std::chrono::milliseconds(250));
+      s_orch.update_client_played_ms(t5_base_pts + 250.0);
+      auto rb_multi = s_orch.force_barge_in();
+      const std::string restored_f = s_engine.last_restored_decoded();
+      if (!rb_multi.has_value() || rb_multi->kept_text != "甲句。" ||
+          rb_multi->discarded_text != "乙句。" ||
+          rb_multi->target_meta.rwkv_context.find("</think>") == std::string::npos ||
+          rb_multi->target_meta.rwkv_context.find("乙句。") != std::string::npos ||
+          restored_f.find("</think>") == std::string::npos ||
+          restored_f.find("乙句。") != std::string::npos ||
+          restored_f.compare(restored_f.size() - std::string("甲句。").size(),
+                             std::string("甲句。").size(), "甲句。") != 0) {
+        std::cerr << "[FAIL] Multi-clause single-token exact replay failed! kept=\""
+                  << (rb_multi ? rb_multi->kept_text : "<null>") << "\" ctx=\""
+                  << (rb_multi ? rb_multi->target_meta.rwkv_context : "<null>")
+                  << "\" restored_state=\"" << restored_f << "\"\n";
+        return 1;
+      }
+
+      // (g1) Single '\n' clause-split promotes pre_nl_snap_id so rollback state has NO trailing '\n'
+      const double t6_base_pts = s_sink.get_sent_pts_ms();
+      s_sink.set_playing(true);
+      s_sink.set_idle_ms(0.0);
+      s_engine.set_scripted_pieces({" ", "第一行", "\n", "第二行。"});
+      s_orch.handle_text_turn("测试换行提升");
+      std::this_thread::sleep_for(std::chrono::milliseconds(250));
+      s_orch.update_client_played_ms(t6_base_pts + 250.0);
+      auto rb_nl = s_orch.force_barge_in();
+      const std::string restored_g = s_engine.last_restored_decoded();
+      if (!rb_nl.has_value() || rb_nl->kept_text != "第一行" ||
+          rb_nl->discarded_text != "第二行。" ||
+          rb_nl->target_meta.rwkv_context.empty() ||
+          rb_nl->target_meta.rwkv_context.back() == '\n' ||
+          restored_g.empty() || restored_g.back() == '\n' ||
+          restored_g.find("第二行") != std::string::npos) {
+        std::cerr << "[FAIL] Single '\\n' pre_nl promotion failed! kept=\""
+                  << (rb_nl ? rb_nl->kept_text : "<null>") << "\" ctx=\""
+                  << (rb_nl ? rb_nl->target_meta.rwkv_context : "<null>")
+                  << "\" restored_state=\"" << restored_g << "\"\n";
+        return 1;
+      }
+
+      // (g2) Promoted pre_nl snapshot followed immediately by "\nAssistant: 幻觉" role_stop
+      //      must keep "第一行" in TTS & restore clean state without invalidating promoted snapshot!
+      {
+        std::lock_guard<std::mutex> lk(s_mu);
+        spoken_clauses.clear();
+      }
+      s_sink.set_playing(false);
+      s_engine.set_scripted_pieces({" ", "第一行", "\n", "Assistant", ": 幻觉"});
+      s_orch.handle_text_turn("测试换行后角色截断");
+      s_orch.wait_active_turn_done(5000);
+      std::string joined_g2;
+      {
+        std::lock_guard<std::mutex> lk(s_mu);
+        for (const auto& c : spoken_clauses) joined_g2 += c;
+      }
+      const std::string restored_g2 = s_engine.last_restored_decoded();
+      if (joined_g2 != "第一行" || restored_g2.empty() || restored_g2.back() == '\n' ||
+          restored_g2.find("Assistant: 幻觉") != std::string::npos) {
+        std::cerr << "[FAIL] Promoted pre_nl + role_stop check failed! tts=\"" << joined_g2
+                  << "\" restored_state=\"" << restored_g2 << "\"\n";
+        return 1;
+      }
+
       s_orch.close();
-      std::cout << "[PASS] Scripted DuplexOrchestrator: IDLE no-op, <think>+role_stop rollback, zero-drop rem, & tail jitter decay verified.\n";
+      std::cout << "[PASS] Scripted DuplexOrchestrator: IDLE no-op, <think>+role_stop, exact replay & pre_nl promotion verified.\n";
     }
 
     // Verify RWKV-Infer4CUDA >= 0.1.1 TokenHistory decay_sampler() does not corrupt FP16 {presence, count}

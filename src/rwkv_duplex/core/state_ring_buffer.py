@@ -67,6 +67,49 @@ class StateRingBuffer:
     def used_slots(self) -> int:
         return len(self._id_to_slot)
 
+    def _allocate_slot(self, incoming_turn_id: int) -> int:
+        # 1. Prefer reusing any empty slot (freed by invalidate_snapshot / _invalidate_future)
+        for i in range(self._capacity):
+            idx = (self._write_cursor + i) % self._capacity
+            if self._slots[idx] is None:
+                self._write_cursor = (idx + 1) % self._capacity
+                return idx
+
+        # Protect the active turn (when capturing temp anchors with turn_id < 0, protect max turn_id)
+        protected_turn_id = incoming_turn_id
+        if protected_turn_id < 0:
+            for meta in self._slots:
+                if meta is not None and meta.turn_id > protected_turn_id:
+                    protected_turn_id = meta.turn_id
+
+        # 2. Evict oldest snapshot belonging to a prior turn before touching the active turn
+        best_other_idx = -1
+        best_other_id = 0
+        for idx, meta in enumerate(self._slots):
+            if meta is not None and meta.turn_id >= 0 and meta.turn_id != protected_turn_id:
+                if best_other_idx < 0 or meta.snapshot_id < best_other_id:
+                    best_other_idx = idx
+                    best_other_id = meta.snapshot_id
+        if best_other_idx >= 0:
+            self._write_cursor = (best_other_idx + 1) % self._capacity
+            return best_other_idx
+
+        # 3. All slots belong to active turn / temp anchors: NEVER evict active turn's is_turn_start!
+        best_same_idx = -1
+        best_same_id = 0
+        for idx, meta in enumerate(self._slots):
+            if meta is not None and not (meta.turn_id == protected_turn_id and meta.is_turn_start):
+                if best_same_idx < 0 or meta.snapshot_id < best_same_id:
+                    best_same_idx = idx
+                    best_same_id = meta.snapshot_id
+        if best_same_idx >= 0:
+            self._write_cursor = (best_same_idx + 1) % self._capacity
+            return best_same_idx
+
+        idx = self._write_cursor
+        self._write_cursor = (self._write_cursor + 1) % self._capacity
+        return idx
+
     def capture(
         self,
         state: Any,
@@ -78,8 +121,7 @@ class StateRingBuffer:
         rwkv_context: str = "",
     ) -> StateSnapshotMeta:
         """Capture an isolated snapshot of GPU RWKV-7 state into Pinned CPU RAM."""
-        slot_index = self._write_cursor
-        self._write_cursor = (self._write_cursor + 1) % self._capacity
+        slot_index = self._allocate_slot(turn_id)
 
         old = self._slots[slot_index]
         if old is not None:
@@ -147,6 +189,17 @@ class StateRingBuffer:
                 self._id_to_slot.pop(meta.snapshot_id, None)
                 self._slots[idx] = None
 
+    def promote_snapshot(
+        self, snapshot_id: int, new_turn_id: int, new_committed_text: str
+    ) -> StateSnapshotMeta | None:
+        """Promote an internal pre-newline anchor into a real PTS-bindable clause snapshot."""
+        meta = self.get_meta(snapshot_id)
+        if meta is None:
+            return None
+        meta.turn_id = new_turn_id
+        meta.committed_text = new_committed_text
+        return meta
+
     def invalidate_snapshot(self, snapshot_id: int) -> bool:
         slot_idx = self._id_to_slot.pop(snapshot_id, None)
         if slot_idx is None:
@@ -193,7 +246,10 @@ class StateRingBuffer:
         3. Fallback to oldest snapshot overall if none have PTS yet.
         """
         candidates = [
-            m for m in self._slots if m is not None and (turn_id is None or m.turn_id == turn_id)
+            m
+            for m in self._slots
+            if m is not None
+            and ((m.turn_id == turn_id) if turn_id is not None else (m.turn_id >= 0))
         ]
         if not candidates:
             return None
@@ -209,6 +265,8 @@ class StateRingBuffer:
         if turn_starts:
             return turn_starts[-1]
 
+        if candidates[0].end_pts_ms is not None and candidates[0].end_pts_ms > played_ms:
+            return None
         return candidates[0]
 
     def rollback_to_snapshot(

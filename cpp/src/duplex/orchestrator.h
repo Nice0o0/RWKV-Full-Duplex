@@ -146,6 +146,7 @@ class DuplexOrchestrator {
     std::atomic<bool> gen_done{false};
     std::atomic<bool> tts_done{false};
     std::atomic<bool> completed{false};
+    std::atomic<bool> state_modified{false};
     double started_at_ms = 0.0;
     bool first_audio_sent = false;
     std::string preferred_tts_lang;

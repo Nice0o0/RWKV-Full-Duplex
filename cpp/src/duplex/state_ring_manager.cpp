@@ -14,6 +14,66 @@ StateRingManager::StateRingManager(const RwkvEngine& engine, int capacity)
   pool_ = engine.create_ring_pool(capacity);
 }
 
+int StateRingManager::allocate_slot_locked(int incoming_turn_id) {
+  // 1. Reuse any free slot (e.g. freed by invalidate_snapshot / invalidate_future_locked)
+  for (int i = 0; i < capacity_; ++i) {
+    const int idx = (write_cursor_ + i) % capacity_;
+    if (!slots_[idx].has_value()) {
+      write_cursor_ = (idx + 1) % capacity_;
+      return idx;
+    }
+  }
+
+  // Determine the active turn to protect (for temp anchors with incoming_turn_id < 0,
+  // protect the highest turn_id currently present in the ring).
+  int protected_turn_id = incoming_turn_id;
+  if (protected_turn_id < 0) {
+    for (const auto& s : slots_) {
+      if (s.has_value() && s->turn_id > protected_turn_id) {
+        protected_turn_id = s->turn_id;
+      }
+    }
+  }
+
+  // 2. Evict the oldest snapshot belonging to a prior turn before touching the active turn
+  int best_other_idx = -1;
+  int best_other_id = 0;
+  for (int i = 0; i < capacity_; ++i) {
+    const auto& s = slots_[i];
+    if (s.has_value() && s->turn_id >= 0 && s->turn_id != protected_turn_id) {
+      if (best_other_idx < 0 || s->snapshot_id < best_other_id) {
+        best_other_idx = i;
+        best_other_id = s->snapshot_id;
+      }
+    }
+  }
+  if (best_other_idx >= 0) {
+    write_cursor_ = (best_other_idx + 1) % capacity_;
+    return best_other_idx;
+  }
+
+  // 3. All slots belong to the active turn (or temp anchors): NEVER evict active turn's is_turn_start!
+  int best_same_idx = -1;
+  int best_same_id = 0;
+  for (int i = 0; i < capacity_; ++i) {
+    const auto& s = slots_[i];
+    if (s.has_value() && !(s->turn_id == protected_turn_id && s->is_turn_start)) {
+      if (best_same_idx < 0 || s->snapshot_id < best_same_id) {
+        best_same_idx = i;
+        best_same_id = s->snapshot_id;
+      }
+    }
+  }
+  if (best_same_idx >= 0) {
+    write_cursor_ = (best_same_idx + 1) % capacity_;
+    return best_same_idx;
+  }
+
+  const int idx = write_cursor_;
+  write_cursor_ = (write_cursor_ + 1) % capacity_;
+  return idx;
+}
+
 StateSnapshotMeta StateRingManager::capture(
     const RwkvState& state,
     int turn_id,
@@ -23,8 +83,7 @@ StateSnapshotMeta StateRingManager::capture(
     bool is_pre_assistant,
     const std::string& rwkv_context) {
   std::lock_guard<std::mutex> lock(mu_);
-  int slot_index = write_cursor_;
-  write_cursor_ = (write_cursor_ + 1) % capacity_;
+  const int slot_index = allocate_slot_locked(turn_id);
 
   if (slots_[slot_index].has_value()) {
     id_to_slot_.erase(slots_[slot_index]->snapshot_id);
@@ -70,9 +129,13 @@ std::optional<StateSnapshotMeta> StateRingManager::find_snapshot_for_pts_locked(
     double played_ms, std::optional<int> turn_id) const {
   std::vector<StateSnapshotMeta> candidates;
   for (const auto& s : slots_) {
-    if (s.has_value() && (!turn_id.has_value() || s->turn_id == *turn_id)) {
-      candidates.push_back(*s);
+    if (!s.has_value()) continue;
+    if (turn_id.has_value()) {
+      if (s->turn_id != *turn_id) continue;
+    } else {
+      if (s->turn_id < 0) continue;  // Never select internal temp anchors (turn_id == -1)
     }
+    candidates.push_back(*s);
   }
   if (candidates.empty()) return std::nullopt;
   std::sort(candidates.begin(), candidates.end(),
@@ -93,6 +156,10 @@ std::optional<StateSnapshotMeta> StateRingManager::find_snapshot_for_pts_locked(
     if (it->is_turn_start) {
       return *it;
     }
+  }
+  // 3. Never jump forward to a future clause known to end strictly after played_ms
+  if (candidates.front().end_pts_ms.has_value() && *candidates.front().end_pts_ms > played_ms) {
+    return std::nullopt;
   }
   return candidates.front();
 }
@@ -189,6 +256,20 @@ bool StateRingManager::restore_snapshot(
     slot.reset();
   }
   return true;
+}
+
+std::optional<StateSnapshotMeta> StateRingManager::promote_snapshot(
+    int snapshot_id,
+    int new_turn_id,
+    const std::string& new_committed_text) {
+  std::lock_guard<std::mutex> lock(mu_);
+  auto it = id_to_slot_.find(snapshot_id);
+  if (it == id_to_slot_.end()) return std::nullopt;
+  auto& slot = slots_[it->second];
+  if (!slot.has_value() || slot->snapshot_id != snapshot_id) return std::nullopt;
+  slot->turn_id = new_turn_id;
+  slot->committed_text = new_committed_text;
+  return *slot;
 }
 
 bool StateRingManager::invalidate_snapshot(int snapshot_id) {

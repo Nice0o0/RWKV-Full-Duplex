@@ -1282,8 +1282,17 @@ std::optional<RollbackResult> DuplexOrchestrator::execute_barge_in_rollback(cons
     turn_id = turn_counter_;
   }
 
-  auto rb = run_gpu([&]() {
-    auto res = ring_.rollback_to_pts(played_ms, *state_, turn_id, full_gen, true);
+  const bool turn_touched_state = (!turn || turn->state_modified.load());
+  auto rb = run_gpu([&]() -> std::optional<RollbackResult> {
+    std::optional<RollbackResult> res;
+    if (turn_touched_state) {
+      res = ring_.rollback_to_pts(played_ms, *state_, turn_id, full_gen, true);
+      if (!res.has_value()) {
+        // Emergency fallback if turn modified state before capturing is_turn_start (e.g. exception):
+        // restore latest valid snapshot from prior turn so GPU state is never left half-written.
+        res = ring_.rollback_to_pts(played_ms, *state_, std::nullopt, full_gen, true);
+      }
+    }
     if (l2_hybrid_) {
       reset_l2_ctrl_state_gpu();
     }
@@ -1450,7 +1459,40 @@ void DuplexOrchestrator::generate_turn_worker(
   StreamingTextChunker chunker;
   const auto sampling = cfg_.sampling;
 
+  auto finish_gen = [&]() {
+    turn->gen_done.store(true);
+    {
+      auto end_slot = std::make_shared<PrefetchSlot>();
+      end_slot->is_end = true;
+      std::lock_guard<std::mutex> lk(turn->queue_mu);
+      turn->tts_queue.push_back(std::move(end_slot));
+    }
+    turn->queue_cv.notify_one();
+  };
+
+  int pre_nl_snap_id = -1;
+  size_t pre_nl_raw_len = 0;
+  bool pre_nl_snap_shared = false;
+  auto release_pre_nl_snap = [&]() {
+    if (pre_nl_snap_id >= 0) {
+      if (!pre_nl_snap_shared) {
+        ring_.invalidate_snapshot(pre_nl_snap_id);
+      }
+      pre_nl_snap_id = -1;
+      pre_nl_raw_len = 0;
+      pre_nl_snap_shared = false;
+    }
+  };
+
   try {
+    if (turn->cancel.load() || closed_.load()) {
+      std::lock_guard<std::mutex> lk(ctrl_mu_);
+      pending_interrupted_prefix_ = pending_interrupted_prefix_ || interrupted_prev;
+      pending_pre_assistant_continuation_ = pending_pre_assistant_continuation_ || pre_assistant_cont;
+      finish_gen();
+      return;
+    }
+
     // 1. Decay cross-turn repetition penalties (instead of zeroing!) + lightly penalize previous
     // turn's opening content tokens (never structural whitespace tokens!) so RWKV-7 never locks
     // into a multi-turn copy-attractor loop.
@@ -1502,8 +1544,14 @@ void DuplexOrchestrator::generate_turn_worker(
     const std::string ctx_after_user = ctx_before_turn + user_display_part;
     const std::string ctx_after_open = ctx_after_user + kAssistantOpenPrefix;
     int open_elapsed = 0;
+    int turn_start_snap_id = -1;
+    bool skipped_prefill = false;
     run_gpu([&]() {
-      engine_.decay_sampler(*state_, 0.65f, prev_open_toks, 0.9f);
+      if (turn->cancel.load() || closed_.load()) {
+        skipped_prefill = true;
+        return;
+      }
+      turn->state_modified.store(true);
       auto user_ids = engine_.encode(user_part);
       if (!user_ids.empty()) {
         engine_.forward_prefill(*state_, user_ids, cfg_.rwkv.prefill_chunk_size);
@@ -1512,11 +1560,23 @@ void DuplexOrchestrator::generate_turn_worker(
         engine_.forward_embeds_f16(
             *state_, native_audio_embeds_f16.data(), native_audio_tokens, true);
       }
-      ring_.capture(*state_, turn->turn_id, engine_.get_elapsed(*state_), "", true, true, ctx_after_user);
+      auto start_snap = ring_.capture(
+          *state_, turn->turn_id, engine_.get_elapsed(*state_), "", true, true, ctx_after_user);
+      turn_start_snap_id = start_snap.snapshot_id;
+      // Apply cross-turn penalty decay AFTER capturing is_turn_start so pre-speech rollback
+      // does not double-decay or double-boost the prior turn's opening tokens on the next turn.
+      engine_.decay_sampler(*state_, 0.65f, prev_open_toks, 0.9f);
       auto open_ids = engine_.encode(kAssistantOpenPrefix);
       engine_.forward_prefill(*state_, open_ids, cfg_.rwkv.prefill_chunk_size);
       open_elapsed = engine_.get_elapsed(*state_);
     });
+    if (skipped_prefill) {
+      std::lock_guard<std::mutex> lk(ctrl_mu_);
+      pending_interrupted_prefix_ = pending_interrupted_prefix_ || interrupted_prev;
+      pending_pre_assistant_continuation_ = pending_pre_assistant_continuation_ || pre_assistant_cont;
+      finish_gen();
+      return;
+    }
     {
       std::lock_guard<std::mutex> lk(ctrl_mu_);
       rwkv_context_ = ctx_after_open;
@@ -1532,16 +1592,10 @@ void DuplexOrchestrator::generate_turn_worker(
     std::string raw_text;   // Exact verbatim decoded token stream inside RWKV-7 state (starts with ' ')
     std::string full_text;  // Think-stripped & leading-whitespace-trimmed text for UI bubble & karaoke
     size_t emitted_full_pos = 0;
-    int pre_nl_snap_id = -1;
-    size_t pre_nl_raw_len = 0;
-
-    auto release_pre_nl_snap = [&]() {
-      if (pre_nl_snap_id >= 0) {
-        ring_.invalidate_snapshot(pre_nl_snap_id);
-        pre_nl_snap_id = -1;
-        pre_nl_raw_len = 0;
-      }
-    };
+    size_t emitted_raw_pos = 0;
+    int anchor_snap_id = turn_start_snap_id;
+    bool anchor_needs_asst_open = true;
+    size_t anchor_raw_len = 0;
 
     auto is_stop_tok = [&](int tok) {
       return std::find(sampling.stop_tokens.begin(), sampling.stop_tokens.end(), tok) !=
@@ -1614,6 +1668,114 @@ void DuplexOrchestrator::generate_turn_worker(
       turn->queue_cv.notify_one();
     };
 
+    // Search for `needle` strictly outside `<think>...</think>` blocks so rehearsed phrases
+    // inside `<think>` can never alias the real spoken clause boundary.
+    auto find_outside_think = [](const std::string& raw, const std::string& needle, size_t start_pos) -> size_t {
+      if (needle.empty() || start_pos >= raw.size()) return std::string::npos;
+      size_t pos = start_pos;
+      while (pos < raw.size()) {
+        const size_t open_t = raw.find("<think>", pos);
+        const size_t seg_end = (open_t == std::string::npos) ? raw.size() : open_t;
+        if (seg_end > pos) {
+          const size_t found = raw.find(needle, pos);
+          if (found != std::string::npos && found + needle.size() <= seg_end) {
+            return found;
+          }
+        }
+        if (open_t == std::string::npos) break;
+        const size_t close_t = raw.find("</think>", open_t + 7);
+        if (close_t == std::string::npos) break;
+        pos = close_t + 8;
+      }
+      return std::string::npos;
+    };
+
+    // Capture a clause-aligned GPU snapshot:
+    //  1) If a single '\n' triggered this clause, promote `pre_nl_snap_id` so the rollback state ends
+    //     cleanly BEFORE '\n' (preventing next-turn token 261 '\n\n' from splitting into [11, 11]).
+    //  2) If a multi-clause token or 64-char space-split advanced GPU `*state_` past `clause`,
+    //     atomically replay ONLY the exact clause delta from the last clean anchor so zero unspoken
+    //     trailing tokens leak into the rollback GPU state or `rwkv_context_`, then restore live state!
+    //  3) Otherwise (95% normal path), capture live `*state_` directly with zero extra work.
+    auto capture_aligned_clause_snapshot = [&](const std::string& clause,
+                                               const std::string& snap_text,
+                                               const std::string& piece_hint,
+                                               bool allow_promote_pre_nl) -> StateSnapshotMeta {
+      const size_t raw_found = find_outside_think(raw_text, clause, emitted_raw_pos);
+      const size_t target_raw_end =
+          (raw_found != std::string::npos) ? (raw_found + clause.size()) : std::string::npos;
+
+      bool ws_gap_to_pre_nl = false;
+      if (target_raw_end != std::string::npos && target_raw_end <= pre_nl_raw_len &&
+          pre_nl_raw_len <= raw_text.size()) {
+        ws_gap_to_pre_nl = true;
+        for (size_t i = target_raw_end; i < pre_nl_raw_len; ++i) {
+          if (raw_text[i] != ' ' && raw_text[i] != '\t' && raw_text[i] != '\r') {
+            ws_gap_to_pre_nl = false;
+            break;
+          }
+        }
+      }
+
+      const bool matches_pre_nl =
+          (pre_nl_snap_id >= 0 && !pre_nl_snap_shared && pre_nl_raw_len <= raw_text.size()) &&
+          ((allow_promote_pre_nl && piece_hint == "\n" && chunker.pending_text().empty()) ||
+           ws_gap_to_pre_nl);
+      if (matches_pre_nl) {
+        if (auto promoted = ring_.promote_snapshot(pre_nl_snap_id, turn->turn_id, snap_text);
+            promoted.has_value()) {
+          pre_nl_snap_shared = true;
+          anchor_snap_id = promoted->snapshot_id;
+          anchor_needs_asst_open = false;
+          anchor_raw_len = pre_nl_raw_len;
+          emitted_raw_pos = pre_nl_raw_len;
+          return *promoted;
+        }
+      }
+
+      if (target_raw_end != std::string::npos && target_raw_end < raw_text.size() &&
+          anchor_snap_id >= 0 && anchor_raw_len <= target_raw_end) {
+        std::optional<StateSnapshotMeta> exact_snap;
+        run_gpu([&]() {
+          auto saved_live = ring_.capture(
+              *state_, -1, engine_.get_elapsed(*state_), "", false, false, ctx_after_open + raw_text);
+          if (ring_.restore_snapshot(anchor_snap_id, *state_, true, false)) {
+            std::string delta;
+            if (anchor_needs_asst_open) {
+              delta = kAssistantOpenPrefix;
+            }
+            delta += raw_text.substr(anchor_raw_len, target_raw_end - anchor_raw_len);
+            auto delta_ids = engine_.encode(delta);
+            if (!delta_ids.empty()) {
+              engine_.forward_prefill(*state_, delta_ids, cfg_.rwkv.prefill_chunk_size);
+            }
+            std::string exact_ctx = ctx_after_open + raw_text.substr(0, target_raw_end);
+            exact_snap = ring_.capture(
+                *state_, turn->turn_id, engine_.get_elapsed(*state_), snap_text, false, false, exact_ctx);
+          }
+          ring_.restore_snapshot(saved_live.snapshot_id, *state_, true, true);
+        });
+        if (exact_snap.has_value()) {
+          anchor_snap_id = exact_snap->snapshot_id;
+          anchor_needs_asst_open = false;
+          anchor_raw_len = target_raw_end;
+          emitted_raw_pos = target_raw_end;
+          return *exact_snap;
+        }
+      }
+
+      std::string snap_ctx = ctx_after_open + raw_text;
+      auto snap = run_gpu([&]() {
+        return ring_.capture(*state_, turn->turn_id, engine_.get_elapsed(*state_), snap_text,
+                             false, false, snap_ctx);
+      });
+      anchor_snap_id = snap.snapshot_id;
+      anchor_needs_asst_open = false;
+      anchor_raw_len = raw_text.size();
+      emitted_raw_pos = raw_text.size();
+      return snap;
+    };
+
     for (int step = 0; step < sampling.max_tokens_per_turn; ++step) {
       if (turn->cancel.load() || closed_.load()) break;
       const bool in_think = chunker.in_think();
@@ -1638,21 +1800,23 @@ void DuplexOrchestrator::generate_turn_worker(
             (prev_ends_nl && !in_think && (tok == kTokRwkvUser || tok == kTokRwkvSystem))) {
           bool rolled = false;
           if (prev_ends_nl && pre_nl_snap_id >= 0) {
-            rolled = ring_.restore_snapshot(pre_nl_snap_id, *state_, true, true);
+            rolled = ring_.restore_snapshot(pre_nl_snap_id, *state_, true, !pre_nl_snap_shared);
             pre_nl_snap_id = -1;
+            pre_nl_snap_shared = false;
           }
           return {tok, true, rolled, steady_now_ms() - t0};
         }
         // Snapshot right before feeding a single '\n' outside <think> so any subsequent
         // role marker ("\nAssistant:", "\nUser:", "\nSystem:") can roll back GPU state cleanly.
         if (tok == kTokNewline && !in_think && !prev_ends_nl) {
-          if (pre_nl_snap_id >= 0) {
+          if (pre_nl_snap_id >= 0 && !pre_nl_snap_shared) {
             ring_.invalidate_snapshot(pre_nl_snap_id);
           }
           auto anchor = ring_.capture(
               *state_, -1, engine_.get_elapsed(*state_), "", false, false, ctx_after_open + raw_text);
           pre_nl_snap_id = anchor.snapshot_id;
           pre_nl_raw_len = raw_text.size();
+          pre_nl_snap_shared = false;
         }
         engine_.forward_decode(*state_, tok);
         return {tok, false, false, steady_now_ms() - t0};
@@ -1707,8 +1871,10 @@ void DuplexOrchestrator::generate_turn_worker(
           if (pos != std::string::npos) {
             if (pre_nl_snap_id >= 0) {
               const int snap_to_restore = pre_nl_snap_id;
+              const bool invalidate_pre = !pre_nl_snap_shared;
               pre_nl_snap_id = -1;
-              run_gpu([&]() { ring_.restore_snapshot(snap_to_restore, *state_, true, true); });
+              pre_nl_snap_shared = false;
+              run_gpu([&]() { ring_.restore_snapshot(snap_to_restore, *state_, true, invalidate_pre); });
               if (pre_nl_raw_len <= raw_text.size()) {
                 raw_text.resize(pre_nl_raw_len);
               }
@@ -1716,11 +1882,30 @@ void DuplexOrchestrator::generate_turn_worker(
               full_text = ltrim_ws(strip_think_blocks_for_display(raw_text));
             } else {
               full_text.resize(pos);
-              auto raw_pos = raw_text.find(marker);
+              auto raw_pos = find_outside_think(raw_text, marker, 0);
+              if (raw_pos == std::string::npos) raw_pos = raw_text.find(marker);
               if (raw_pos != std::string::npos) raw_text.resize(raw_pos);
+              while (!raw_text.empty() && raw_text.back() == '\n') raw_text.pop_back();
+              // Even when a role marker arrived inside a single multi-char token (no pre_nl anchor),
+              // scrub GPU `*state_` from the last clean anchor so hallucinated role text never persists!
+              if (anchor_snap_id >= 0 && anchor_raw_len <= raw_text.size()) {
+                run_gpu([&]() {
+                  if (ring_.restore_snapshot(anchor_snap_id, *state_, true, false)) {
+                    std::string delta;
+                    if (anchor_needs_asst_open) delta = kAssistantOpenPrefix;
+                    delta += raw_text.substr(anchor_raw_len);
+                    auto delta_ids = engine_.encode(delta);
+                    if (!delta_ids.empty()) {
+                      engine_.forward_prefill(*state_, delta_ids, cfg_.rwkv.prefill_chunk_size);
+                    }
+                  }
+                });
+              }
             }
             while (!full_text.empty() && full_text.back() == '\n') full_text.pop_back();
             while (!raw_text.empty() && raw_text.back() == '\n') raw_text.pop_back();
+            emitted_raw_pos = std::min(emitted_raw_pos, raw_text.size());
+            anchor_raw_len = std::min(anchor_raw_len, raw_text.size());
             // Rebuild chunker cleanly so partial role tokens (e.g. "Ass" after a flushed '\n')
             // are never leaked to TTS via chunker.flush(), while preserving any complete clauses
             // extracted from the clean unemitted remainder.
@@ -1759,17 +1944,13 @@ void DuplexOrchestrator::generate_turn_worker(
             snap_text = trim_copy(full_text);
             emitted_full_pos = std::max(emitted_full_pos, snap_text.size());
           }
-          std::string snap_ctx = ctx_after_open + raw_text;
-          auto snap = run_gpu([&]() {
-            return ring_.capture(*state_, turn->turn_id, engine_.get_elapsed(*state_), snap_text,
-                                 false, false, snap_ctx);
-          });
+          auto snap = capture_aligned_clause_snapshot(clause, snap_text, "", false);
           {
             std::lock_guard<std::mutex> lk(ctrl_mu_);
-            rwkv_context_ = snap_ctx;
+            rwkv_context_ = ctx_after_open + raw_text;
             rwkv_elapsed_tokens_ = snap.token_count;
           }
-          emit_json(make_context_snapshot_json(turn->turn_id, snap.token_count, snap_ctx, "generating"));
+          emit_json(make_context_snapshot_json(turn->turn_id, snap.token_count, snap.rwkv_context, "generating"));
           enqueue_prefetch_clause(std::move(clause), snap.snapshot_id, std::move(snap_text));
         }
         break;
@@ -1783,6 +1964,7 @@ void DuplexOrchestrator::generate_turn_worker(
       }
 
       auto clauses = chunker.feed(piece);
+      const bool allow_promote_nl = (clauses.size() == 1);
       for (auto& clause : clauses) {
         if (turn->cancel.load()) break;
         // Align snap_text strictly to the emitted clause boundary (never leaking chunker.pending_text())
@@ -1801,17 +1983,14 @@ void DuplexOrchestrator::generate_turn_worker(
           }
           emitted_full_pos = std::max(emitted_full_pos, snap_text.size());
         }
-        std::string snap_ctx = ctx_after_open + raw_text;
-        auto snap = run_gpu([&]() {
-          return ring_.capture(*state_, turn->turn_id, engine_.get_elapsed(*state_), snap_text,
-                               false, false, snap_ctx);
-        });
+        auto snap = capture_aligned_clause_snapshot(clause, snap_text, piece, allow_promote_nl);
+        const std::string live_ctx = ctx_after_open + raw_text;
         {
           std::lock_guard<std::mutex> lk(ctrl_mu_);
-          rwkv_context_ = snap_ctx;
+          rwkv_context_ = live_ctx;
           rwkv_elapsed_tokens_ = snap.token_count;
         }
-        emit_json(make_context_snapshot_json(turn->turn_id, snap.token_count, snap_ctx, "generating"));
+        emit_json(make_context_snapshot_json(turn->turn_id, snap.token_count, live_ctx, "generating"));
         enqueue_prefetch_clause(std::move(clause), snap.snapshot_id, std::move(snap_text));
       }
     }
@@ -1856,14 +2035,8 @@ void DuplexOrchestrator::generate_turn_worker(
     std::cerr << "[DuplexOrchestrator] generate_turn error: " << exc.what() << "\n";
   }
 
-  turn->gen_done.store(true);
-  {
-    auto end_slot = std::make_shared<PrefetchSlot>();
-    end_slot->is_end = true;
-    std::lock_guard<std::mutex> lk(turn->queue_mu);
-    turn->tts_queue.push_back(std::move(end_slot));
-  }
-  turn->queue_cv.notify_one();
+  release_pre_nl_snap();
+  finish_gen();
 }
 
 void DuplexOrchestrator::tts_turn_worker(std::shared_ptr<TurnContext> turn) {

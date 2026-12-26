@@ -116,6 +116,7 @@ class _TurnContext:
     started_at_ms: float = 0.0
     first_audio_sent: bool = False
     was_interrupted: bool = False
+    state_modified: bool = False
     preferred_tts_lang: str | None = None
     tts_queue: asyncio.Queue[tuple[str, int, str] | None] | None = None
     gen_task: asyncio.Task[None] | None = None
@@ -839,15 +840,28 @@ class DuplexOrchestrator:
 
         turn_id = turn.turn_id if turn is not None else self._turn_counter
         full_gen = turn.full_generated_text if turn is not None else ""
+        turn_touched_state = (turn is None or turn.state_modified)
 
         def _rollback_and_reset_ctrl() -> RollbackResult | None:
-            res = self._ring.rollback_to_pts(
-                played_ms=played_ms,
-                dst_state=self._state,
-                turn_id=turn_id,
-                full_generated_text=full_gen,
-                restore_sampler_penalties=False,
-            )
+            res: RollbackResult | None = None
+            if turn_touched_state:
+                res = self._ring.rollback_to_pts(
+                    played_ms=played_ms,
+                    dst_state=self._state,
+                    turn_id=turn_id,
+                    full_generated_text=full_gen,
+                    restore_sampler_penalties=False,
+                )
+                if res is None:
+                    # Emergency fallback if turn modified state before capturing is_turn_start:
+                    # restore latest valid snapshot from prior turn so GPU state is never half-written.
+                    res = self._ring.rollback_to_pts(
+                        played_ms=played_ms,
+                        dst_state=self._state,
+                        turn_id=None,
+                        full_generated_text=full_gen,
+                        restore_sampler_penalties=False,
+                    )
             if (
                 self._l2_hybrid
                 and self._l2_engine is not None
@@ -970,14 +984,17 @@ class DuplexOrchestrator:
         ctx_after_open = ctx_after_user + assistant_open
 
         def _prefill_and_mark_start() -> int:
-            self._backend.reset_sampler(self._state)
+            if turn.cancel_event.is_set():
+                return -1
+            turn.state_modified = True
             # 1. Prefill User text and snapshot BEFORE opening Assistant turn.
             # If interrupted before speaking a single word, rollback lands here so
             # no orphan empty "Assistant:" turn pollutes RWKV state!
             user_ids = self._backend.encode(user_part)
-            self._backend.forward_prefill(
-                self._state, user_ids, chunk_size=self._cfg.rwkv.prefill_chunk_size
-            )
+            if user_ids:
+                self._backend.forward_prefill(
+                    self._state, user_ids, chunk_size=self._cfg.rwkv.prefill_chunk_size
+                )
             snap = self._ring.capture(
                 self._state,
                 turn_id=turn.turn_id,
@@ -987,6 +1004,8 @@ class DuplexOrchestrator:
                 is_pre_assistant=True,
                 rwkv_context=ctx_after_user,
             )
+            # Reset sampler AFTER capturing is_turn_start so pre-speech rollback preserves clean state
+            self._backend.reset_sampler(self._state)
             # 2. Open Assistant turn for generation
             open_ids = self._backend.encode(assistant_open)
             self._backend.forward_prefill(
@@ -996,22 +1015,174 @@ class DuplexOrchestrator:
 
         pre_nl_snap_id: int | None = None
         pre_nl_raw_len = 0
+        pre_nl_snap_shared = False
 
         def _release_pre_nl_snap() -> None:
-            nonlocal pre_nl_snap_id, pre_nl_raw_len
+            nonlocal pre_nl_snap_id, pre_nl_raw_len, pre_nl_snap_shared
             if pre_nl_snap_id is not None:
-                self._ring.invalidate_snapshot(pre_nl_snap_id)
+                if not pre_nl_snap_shared:
+                    self._ring.invalidate_snapshot(pre_nl_snap_id)
                 pre_nl_snap_id = None
                 pre_nl_raw_len = 0
+                pre_nl_snap_shared = False
+
+        def _find_outside_think(raw: str, needle: str, start_pos: int) -> int:
+            if not needle or start_pos >= len(raw):
+                return -1
+            pos = start_pos
+            n = len(raw)
+            while pos < n:
+                open_t = raw.find("<think>", pos)
+                seg_end = n if open_t == -1 else open_t
+                if seg_end > pos:
+                    found = raw.find(needle, pos, seg_end)
+                    if found != -1:
+                        return found
+                if open_t == -1:
+                    break
+                close_t = raw.find("</think>", open_t + 7)
+                if close_t == -1:
+                    break
+                pos = close_t + 8
+            return -1
 
         try:
-            await self._run_gpu(_prefill_and_mark_start)
+            if turn.cancel_event.is_set():
+                self._pending_interrupted_prefix = (
+                    self._pending_interrupted_prefix or interrupted_prev
+                )
+                self._pending_pre_assistant_continuation = (
+                    self._pending_pre_assistant_continuation or pre_assistant_cont
+                )
+                return
+
+            turn_start_snap_id = await self._run_gpu(_prefill_and_mark_start)
+            if turn_start_snap_id < 0:
+                self._pending_interrupted_prefix = (
+                    self._pending_interrupted_prefix or interrupted_prev
+                )
+                self._pending_pre_assistant_continuation = (
+                    self._pending_pre_assistant_continuation or pre_assistant_cont
+                )
+                return
+
             self._rwkv_context = ctx_after_open
             decode_ms_total = 0.0
             gen_tokens = 0
             pending_decode_ids: list[int] = []
             raw_text = ""
             emitted_full_pos = 0
+            emitted_raw_pos = 0
+            anchor_snap_id: int | None = turn_start_snap_id
+            anchor_needs_asst_open = True
+            anchor_raw_len = 0
+
+            async def _capture_aligned_clause_snapshot(
+                clause: str,
+                snap_text: str,
+                piece_hint: str,
+                allow_promote_pre_nl: bool,
+            ):
+                nonlocal pre_nl_snap_shared, anchor_snap_id, anchor_needs_asst_open
+                nonlocal anchor_raw_len, emitted_raw_pos
+
+                raw_found = _find_outside_think(raw_text, clause, emitted_raw_pos)
+                target_raw_end = (raw_found + len(clause)) if raw_found != -1 else -1
+
+                ws_gap_to_pre_nl = (
+                    target_raw_end != -1
+                    and target_raw_end <= pre_nl_raw_len <= len(raw_text)
+                    and all(ch in " \t\r" for ch in raw_text[target_raw_end:pre_nl_raw_len])
+                )
+                matches_pre_nl = (
+                    pre_nl_snap_id is not None
+                    and not pre_nl_snap_shared
+                    and pre_nl_raw_len <= len(raw_text)
+                    and (
+                        (allow_promote_pre_nl and piece_hint == "\n" and not chunker.pending_text)
+                        or ws_gap_to_pre_nl
+                    )
+                )
+                if matches_pre_nl and pre_nl_snap_id is not None:
+                    promoted = self._ring.promote_snapshot(pre_nl_snap_id, turn.turn_id, snap_text)
+                    if promoted is not None:
+                        pre_nl_snap_shared = True
+                        anchor_snap_id = promoted.snapshot_id
+                        anchor_needs_asst_open = False
+                        anchor_raw_len = pre_nl_raw_len
+                        emitted_raw_pos = pre_nl_raw_len
+                        return promoted
+
+                if (
+                    target_raw_end != -1
+                    and target_raw_end < len(raw_text)
+                    and anchor_snap_id is not None
+                    and anchor_raw_len <= target_raw_end
+                ):
+                    cur_raw = raw_text
+                    a_id = anchor_snap_id
+                    a_open = anchor_needs_asst_open
+                    a_len = anchor_raw_len
+                    t_end = target_raw_end
+
+                    def _replay_exact_clause():
+                        saved_live = self._ring.capture(
+                            self._state,
+                            turn_id=-1,
+                            token_count=self._backend.get_elapsed(self._state),
+                            committed_text="",
+                            rwkv_context=ctx_after_open + cur_raw,
+                        )
+                        exact = None
+                        if self._ring.restore_snapshot(
+                            a_id, self._state, restore_sampler_penalties=True, invalidate_after=False
+                        ):
+                            delta = (assistant_open if a_open else "") + cur_raw[a_len:t_end]
+                            delta_ids = self._backend.encode(delta)
+                            if delta_ids:
+                                self._backend.forward_prefill(
+                                    self._state,
+                                    delta_ids,
+                                    chunk_size=self._cfg.rwkv.prefill_chunk_size,
+                                )
+                            exact = self._ring.capture(
+                                self._state,
+                                turn_id=turn.turn_id,
+                                token_count=self._backend.get_elapsed(self._state),
+                                committed_text=snap_text,
+                                rwkv_context=ctx_after_open + cur_raw[:t_end],
+                            )
+                        self._ring.restore_snapshot(
+                            saved_live.snapshot_id,
+                            self._state,
+                            restore_sampler_penalties=True,
+                            invalidate_after=True,
+                        )
+                        return exact
+
+                    exact_snap = await self._run_gpu(_replay_exact_clause)
+                    if exact_snap is not None:
+                        anchor_snap_id = exact_snap.snapshot_id
+                        anchor_needs_asst_open = False
+                        anchor_raw_len = target_raw_end
+                        emitted_raw_pos = target_raw_end
+                        return exact_snap
+
+                snap_ctx = ctx_after_open + raw_text
+                snap = await self._run_gpu(
+                    lambda txt=snap_text, ctx=snap_ctx: self._ring.capture(
+                        self._state,
+                        turn_id=turn.turn_id,
+                        token_count=self._backend.get_elapsed(self._state),
+                        committed_text=txt,
+                        rwkv_context=ctx,
+                    )
+                )
+                anchor_snap_id = snap.snapshot_id
+                anchor_needs_asst_open = False
+                anchor_raw_len = len(raw_text)
+                emitted_raw_pos = len(raw_text)
+                return snap
 
             for _ in range(sampling.max_tokens_per_turn):
                 if turn.cancel_event.is_set():
@@ -1031,7 +1202,7 @@ class DuplexOrchestrator:
                     thinking: bool = in_think,
                     cur_raw: str = raw_text,
                 ) -> tuple[int, bool, bool, float]:
-                    nonlocal pre_nl_snap_id, pre_nl_raw_len
+                    nonlocal pre_nl_snap_id, pre_nl_raw_len, pre_nl_snap_shared
                     t0 = time.perf_counter()
                     tok = self._backend.sample(self._state, sampling)
                     # Stop cleanly BEFORE feeding EOT, "\n\n" (261 after visible speech), second "\n",
@@ -1049,13 +1220,14 @@ class DuplexOrchestrator:
                                 pre_nl_snap_id,
                                 self._state,
                                 restore_sampler_penalties=True,
-                                invalidate_after=True,
+                                invalidate_after=(not pre_nl_snap_shared),
                             )
                             pre_nl_snap_id = None
+                            pre_nl_snap_shared = False
                         return tok, True, rolled, (time.perf_counter() - t0) * 1000.0
                     # Capture pre-newline anchor outside <think> so role_stop can roll back GPU state
                     if tok == 11 and not thinking and not after_nl:
-                        if pre_nl_snap_id is not None:
+                        if pre_nl_snap_id is not None and not pre_nl_snap_shared:
                             self._ring.invalidate_snapshot(pre_nl_snap_id)
                         anchor = self._ring.capture(
                             self._state,
@@ -1068,6 +1240,7 @@ class DuplexOrchestrator:
                         )
                         pre_nl_snap_id = anchor.snapshot_id
                         pre_nl_raw_len = len(cur_raw)
+                        pre_nl_snap_shared = False
                     self._backend.forward_decode(self._state, tok)
                     return tok, False, False, (time.perf_counter() - t0) * 1000.0
 
@@ -1119,13 +1292,15 @@ class DuplexOrchestrator:
                         if marker in turn.full_generated_text:
                             if pre_nl_snap_id is not None:
                                 snap_to_restore = pre_nl_snap_id
+                                invalidate_pre = not pre_nl_snap_shared
                                 pre_nl_snap_id = None
+                                pre_nl_snap_shared = False
                                 await self._run_gpu(
-                                    lambda sid=snap_to_restore: self._ring.restore_snapshot(
+                                    lambda sid=snap_to_restore, inv=invalidate_pre: self._ring.restore_snapshot(
                                         sid,
                                         self._state,
                                         restore_sampler_penalties=True,
-                                        invalidate_after=True,
+                                        invalidate_after=inv,
                                     )
                                 )
                                 raw_text = raw_text[:pre_nl_raw_len]
@@ -1135,10 +1310,43 @@ class DuplexOrchestrator:
                                 ).lstrip(" \t\r\n")
                             else:
                                 turn.full_generated_text = turn.full_generated_text.split(marker)[0]
-                                if marker in raw_text:
-                                    raw_text = raw_text.split(marker)[0]
+                                m_idx = _find_outside_think(raw_text, marker, 0)
+                                if m_idx == -1:
+                                    m_idx = raw_text.find(marker)
+                                if m_idx != -1:
+                                    raw_text = raw_text[:m_idx]
+                                raw_text = raw_text.rstrip("\n")
+                                # Scrub GPU state from last clean anchor even when role marker arrived inside one token
+                                if anchor_snap_id is not None and anchor_raw_len <= len(raw_text):
+                                    a_id = anchor_snap_id
+                                    a_open = anchor_needs_asst_open
+                                    a_len = anchor_raw_len
+                                    clean_raw = raw_text
+
+                                    def _scrub_single_tok_role() -> None:
+                                        if self._ring.restore_snapshot(
+                                            a_id,
+                                            self._state,
+                                            restore_sampler_penalties=True,
+                                            invalidate_after=False,
+                                        ):
+                                            delta = (
+                                                (assistant_open if a_open else "")
+                                                + clean_raw[a_len:]
+                                            )
+                                            delta_ids = self._backend.encode(delta)
+                                            if delta_ids:
+                                                self._backend.forward_prefill(
+                                                    self._state,
+                                                    delta_ids,
+                                                    chunk_size=self._cfg.rwkv.prefill_chunk_size,
+                                                )
+
+                                    await self._run_gpu(_scrub_single_tok_role)
                             turn.full_generated_text = turn.full_generated_text.rstrip("\n")
                             raw_text = raw_text.rstrip("\n")
+                            emitted_raw_pos = min(emitted_raw_pos, len(raw_text))
+                            anchor_raw_len = min(anchor_raw_len, len(raw_text))
                             # Rebuild chunker cleanly so partial role tokens (e.g. "Ass") never leak to TTS,
                             # while keeping any complete clauses extracted from the clean unemitted remainder.
                             chunker.reset()
@@ -1161,17 +1369,10 @@ class DuplexOrchestrator:
                         else:
                             committed_snapshot_text = turn.full_generated_text.strip()
                             emitted_full_pos = max(emitted_full_pos, len(committed_snapshot_text))
-                        snap_ctx = ctx_after_open + raw_text
-                        snap = await self._run_gpu(
-                            lambda txt=committed_snapshot_text, ctx=snap_ctx: self._ring.capture(
-                                self._state,
-                                turn_id=turn.turn_id,
-                                token_count=self._backend.get_elapsed(self._state),
-                                committed_text=txt,
-                                rwkv_context=ctx,
-                            )
+                        snap = await _capture_aligned_clause_snapshot(
+                            clause, committed_snapshot_text, "", False
                         )
-                        self._rwkv_context = snap_ctx
+                        self._rwkv_context = ctx_after_open + raw_text
                         await turn.tts_queue.put((clause, snap.snapshot_id, committed_snapshot_text))
                     break
 
@@ -1189,6 +1390,7 @@ class DuplexOrchestrator:
                     )
 
                 clauses = chunker.feed(piece)
+                allow_promote_nl = len(clauses) == 1
                 for clause in clauses:
                     if turn.cancel_event.is_set():
                         break
@@ -1206,17 +1408,10 @@ class DuplexOrchestrator:
                         else:
                             committed_snapshot_text = turn.full_generated_text.strip()
                         emitted_full_pos = max(emitted_full_pos, len(committed_snapshot_text))
-                    snap_ctx = ctx_after_open + raw_text
-                    snap = await self._run_gpu(
-                        lambda txt=committed_snapshot_text, ctx=snap_ctx: self._ring.capture(
-                            self._state,
-                            turn_id=turn.turn_id,
-                            token_count=self._backend.get_elapsed(self._state),
-                            committed_text=txt,
-                            rwkv_context=ctx,
-                        )
+                    snap = await _capture_aligned_clause_snapshot(
+                        clause, committed_snapshot_text, piece, allow_promote_nl
                     )
-                    self._rwkv_context = snap_ctx
+                    self._rwkv_context = ctx_after_open + raw_text
                     await turn.tts_queue.put((clause, snap.snapshot_id, committed_snapshot_text))
 
             # Flush trailing spoken text

@@ -435,3 +435,209 @@ async def test_spontaneous_think_block_and_role_stop_state_rollback() -> None:
     assert "再见" in joined_t2
     assert "幻觉" not in joined_t2
     await orch.close()
+
+
+def test_ring_buffer_smart_slot_allocation_and_no_forward_jump() -> None:
+    from rwkv_duplex.core.state_ring_buffer import StateRingBuffer
+
+    backend = MockRWKVBackend()
+    ring = StateRingBuffer(backend, capacity=4)
+    st = backend.create_state()
+
+    # 1. Empty-slot reuse after invalidate_snapshot
+    t1_s0 = ring.capture(st, turn_id=1, token_count=10, committed_text="", is_turn_start=True, is_pre_assistant=True)
+    t1_s1 = ring.capture(st, turn_id=1, token_count=15, committed_text="T1句1。")
+    ring.bind_audio_pts(t1_s1.snapshot_id, 0.0, 500.0)
+    t1_tmp = ring.capture(st, turn_id=-1, token_count=16, committed_text="")
+    assert ring.invalidate_snapshot(t1_tmp.snapshot_id) is True
+
+    t2_s0 = ring.capture(st, turn_id=2, token_count=20, committed_text="", is_turn_start=True, is_pre_assistant=True)
+    t2_s1 = ring.capture(st, turn_id=2, token_count=25, committed_text="T2句1。")
+    ring.bind_audio_pts(t2_s1.snapshot_id, 500.0, 1000.0)
+    assert ring.used_slots == 4
+
+    # 2. Wrap-around must evict Turn 1 first, then oldest non-start Turn 2 slots, NEVER active is_turn_start!
+    for k in range(2, 7):
+        tmp_a = ring.capture(st, turn_id=-1, token_count=25 + k, committed_text="")
+        ck = ring.capture(st, turn_id=2, token_count=25 + k, committed_text=f"T2句{k}。")
+        ring.bind_audio_pts(ck.snapshot_id, 500.0 * k, 500.0 * (k + 1))
+        ring.invalidate_snapshot(tmp_a.snapshot_id)
+
+    found = ring.find_snapshot_for_pts(600.0, turn_id=2)
+    assert found is not None
+    assert found.is_turn_start is True
+    assert found.snapshot_id == t2_s0.snapshot_id
+    assert ring.get_meta(t1_s0.snapshot_id) is None
+
+    # 3. No-forward-jump guard & turn_id=-1 exclusion when turn_id is None
+    ring2 = StateRingBuffer(backend, capacity=4)
+    fut = ring2.capture(st, turn_id=5, token_count=30, committed_text="未来句。")
+    ring2.bind_audio_pts(fut.snapshot_id, 1000.0, 2000.0)
+    ring2.capture(st, turn_id=-1, token_count=29, committed_text="")
+    assert ring2.find_snapshot_for_pts(500.0, turn_id=None) is None
+    ring.close()
+    ring2.close()
+
+
+@pytest.mark.asyncio
+async def test_exact_clause_alignment_and_pre_nl_promotion() -> None:
+    from typing import Sequence
+
+    class _ScriptedPieceMockBackend(MockRWKVBackend):
+        def __init__(self) -> None:
+            super().__init__()
+            self._id_to_piece: dict[int, str] = {11: "\n", 33: " ", 261: "\n\n"}
+            self._next_piece_id = 1000
+            self._scripted_ids: list[int] = [0]
+
+        def set_scripted_pieces(self, pieces: list[str]) -> None:
+            ids: list[int] = []
+            for p in pieces:
+                if p == "\n":
+                    ids.append(11)
+                elif p == " ":
+                    ids.append(33)
+                elif p == "\n\n":
+                    ids.append(261)
+                else:
+                    pid = self._next_piece_id
+                    self._next_piece_id += 1
+                    self._id_to_piece[pid] = p
+                    ids.append(pid)
+            ids.append(0)
+            self._scripted_ids = ids
+
+        def decode(self, token_ids: Sequence[int]) -> str:
+            out: list[str] = []
+            raw_buf = bytearray()
+            for t in token_ids:
+                tid = int(t)
+                if tid in self._id_to_piece:
+                    if raw_buf:
+                        out.append(raw_buf.decode("utf-8", errors="replace"))
+                        raw_buf.clear()
+                    out.append(self._id_to_piece[tid])
+                elif 1 <= tid <= 256:
+                    raw_buf.append((tid - 1) & 0xFF)
+            if raw_buf:
+                out.append(raw_buf.decode("utf-8", errors="replace"))
+            return "".join(out)
+
+        def sample(self, state, params) -> int:
+            if state.scripted_reply_tokens is None:
+                state.scripted_reply_tokens = list(self._scripted_ids)
+                state.reply_cursor = 0
+            if state.reply_cursor < len(state.scripted_reply_tokens):
+                tok = state.scripted_reply_tokens[state.reply_cursor]
+                state.reply_cursor += 1
+                return tok
+            return 0
+
+    class _Fixed200msTTS(ToneTestTTS):
+        def __init__(self) -> None:
+            super().__init__(target_sr=24000, ms_per_char=20.0)
+            self.spoken: list[str] = []
+
+        async def synthesize_stream(self, text: str, language: str | None = None):
+            import numpy as np
+            from rwkv_duplex.speech.tts import TTSAudioChunk
+
+            self.spoken.append(text)
+            yield TTSAudioChunk(pcm_f32=np.zeros((4800,), dtype=np.float32), sample_rate=24000, text=text)
+
+    cfg = AppConfig()
+    cfg.rwkv.backend = "mock"
+    backend = _ScriptedPieceMockBackend()
+    tts = _Fixed200msTTS()
+    sink = NullAudioOutputSink()
+    orch = DuplexOrchestrator(
+        config=cfg,
+        backend=backend,
+        vad=RMSVad(),
+        asr=NullOrInjectedASR(),
+        tts=tts,
+        audio_sink=sink,
+    )
+    await orch.initialize()
+
+    async def _wait_clauses(target_chunks: int) -> None:
+        for _ in range(80):
+            if len(sink.enqueued_chunks) >= target_chunks:
+                break
+            await asyncio.sleep(0.015)
+
+    # 1. Cross-boundary single token ("第一句话。未播部分") -> rollback to Clause 1 must scrub "未播部分"
+    #    from BOTH rwkv_context AND restored RWKV state!
+    base1 = sink.get_sent_pts_ms()
+    n1 = len(sink.enqueued_chunks)
+    backend.set_scripted_pieces([" ", "第一句话。未播部分"])
+    await orch.handle_browser_asr_transcript("测试切句边界", is_final=True)
+    await _wait_clauses(n1 + 2)
+    orch.update_client_played_ms(base1 + 250.0)
+    rb1 = await orch.force_barge_in()
+    assert rb1 is not None
+    assert rb1.kept_text == "第一句话。"
+    assert rb1.discarded_text == "未播部分"
+    assert "未播部分" not in rb1.target_meta.rwkv_context
+    decoded1 = backend.decode(orch.rwkv_state.history_tokens)
+    assert "未播部分" not in decoded1
+    assert decoded1.endswith("第一句话。")
+
+    # 2. Multi-clause single token with rehearsed <think> block -> must NOT match inside <think>!
+    base2 = sink.get_sent_pts_ms()
+    n2 = len(sink.enqueued_chunks)
+    backend.set_scripted_pieces([" ", "<think>第一句话。</think>\n\n", "第一句话。第二句话。"])
+    await orch.handle_browser_asr_transcript("测试多句单token", is_final=True)
+    await _wait_clauses(n2 + 2)
+    orch.update_client_played_ms(base2 + 250.0)
+    rb2 = await orch.force_barge_in()
+    assert rb2 is not None
+    assert rb2.kept_text == "第一句话。"
+    assert rb2.discarded_text == "第二句话。"
+    assert "</think>" in rb2.target_meta.rwkv_context
+    assert "第二句话。" not in rb2.target_meta.rwkv_context
+    decoded2 = backend.decode(orch.rwkv_state.history_tokens)
+    assert "</think>" in decoded2
+    assert "第二句话。" not in decoded2
+    assert decoded2.endswith("第一句话。")
+
+    # 3. Single '\n' clause-split promotes pre_nl anchor -> zero trailing '\n' in rollback state/context!
+    base3 = sink.get_sent_pts_ms()
+    n3 = len(sink.enqueued_chunks)
+    backend.set_scripted_pieces([" ", "第一行内容", "\n", "第二行内容。"])
+    await orch.handle_browser_asr_transcript("测试换行提升", is_final=True)
+    await _wait_clauses(n3 + 2)
+    orch.update_client_played_ms(base3 + 250.0)
+    rb3 = await orch.force_barge_in()
+    assert rb3 is not None
+    assert rb3.kept_text == "第一行内容"
+    assert rb3.discarded_text == "第二行内容。"
+    assert not rb3.target_meta.rwkv_context.endswith("\n")
+    decoded3 = backend.decode(orch.rwkv_state.history_tokens)
+    assert not decoded3.endswith("\n")
+    assert "第二行内容" not in decoded3
+    assert decoded3.endswith("第一行内容")
+
+    # 4. Promoted/pre_nl followed by "\nAssistant: 幻觉" role_stop -> clean state & full spoken text!
+    tts.spoken.clear()
+    n4 = len(sink.enqueued_chunks)
+    backend.set_scripted_pieces([" ", "第一行内容", "\n", "Assistant", ": 幻觉"])
+    await orch.handle_browser_asr_transcript("测试换行后角色截断", is_final=True)
+    await _wait_clauses(n4 + 1)
+    for _ in range(80):
+        if orch._active_turn and orch._active_turn.gen_task and orch._active_turn.gen_task.done():
+            break
+        await asyncio.sleep(0.015)
+    for _ in range(40):
+        sink._playing = False
+        if orch.fsm_state == DuplexState.IDLE:
+            break
+        await asyncio.sleep(0.02)
+    assert orch.fsm_state == DuplexState.IDLE
+    assert "".join(tts.spoken) == "第一行内容"
+    decoded4 = backend.decode(orch.rwkv_state.history_tokens)
+    assert not decoded4.endswith("\n")
+    assert "Assistant: 幻觉" not in decoded4
+    assert decoded4.endswith("第一行内容")
+
+    await orch.close()

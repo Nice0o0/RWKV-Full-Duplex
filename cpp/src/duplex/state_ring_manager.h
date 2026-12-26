@@ -82,12 +82,18 @@ class StateRingManager {
       bool restore_sampler_penalties = true,
       bool invalidate_after = false);
 
+  std::optional<StateSnapshotMeta> promote_snapshot(
+      int snapshot_id,
+      int new_turn_id,
+      const std::string& new_committed_text);
+
   bool invalidate_snapshot(int snapshot_id);
 
   void clear();
   RingStats stats() const;
 
  private:
+  int allocate_slot_locked(int incoming_turn_id);
   std::optional<StateSnapshotMeta> find_snapshot_for_pts_locked(
       double played_ms, std::optional<int> turn_id) const;
   void invalidate_future_locked(int turn_id, int after_snapshot_id);
