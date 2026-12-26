@@ -47,6 +47,14 @@ class StreamingTextChunker:
         self._emitted_first = False
         self._in_think_block = False
 
+    @property
+    def pending_text(self) -> str:
+        return self._buf
+
+    @property
+    def in_think(self) -> bool:
+        return self._in_think_block
+
     def reset(self) -> None:
         self._buf = ""
         self._emitted_first = False
@@ -62,13 +70,18 @@ class StreamingTextChunker:
             return []
         self._buf += delta
 
-        # Suppress any accidental <think>...</think> block in G1 models
+        chunks: list[str] = []
+        # Suppress any accidental <think>...</think> block in G1 models without wiping preceding text
         while True:
             if not self._in_think_block:
                 idx = self._buf.find("<think>")
                 if idx != -1:
-                    self._buf = self._buf[:idx] + self._buf[idx + len("<think>") :]
+                    before = sanitize_spoken_text(self._buf[:idx]).strip()
+                    self._buf = self._buf[idx + len("<think>") :]
                     self._in_think_block = True
+                    if before and has_speakable_content(before):
+                        chunks.append(before)
+                        self._emitted_first = True
                     continue
             else:
                 end_idx = self._buf.find("</think>")
@@ -76,8 +89,10 @@ class StreamingTextChunker:
                     self._buf = self._buf[end_idx + len("</think>") :]
                     self._in_think_block = False
                     continue
-                # Still inside think block: suppress output
-                return []
+                # Keep last 8 chars in case "</think>" spans a chunk boundary
+                if len(self._buf) > 8:
+                    self._buf = self._buf[-8:]
+                return chunks
             break
 
         # Strip lone closing </think> or leading '>' left by ThinkType::Fast prefix
@@ -91,7 +106,6 @@ class StreamingTextChunker:
         if m_partial is not None:
             safe_end = m_partial.start()
 
-        chunks: list[str] = []
         while True:
             min_len = self._first_min if not self._emitted_first else self._next_min
             max_len = self._first_max if not self._emitted_first else self._next_max

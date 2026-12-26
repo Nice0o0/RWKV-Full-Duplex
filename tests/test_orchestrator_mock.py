@@ -244,3 +244,173 @@ async def test_mid_clause1_rollback_and_client_buffer_ms() -> None:
     assert len(rb.discarded_text) > 0
 
     await orch.close()
+
+
+@pytest.mark.asyncio
+async def test_idle_force_barge_in_does_not_rollback_completed_turn() -> None:
+    from rwkv_duplex.protocol.events import TranscriptEvent
+
+    cfg = AppConfig()
+    cfg.rwkv.backend = "mock"
+    backend = MockRWKVBackend()
+    backend.set_scripted_reply("你好，这是一句简短回答。")
+    sink = NullAudioOutputSink()
+    events: list[TelemetryEvent] = []
+    orch = DuplexOrchestrator(
+        config=cfg,
+        backend=backend,
+        vad=RMSVad(),
+        asr=NullOrInjectedASR(),
+        tts=ToneTestTTS(target_sr=24000, ms_per_char=20.0),
+        audio_sink=sink,
+        emit_event=events.append,
+    )
+    await orch.initialize()
+
+    await orch.handle_browser_asr_transcript("打个招呼", is_final=True)
+    for _ in range(50):
+        if len(sink.enqueued_chunks) >= 1 and orch._active_turn and orch._active_turn.gen_task and orch._active_turn.gen_task.done():
+            break
+        await asyncio.sleep(0.02)
+    # Mark playback finished so FSM transitions cleanly to IDLE
+    sink._playing = False
+    for _ in range(40):
+        if orch.fsm_state == DuplexState.IDLE:
+            break
+        await asyncio.sleep(0.03)
+    assert orch.fsm_state == DuplexState.IDLE
+
+    # Calling force_barge_in in IDLE must NOT roll back the finished turn or blank its bubble!
+    rb = await orch.force_barge_in()
+    assert rb is None
+    assert orch.fsm_state == DuplexState.IDLE
+    assert not any(isinstance(e, RollbackEvent) for e in events)
+    asst_finals = [
+        e for e in events if isinstance(e, TranscriptEvent) and e.role == "assistant" and e.is_final
+    ]
+    assert len(asst_finals) == 1
+    assert asst_finals[0].committed_text == "你好，这是一句简短回答。"
+    await orch.close()
+
+
+@pytest.mark.asyncio
+async def test_jitter_idle_decay_and_ring_future_invalidation() -> None:
+    from rwkv_duplex.core.state_ring_buffer import StateRingBuffer
+
+    class _IdleDecaySink(NullAudioOutputSink):
+        def __init__(self) -> None:
+            super().__init__()
+            self.idle_ms = 0.0
+
+        def get_idle_since_last_audio_ms(self) -> float:
+            return self.idle_ms
+
+    cfg = AppConfig()
+    cfg.rwkv.backend = "mock"
+    backend = MockRWKVBackend()
+    sink = _IdleDecaySink()
+    orch = DuplexOrchestrator(
+        config=cfg,
+        backend=backend,
+        vad=RMSVad(),
+        asr=NullOrInjectedASR(),
+        tts=ToneTestTTS(),
+        audio_sink=sink,
+    )
+    await orch.initialize()
+
+    sink._pts_ms = 500.0
+    sink.idle_ms = 0.0
+    assert orch.get_effective_played_ms() == 440.0
+    sink.idle_ms = 40.0
+    assert orch.get_effective_played_ms() == 480.0
+    sink.idle_ms = 100.0
+    assert orch.get_effective_played_ms() == 500.0
+    await orch.close()
+
+    # Verify StateRingBuffer invalidates stale future snapshots of same turn and preserves kept_text
+    ring = StateRingBuffer(backend, capacity=8)
+    st = backend.create_state()
+    s0 = ring.capture(st, turn_id=1, token_count=0, committed_text="", is_turn_start=True)
+    backend.forward_decode(st, 10)
+    s1 = ring.capture(st, turn_id=1, token_count=1, committed_text="第一句。")
+    ring.bind_audio_pts(s1.snapshot_id, 0.0, 500.0)
+    backend.forward_decode(st, 20)
+    s2 = ring.capture(st, turn_id=1, token_count=2, committed_text="第一句。第二句。")
+    ring.bind_audio_pts(s2.snapshot_id, 500.0, 1000.0)
+
+    # Rollback to s1 (550ms) -> s2 MUST be invalidated!
+    rb1 = ring.rollback_to_pts(550.0, st, turn_id=1, full_generated_text="")
+    assert rb1 is not None
+    assert rb1.target_meta.snapshot_id == s1.snapshot_id
+    assert rb1.kept_text == "第一句。"  # Empty full_generated_text must NOT wipe kept_text!
+    assert rb1.discarded_text == ""
+    assert ring.get_meta(s2.snapshot_id) is None
+
+    # A subsequent rollback at 1200ms cannot jump forward to invalidated s2
+    rb2 = ring.rollback_to_pts(1200.0, st, turn_id=1, full_generated_text="第一句。")
+    assert rb2 is not None
+    assert rb2.target_meta.snapshot_id == s1.snapshot_id
+    assert s0.snapshot_id < s1.snapshot_id
+    ring.close()
+
+
+@pytest.mark.asyncio
+async def test_spontaneous_think_block_and_role_stop_state_rollback() -> None:
+    from rwkv_duplex.protocol.events import TranscriptEvent
+
+    cfg = AppConfig()
+    cfg.rwkv.backend = "mock"
+    backend = MockRWKVBackend()
+    # Spontaneous <think>...\n\n followed by real answer and hallucinated \nAssistant: role marker
+    backend.set_scripted_reply(" <think>\n先想一下\n</think>\n\n你好！这是正式回答。\nAssistant: 幻觉内容")
+    sink = NullAudioOutputSink()
+    events: list[TelemetryEvent] = []
+    spoken_clauses: list[str] = []
+
+    class _RecordingTTS(ToneTestTTS):
+        async def synthesize_stream(self, text: str, language: str | None = None):
+            spoken_clauses.append(text)
+            async for ch in super().synthesize_stream(text, language=language):
+                yield ch
+
+    orch = DuplexOrchestrator(
+        config=cfg,
+        backend=backend,
+        vad=RMSVad(),
+        asr=NullOrInjectedASR(),
+        tts=_RecordingTTS(target_sr=24000, ms_per_char=20.0),
+        audio_sink=sink,
+        emit_event=events.append,
+    )
+    await orch.initialize()
+
+    await orch.handle_browser_asr_transcript("测试思考和角色截断", is_final=True)
+    for _ in range(80):
+        if orch._active_turn and orch._active_turn.gen_task and orch._active_turn.gen_task.done():
+            break
+        await asyncio.sleep(0.02)
+    sink._playing = False
+    for _ in range(40):
+        if orch.fsm_state == DuplexState.IDLE:
+            break
+        await asyncio.sleep(0.03)
+    assert orch.fsm_state == DuplexState.IDLE
+
+    # Visible transcript strips <think> and stops before \nAssistant: without silent-aborting on \n\n
+    asst_finals = [
+        e for e in events if isinstance(e, TranscriptEvent) and e.role == "assistant" and e.is_final
+    ]
+    assert len(asst_finals) == 1
+    assert asst_finals[0].committed_text == "你好！这是正式回答。"
+    # Neither <think> nor partial "Ass"/"Assistant" leaked into TTS!
+    joined_tts = "".join(spoken_clauses)
+    assert "你好！这是正式回答。" in joined_tts
+    assert "先想一下" not in joined_tts
+    assert "Ass" not in joined_tts
+    assert "幻觉" not in joined_tts
+    # And GPU/mock RNN state rolled back cleanly BEFORE "\nAssistant:"!
+    decoded_history = backend.decode(orch.rwkv_state.history_tokens)
+    assert "\nAssistant: 幻觉" not in decoded_history
+    assert decoded_history.endswith("你好！这是正式回答。")
+    await orch.close()

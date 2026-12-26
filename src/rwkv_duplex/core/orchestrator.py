@@ -36,11 +36,29 @@ from rwkv_duplex.protocol.events import (
     VadTelemetryEvent,
 )
 from rwkv_duplex.protocol.timeslice import ControlToken, Phase1PromptFormatter
-from rwkv_duplex.speech.text_chunker import StreamingTextChunker
+from rwkv_duplex.speech.text_chunker import StreamingTextChunker, has_speakable_content
 from rwkv_duplex.speech.tts import TTSBackend
 
 
 _PUNCT_ONLY_RE = re.compile(r"[\s，。！？、,.!?;；:：…~～·《》“”\"'‘’()（）\[\]【】\-—_]+")
+
+
+def _strip_think_blocks_for_display(raw: str) -> str:
+    """Strip complete `<think>...</think>` blocks and any unclosed `<think>...` tail."""
+    out: list[str] = []
+    pos = 0
+    n = len(raw)
+    while pos < n:
+        open_idx = raw.find("<think>", pos)
+        if open_idx == -1:
+            out.append(raw[pos:])
+            break
+        out.append(raw[pos:open_idx])
+        close_idx = raw.find("</think>", open_idx + 7)
+        if close_idx == -1:
+            break
+        pos = close_idx + 8
+    return "".join(out).replace("</think>", "")
 
 
 class AudioOutputSink(Protocol):
@@ -81,6 +99,9 @@ class NullAudioOutputSink:
 
     def get_sent_pts_ms(self) -> float:
         return self._pts_ms
+
+    def get_idle_since_last_audio_ms(self) -> float:
+        return 0.0
 
     def is_playing(self) -> bool:
         return self._playing
@@ -142,6 +163,7 @@ class DuplexOrchestrator:
         self._has_system_prefilled = False
         self._pending_interrupted_prefix = False
         self._pending_pre_assistant_continuation = False
+        self._rwkv_context = ""
         self._turn_counter = 0
         self._active_turn: _TurnContext | None = None
 
@@ -280,14 +302,17 @@ class DuplexOrchestrator:
                 self._state, ids, chunk_size=self._cfg.rwkv.prefill_chunk_size
             )
             self._has_system_prefilled = True
+            self._rwkv_context = sys_text
         else:
             self._has_system_prefilled = False
+            self._rwkv_context = ""
         self._ring.capture(
             self._state,
             turn_id=0,
             token_count=self._backend.get_elapsed(self._state),
             committed_text="",
             is_turn_start=True,
+            rwkv_context=self._rwkv_context,
         )
 
     async def _run_gpu(self, fn: Callable[..., Any], *args: Any) -> Any:
@@ -330,7 +355,11 @@ class DuplexOrchestrator:
             and (now - self._client_buffer_updated_ms) < 500.0
         ):
             jitter = self._client_buffer_ms
-        return max(0.0, sent_pts - jitter)
+        # Decay jitter smoothly toward 0 once outbound audio drains so final clause PTS is reachable
+        idle_fn = getattr(self._sink, "get_idle_since_last_audio_ms", None)
+        idle_ms = float(idle_fn()) if callable(idle_fn) else 0.0
+        effective_jitter = max(0.0, jitter - idle_ms)
+        return max(0.0, sent_pts - effective_jitter)
 
     def set_pid_gate_enabled(self, enabled: bool) -> None:
         self._pid_gate.enabled = enabled
@@ -765,7 +794,7 @@ class DuplexOrchestrator:
         rb = await self._execute_barge_in_rollback(reason="manual_barge_in")
         if new_user_text and new_user_text.strip():
             await self._trigger_assistant_turn(new_user_text.strip())
-        else:
+        elif self._fsm.state != DuplexState.IDLE:
             self._fsm.transition(DuplexState.IDLE, "manual_barge_in_stopped")
         return rb
 
@@ -791,6 +820,19 @@ class DuplexOrchestrator:
         return turn
 
     async def _execute_barge_in_rollback(self, reason: str) -> RollbackResult | None:
+        # Always clear pending L2 overlap buffers (including manual / browser barge-in)
+        self._l2_overlap_pcm = np.empty((0,), dtype=np.float32)
+        self._l2_pcm_buf = np.empty((0,), dtype=np.float32)
+        self._l2_overlap_inc_slices = 0
+        self._l2_overlap_silence_ms = 0.0
+
+        # Guard against IDLE / double barge-in rolling back an already-completed turn
+        if (
+            self._active_turn is None
+            and self._fsm.state not in (DuplexState.SPEAKING, DuplexState.ARBITRATING)
+        ):
+            return None
+
         self._fsm.transition(DuplexState.ROLLING_BACK, reason)
         played_ms = self.get_effective_played_ms()
         turn = await self._cancel_active_turn(reason)
@@ -798,18 +840,27 @@ class DuplexOrchestrator:
         turn_id = turn.turn_id if turn is not None else self._turn_counter
         full_gen = turn.full_generated_text if turn is not None else ""
 
-        rb: RollbackResult | None = await self._run_gpu(
-            lambda: self._ring.rollback_to_pts(
+        def _rollback_and_reset_ctrl() -> RollbackResult | None:
+            res = self._ring.rollback_to_pts(
                 played_ms=played_ms,
                 dst_state=self._state,
                 turn_id=turn_id,
                 full_generated_text=full_gen,
                 restore_sampler_penalties=False,
             )
-        )
+            if (
+                self._l2_hybrid
+                and self._l2_engine is not None
+                and self._l2_ctrl_state is not None
+            ):
+                self._l2_engine.reset(self._l2_ctrl_state)
+            return res
+
+        rb: RollbackResult | None = await self._run_gpu(_rollback_and_reset_ctrl)
         if rb is not None:
             self._pending_pre_assistant_continuation = bool(rb.target_meta.is_pre_assistant)
             self._pending_interrupted_prefix = not self._pending_pre_assistant_continuation
+            self._rwkv_context = rb.target_meta.rwkv_context
             barge_in_ms = (
                 (time.perf_counter() * 1000.0 - self._arbitrate_start_wall_ms)
                 if self._arbitrate_start_wall_ms > 0
@@ -900,23 +951,29 @@ class DuplexOrchestrator:
         chunker = StreamingTextChunker()
         sampling = self._cfg.sampling
         stop_set = set(sampling.stop_tokens)
+        ctx_before_turn = self._rwkv_context
 
         if pre_assistant_cont:
             user_part = self._formatter.format_user_continuation(user_text)
         elif interrupted_prev:
-            user_part = self._formatter.format_user_only(user_text, has_prior_context=True)
+            user_part = self._formatter.format_user_only(
+                user_text, has_prior_context=True, prior_context=ctx_before_turn
+            )
         else:
             user_part = self._formatter.format_user_only(
                 user_text,
                 has_prior_context=(self._has_system_prefilled or turn.turn_id > 1),
+                prior_context=ctx_before_turn,
             )
         assistant_open = self._formatter.format_assistant_open()
+        ctx_after_user = ctx_before_turn + user_part
+        ctx_after_open = ctx_after_user + assistant_open
 
         def _prefill_and_mark_start() -> int:
             self._backend.reset_sampler(self._state)
             # 1. Prefill User text and snapshot BEFORE opening Assistant turn.
             # If interrupted before speaking a single word, rollback lands here so
-            # no orphan empty "Assistant: ..." turn pollutes RWKV state!
+            # no orphan empty "Assistant:" turn pollutes RWKV state!
             user_ids = self._backend.encode(user_part)
             self._backend.forward_prefill(
                 self._state, user_ids, chunk_size=self._cfg.rwkv.prefill_chunk_size
@@ -928,6 +985,7 @@ class DuplexOrchestrator:
                 committed_text="",
                 is_turn_start=True,
                 is_pre_assistant=True,
+                rwkv_context=ctx_after_user,
             )
             # 2. Open Assistant turn for generation
             open_ids = self._backend.encode(assistant_open)
@@ -936,33 +994,93 @@ class DuplexOrchestrator:
             )
             return snap.snapshot_id
 
+        pre_nl_snap_id: int | None = None
+        pre_nl_raw_len = 0
+
+        def _release_pre_nl_snap() -> None:
+            nonlocal pre_nl_snap_id, pre_nl_raw_len
+            if pre_nl_snap_id is not None:
+                self._ring.invalidate_snapshot(pre_nl_snap_id)
+                pre_nl_snap_id = None
+                pre_nl_raw_len = 0
+
         try:
             await self._run_gpu(_prefill_and_mark_start)
+            self._rwkv_context = ctx_after_open
             decode_ms_total = 0.0
             gen_tokens = 0
             pending_decode_ids: list[int] = []
+            raw_text = ""
+            emitted_full_pos = 0
 
             for _ in range(sampling.max_tokens_per_turn):
                 if turn.cancel_event.is_set():
                     break
 
-                prev_ends_nl = turn.full_generated_text.endswith("\n")
+                in_think = chunker.in_think
+                has_spoken = (
+                    (not in_think)
+                    and bool(turn.full_generated_text)
+                    and has_speakable_content(turn.full_generated_text)
+                )
+                prev_ends_nl = raw_text.endswith("\n")
 
-                def _step_one(after_nl: bool = prev_ends_nl) -> tuple[int, bool, float]:
+                def _step_one(
+                    after_nl: bool = prev_ends_nl,
+                    spoken: bool = has_spoken,
+                    thinking: bool = in_think,
+                    cur_raw: str = raw_text,
+                ) -> tuple[int, bool, bool, float]:
+                    nonlocal pre_nl_snap_id, pre_nl_raw_len
                     t0 = time.perf_counter()
                     tok = self._backend.sample(self._state, sampling)
-                    if tok in stop_set:
-                        return tok, True, (time.perf_counter() - t0) * 1000.0
-                    # Stop BEFORE mutating GPU state if model starts a new role header after '\n'
-                    if after_nl and tok == 24281:  # RWKV World vocab 'User'
-                        return tok, True, (time.perf_counter() - t0) * 1000.0
+                    # Stop cleanly BEFORE feeding EOT, "\n\n" (261 after visible speech), second "\n",
+                    # or "\nUser" (24281) / "\nSystem" (40812) into RNN state.
+                    should_stop = (
+                        (tok in stop_set and (tok != 261 or spoken))
+                        or (spoken and tok == 261)
+                        or (after_nl and spoken and tok == 11)
+                        or (after_nl and not thinking and tok in (24281, 40812))
+                    )
+                    if should_stop:
+                        rolled = False
+                        if after_nl and pre_nl_snap_id is not None:
+                            rolled = self._ring.restore_snapshot(
+                                pre_nl_snap_id,
+                                self._state,
+                                restore_sampler_penalties=True,
+                                invalidate_after=True,
+                            )
+                            pre_nl_snap_id = None
+                        return tok, True, rolled, (time.perf_counter() - t0) * 1000.0
+                    # Capture pre-newline anchor outside <think> so role_stop can roll back GPU state
+                    if tok == 11 and not thinking and not after_nl:
+                        if pre_nl_snap_id is not None:
+                            self._ring.invalidate_snapshot(pre_nl_snap_id)
+                        anchor = self._ring.capture(
+                            self._state,
+                            turn_id=-1,
+                            token_count=self._backend.get_elapsed(self._state),
+                            committed_text="",
+                            is_turn_start=False,
+                            is_pre_assistant=False,
+                            rwkv_context=ctx_after_open + cur_raw,
+                        )
+                        pre_nl_snap_id = anchor.snapshot_id
+                        pre_nl_raw_len = len(cur_raw)
                     self._backend.forward_decode(self._state, tok)
-                    return tok, False, (time.perf_counter() - t0) * 1000.0
+                    return tok, False, False, (time.perf_counter() - t0) * 1000.0
 
-                tok, should_stop_now, step_ms = await self._run_gpu(_step_one)
+                tok, should_stop_now, rolled_back_nl, step_ms = await self._run_gpu(_step_one)
                 if turn.cancel_event.is_set():
                     break
                 if should_stop_now:
+                    if rolled_back_nl and pre_nl_raw_len <= len(raw_text):
+                        raw_text = raw_text[:pre_nl_raw_len]
+                        pre_nl_raw_len = 0
+                        turn.full_generated_text = _strip_think_blocks_for_display(raw_text).lstrip(
+                            " \t\r\n"
+                        )
                     turn.full_generated_text = turn.full_generated_text.rstrip("\n")
                     chunker.strip_role_markers()
                     break
@@ -976,60 +1094,126 @@ class DuplexOrchestrator:
                     continue
                 pending_decode_ids.clear()
                 piece = decoded
-                turn.full_generated_text += piece
+                raw_text += piece
+                turn.full_generated_text = _strip_think_blocks_for_display(raw_text).lstrip(
+                    " \t\r\n"
+                )
 
-                # Stop only on explicit role-turn markers (never on normal paragraph breaks '\n\n')
+                # Guard against explicit role-turn markers (outside <think> blocks)
+                last_open_think = raw_text.rfind("<think>")
+                last_close_think = raw_text.rfind("</think>")
+                inside_think_now = last_open_think != -1 and (
+                    last_close_think == -1 or last_close_think < last_open_think
+                )
                 role_stop_hit = False
-                for marker in ("\nUser:", "\nAssistant:", "\nSystem:", "\nUser", "\nAssistant"):
-                    if marker in turn.full_generated_text:
-                        turn.full_generated_text = turn.full_generated_text.split(marker)[0].rstrip("\n")
-                        chunker.strip_role_markers()
-                        role_stop_hit = True
-                        break
+                if not inside_think_now:
+                    for marker in (
+                        "\nUser:",
+                        "\nAssistant:",
+                        "\nSystem:",
+                        "\nUser",
+                        "\nAssistant",
+                        "\nSystem",
+                    ):
+                        if marker in turn.full_generated_text:
+                            if pre_nl_snap_id is not None:
+                                snap_to_restore = pre_nl_snap_id
+                                pre_nl_snap_id = None
+                                await self._run_gpu(
+                                    lambda sid=snap_to_restore: self._ring.restore_snapshot(
+                                        sid,
+                                        self._state,
+                                        restore_sampler_penalties=True,
+                                        invalidate_after=True,
+                                    )
+                                )
+                                raw_text = raw_text[:pre_nl_raw_len]
+                                pre_nl_raw_len = 0
+                                turn.full_generated_text = _strip_think_blocks_for_display(
+                                    raw_text
+                                ).lstrip(" \t\r\n")
+                            else:
+                                turn.full_generated_text = turn.full_generated_text.split(marker)[0]
+                                if marker in raw_text:
+                                    raw_text = raw_text.split(marker)[0]
+                            turn.full_generated_text = turn.full_generated_text.rstrip("\n")
+                            raw_text = raw_text.rstrip("\n")
+                            # Rebuild chunker cleanly so partial role tokens (e.g. "Ass") never leak to TTS
+                            chunker.reset()
+                            if emitted_full_pos < len(turn.full_generated_text):
+                                rem = turn.full_generated_text[emitted_full_pos:].strip()
+                                if rem and has_speakable_content(rem):
+                                    chunker.feed(rem)
+                            role_stop_hit = True
+                            break
+                if not role_stop_hit and pre_nl_snap_id is not None and len(raw_text) > pre_nl_raw_len + 14:
+                    _release_pre_nl_snap()
                 if role_stop_hit:
                     break
 
-                self._emit(
-                    TranscriptEvent(
-                        role="assistant",
-                        turn_id=turn.turn_id,
-                        is_final=False,
-                        committed_text=turn.committed_spoken_text,
-                        speculative_text=turn.full_generated_text[
-                            len(turn.committed_spoken_text) :
-                        ],
+                if turn.full_generated_text:
+                    self._emit(
+                        TranscriptEvent(
+                            role="assistant",
+                            turn_id=turn.turn_id,
+                            is_final=False,
+                            committed_text=turn.committed_spoken_text,
+                            speculative_text=turn.full_generated_text[
+                                len(turn.committed_spoken_text) :
+                            ],
+                        )
                     )
-                )
 
                 clauses = chunker.feed(piece)
                 for clause in clauses:
                     if turn.cancel_event.is_set():
                         break
-                    committed_snapshot_text = turn.full_generated_text
+                    # Align snapshot text strictly to emitted clause boundary (never leak pending buffer)
+                    found = turn.full_generated_text.find(clause, emitted_full_pos)
+                    if found != -1:
+                        emitted_full_pos = found + len(clause)
+                        committed_snapshot_text = turn.full_generated_text[:emitted_full_pos].strip()
+                    else:
+                        pending = chunker.pending_text
+                        if pending and turn.full_generated_text.endswith(pending):
+                            committed_snapshot_text = turn.full_generated_text[
+                                : len(turn.full_generated_text) - len(pending)
+                            ].strip()
+                        else:
+                            committed_snapshot_text = turn.full_generated_text.strip()
+                        emitted_full_pos = max(emitted_full_pos, len(committed_snapshot_text))
+                    snap_ctx = ctx_after_open + raw_text
                     snap = await self._run_gpu(
-                        lambda txt=committed_snapshot_text: self._ring.capture(
+                        lambda txt=committed_snapshot_text, ctx=snap_ctx: self._ring.capture(
                             self._state,
                             turn_id=turn.turn_id,
                             token_count=self._backend.get_elapsed(self._state),
                             committed_text=txt,
+                            rwkv_context=ctx,
                         )
                     )
+                    self._rwkv_context = snap_ctx
                     await turn.tts_queue.put((clause, snap.snapshot_id, committed_snapshot_text))
 
             # Flush trailing spoken text
             if not turn.cancel_event.is_set():
                 tail = chunker.flush()
+                final_ctx = ctx_after_open + raw_text
                 if tail:
-                    committed_snapshot_text = turn.full_generated_text
+                    committed_snapshot_text = turn.full_generated_text.strip()
                     snap = await self._run_gpu(
-                        lambda txt=committed_snapshot_text: self._ring.capture(
+                        lambda txt=committed_snapshot_text, ctx=final_ctx: self._ring.capture(
                             self._state,
                             turn_id=turn.turn_id,
                             token_count=self._backend.get_elapsed(self._state),
                             committed_text=txt,
+                            rwkv_context=ctx,
                         )
                     )
+                    self._rwkv_context = final_ctx
                     await turn.tts_queue.put((tail, snap.snapshot_id, committed_snapshot_text))
+                else:
+                    self._rwkv_context = final_ctx
 
                 if gen_tokens > 0:
                     self._emit_latency_metrics(
@@ -1039,6 +1223,7 @@ class DuplexOrchestrator:
         except asyncio.CancelledError:
             raise
         finally:
+            _release_pre_nl_snap()
             await turn.tts_queue.put(None)
 
     async def _tts_worker(self, turn: _TurnContext) -> None:
@@ -1365,12 +1550,23 @@ class DuplexOrchestrator:
 
                 if dec.control_token == ControlToken.INCOMPLETE:
                     self._l2_overlap_inc_slices += 1
+                    overlap_turn_id = self._turn_counter
                     rich_ov = await self._transcribe_l2_pcm_rich(self._l2_overlap_pcm)
+                    if (
+                        self._fsm.state not in (DuplexState.SPEAKING, DuplexState.ARBITRATING)
+                        or self._turn_counter != overlap_turn_id
+                    ):
+                        self._l2_overlap_pcm = np.empty((0,), dtype=np.float32)
+                        self._l2_pcm_buf = np.empty((0,), dtype=np.float32)
+                        self._l2_overlap_inc_slices = 0
+                        self._l2_overlap_silence_ms = 0.0
+                        break
                     # Noise-event anti-interrupt shield: ignore cough / sneeze / BGM / applause / laughter-only
                     if self._cfg.duplex.phase2_use_rich_tags and rich_ov.is_non_speech_noise:
                         self._l2_overlap_pcm = np.empty((0,), dtype=np.float32)
                         self._l2_pcm_buf = np.empty((0,), dtype=np.float32)
                         self._l2_overlap_inc_slices = 0
+                        self._l2_overlap_silence_ms = 0.0
                         break
 
                     overlap_text = rich_ov.text
@@ -1393,6 +1589,7 @@ class DuplexOrchestrator:
                         self._l2_overlap_pcm = np.empty((0,), dtype=np.float32)
                         self._l2_pcm_buf = np.empty((0,), dtype=np.float32)
                         self._l2_overlap_inc_slices = 0
+                        self._l2_overlap_silence_ms = 0.0
                         break
 
                     if res.verdict == ArbitrationVerdict.BARGE_IN or (
@@ -1402,8 +1599,8 @@ class DuplexOrchestrator:
                         self._l2_overlap_pcm = np.empty((0,), dtype=np.float32)
                         self._l2_pcm_buf = np.empty((0,), dtype=np.float32)
                         self._l2_overlap_inc_slices = 0
+                        self._l2_overlap_silence_ms = 0.0
                         await self._execute_barge_in_rollback(reason=f"l2_barge_in:{res.reason}")
-                        await self._run_gpu(lambda: self._l2_engine.reset(self._l2_ctrl_state))  # type: ignore[union-attr]
                         self._l2_utt_pcm = carried_pcm
                         self._l2_user_spoke_in_turn = True
                         self._l2_speech_slices = 1

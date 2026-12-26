@@ -129,6 +129,8 @@ class DuplexAudioOutputTrack(MediaStreamTrack):
         self._queued_audio_pts_ms = 0.0
         self._sent_audio_pts_ms = 0.0
         self._start_time: float | None = None
+        self._has_sent_audio = False
+        self._last_audio_sent_at: float | None = None
         self._silence_frame = np.zeros((1, self.SAMPLES_PER_FRAME), dtype=np.int16)
 
     def enqueue_audio(
@@ -172,9 +174,16 @@ class DuplexAudioOutputTrack(MediaStreamTrack):
         self._queue.clear()
         # Reset queued cursor back to what was actually transmitted on the wire
         self._queued_audio_pts_ms = self._sent_audio_pts_ms
+        self._has_sent_audio = False
+        self._last_audio_sent_at = None
 
     def get_sent_pts_ms(self) -> float:
         return self._sent_audio_pts_ms
+
+    def get_idle_since_last_audio_ms(self) -> float:
+        if self._queue or not self._has_sent_audio or self._last_audio_sent_at is None:
+            return 0.0
+        return max(0.0, (time.perf_counter() - self._last_audio_sent_at) * 1000.0)
 
     def is_playing(self) -> bool:
         return len(self._queue) > 0
@@ -192,6 +201,8 @@ class DuplexAudioOutputTrack(MediaStreamTrack):
             item = self._queue.popleft()
             samples = item.pcm_i16.reshape(1, self.SAMPLES_PER_FRAME)
             self._sent_audio_pts_ms = item.end_pts_ms
+            self._has_sent_audio = True
+            self._last_audio_sent_at = time.perf_counter()
         else:
             samples = self._silence_frame
 

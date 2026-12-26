@@ -266,6 +266,9 @@
   let playbackStatsInFlight = false;
   let prevJbDelay = null;
   let prevJbEmitted = null;
+  let lastBufferMs = null;
+  let flushMuteTimer = null;
+  let lastFlushedTurnId = -1;
   let speechRec = null;
   let connState = "idle"; // idle | connecting | connected
   let micMuted = false;
@@ -759,8 +762,19 @@
     html = html.replace(/(^|\n)(User:)/g, '$1<span class="ctx-role-user">$2</span>');
     html = html.replace(/(^|\n)(Assistant:)/g, '$1<span class="ctx-role-asst">$2</span>');
     html = html.replace(/(&lt;think&gt;[\s\S]*?&lt;\/think&gt;)/g, '<span class="ctx-tag-think">$1</span>');
-    html = html.replace(/(\[(?:情绪:[^\]]+|笑声|哭泣|哼唱)\])/g, '<span class="ctx-tag-emo">$1</span>');
+    html = html.replace(
+      /(\[(?:情绪:[^\]]+|Emotion:[^\]]+|笑声|哭泣|哼唱|laughter|crying|singing)\])/g,
+      '<span class="ctx-tag-emo">$1</span>'
+    );
     return html;
+  }
+
+  function clearFlushMute() {
+    if (flushMuteTimer !== null) {
+      clearTimeout(flushMuteTimer);
+      flushMuteTimer = null;
+    }
+    remoteAudio.muted = false;
   }
 
   function renderContextSnapshot(ev, keepTime = false) {
@@ -864,14 +878,31 @@
         );
         break;
 
-      case "flush_audio":
+      case "flush_audio": {
+        if (flushMuteTimer !== null) {
+          clearTimeout(flushMuteTimer);
+          flushMuteTimer = null;
+        }
+        if (typeof ev.turn_id === "number") {
+          lastFlushedTurnId = Math.max(lastFlushedTurnId, ev.turn_id);
+        }
         remoteAudio.muted = true;
-        setTimeout(() => { remoteAudio.muted = false; }, 120);
-        addLog(`FLUSH_AUDIO turn=#${ev.turn_id} (${ev.reason})`, "rb");
+        const muteMs = Math.round(Math.max(40, Math.min(140, (lastBufferMs ?? 60) + 20)));
+        flushMuteTimer = setTimeout(() => {
+          flushMuteTimer = null;
+          remoteAudio.muted = false;
+        }, muteMs);
+        addLog(`FLUSH_AUDIO turn=#${ev.turn_id} (${ev.reason}, mute=${muteMs}ms)`, "rb");
         break;
+      }
 
       case "latency_metrics":
-        if (ev.ttfa_ms != null) $("mTtfa").textContent = `${ev.ttfa_ms} ms`;
+        if (ev.ttfa_ms != null) {
+          if (typeof ev.turn_id === "number" && ev.turn_id > lastFlushedTurnId && flushMuteTimer !== null) {
+            clearFlushMute();
+          }
+          $("mTtfa").textContent = `${ev.ttfa_ms} ms`;
+        }
         if (ev.barge_in_ms != null) $("mBargeIn").textContent = `${ev.barge_in_ms} ms`;
         if (ev.rwkv_decode_ms_per_tok != null) $("mDecode").textContent = `${ev.rwkv_decode_ms_per_tok} ms/tok`;
         if (ev.ring_capture_ms != null) $("mCapture").textContent = `${ev.ring_capture_ms} ms`;
@@ -941,6 +972,7 @@
     playbackStatsInFlight = false;
     prevJbDelay = null;
     prevJbEmitted = null;
+    lastBufferMs = null;
   }
 
   function startPlaybackTelemetry() {
@@ -981,6 +1013,7 @@
           });
           if (bufferMs !== null && Number.isFinite(bufferMs)) {
             const clamped = Math.round(Math.max(0, Math.min(400, bufferMs)) * 10) / 10;
+            lastBufferMs = clamped;
             sendDc({ type: "playback_ack", buffer_ms: clamped });
           }
         })
@@ -1112,6 +1145,8 @@
   async function disconnect() {
     stopBrowserAsr();
     stopPlaybackTelemetry();
+    clearFlushMute();
+    lastFlushedTurnId = -1;
     if (dc) { try { dc.close(); } catch (_) {} dc = null; }
     if (pc) { try { pc.close(); } catch (_) {} pc = null; }
     if (localStream) {
@@ -1146,6 +1181,8 @@
     addLog(micMuted ? t("log_mic_muted") : t("log_mic_unmuted"), "info");
   });
   btnReset.addEventListener("click", () => {
+    clearFlushMute();
+    lastFlushedTurnId = -1;
     bubbleMap.clear();
     $("transcriptList").innerHTML = "";
     sendDc({ type: "reset_session" });

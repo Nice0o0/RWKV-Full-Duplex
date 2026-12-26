@@ -22,6 +22,7 @@ class StateSnapshotMeta:
     is_pre_assistant: bool = False
     start_pts_ms: float | None = None
     end_pts_ms: float | None = None
+    rwkv_context: str = ""
 
 
 @dataclass(frozen=True)
@@ -74,6 +75,7 @@ class StateRingBuffer:
         committed_text: str,
         is_turn_start: bool = False,
         is_pre_assistant: bool = False,
+        rwkv_context: str = "",
     ) -> StateSnapshotMeta:
         """Capture an isolated snapshot of GPU RWKV-7 state into Pinned CPU RAM."""
         slot_index = self._write_cursor
@@ -97,6 +99,7 @@ class StateRingBuffer:
             created_at_ms=time.perf_counter() * 1000.0,
             is_turn_start=is_turn_start,
             is_pre_assistant=is_pre_assistant,
+            rwkv_context=rwkv_context,
         )
         self._slots[slot_index] = meta
         self._id_to_slot[snap_id] = slot_index
@@ -136,6 +139,47 @@ class StateRingBuffer:
                 if best is None or meta.snapshot_id > best.snapshot_id:
                     best = meta
         return best
+
+    def _invalidate_future(self, turn_id: int, after_snapshot_id: int) -> None:
+        """Drop invalidated future snapshots of the same turn so later rollbacks cannot jump forward."""
+        for idx, meta in enumerate(self._slots):
+            if meta is not None and meta.turn_id == turn_id and meta.snapshot_id > after_snapshot_id:
+                self._id_to_slot.pop(meta.snapshot_id, None)
+                self._slots[idx] = None
+
+    def invalidate_snapshot(self, snapshot_id: int) -> bool:
+        slot_idx = self._id_to_slot.pop(snapshot_id, None)
+        if slot_idx is None:
+            return False
+        meta = self._slots[slot_idx]
+        if meta is not None and meta.snapshot_id == snapshot_id:
+            self._slots[slot_idx] = None
+        return True
+
+    def restore_snapshot(
+        self,
+        snapshot_id: int,
+        dst_state: Any,
+        *,
+        restore_sampler_penalties: bool = False,
+        invalidate_after: bool = False,
+    ) -> bool:
+        """Direct snapshot restore by ID (used for internal pre-newline role_stop rollback)."""
+        meta = self.get_meta(snapshot_id)
+        if meta is None:
+            return False
+        dma_ms = self._backend.restore_native_ring(
+            self._native_ring,
+            meta.slot_index,
+            dst_state,
+            restore_sampler_penalties=restore_sampler_penalties,
+        )
+        self._last_restore_ms = dma_ms
+        self._restore_ms_sum += dma_ms
+        self._restore_count += 1
+        if invalidate_after:
+            self.invalidate_snapshot(snapshot_id)
+        return True
 
     def find_snapshot_for_pts(
         self, played_ms: float, turn_id: int | None = None
@@ -186,15 +230,27 @@ class StateRingBuffer:
             dst_state,
             restore_sampler_penalties=restore_sampler_penalties,
         )
+        self._invalidate_future(meta.turn_id, meta.snapshot_id)
         self._last_restore_ms = dma_ms
         self._restore_ms_sum += dma_ms
         self._restore_count += 1
 
-        kept = meta.committed_text
-        if full_generated_text.startswith(kept):
-            discarded = full_generated_text[len(kept) :]
+        kept = meta.committed_text.rstrip(" \t\r\n")
+        full = full_generated_text.rstrip(" \t\r\n")
+        if not full:
+            # Preserve snapshot's committed_text when caller did not pass full_generated_text
+            discarded = ""
+        elif full.startswith(kept):
+            discarded = full[len(kept) :].lstrip("\r\n")
+        elif kept.startswith(full):
+            kept = full
+            discarded = ""
         else:
-            discarded = full_generated_text
+            common = 0
+            limit = min(len(kept), len(full))
+            while common < limit and kept[common] == full[common]:
+                common += 1
+            discarded = full[common:].lstrip("\r\n")
 
         return RollbackResult(
             target_meta=meta,

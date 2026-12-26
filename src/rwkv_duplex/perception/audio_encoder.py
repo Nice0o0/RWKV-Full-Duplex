@@ -330,10 +330,23 @@ _EMOTION_ZH_MAP: dict[str, str] = {
     "<|DISGUSTED|>": "反感",
     "<|SURPRISED|>": "惊讶",
 }
+_EMOTION_EN_MAP: dict[str, str] = {
+    "<|HAPPY|>": "happy",
+    "<|SAD|>": "sad",
+    "<|ANGRY|>": "angry",
+    "<|FEARFUL|>": "fearful",
+    "<|DISGUSTED|>": "disgusted",
+    "<|SURPRISED|>": "surprised",
+}
 _EVENT_ZH_MAP: dict[str, str] = {
     "<|Laughter|>": "笑声",
     "<|Cry|>": "哭泣",
     "<|Sing|>": "哼唱",
+}
+_EVENT_EN_MAP: dict[str, str] = {
+    "<|Laughter|>": "laughter",
+    "<|Cry|>": "crying",
+    "<|Sing|>": "singing",
 }
 
 
@@ -376,16 +389,24 @@ class SenseVoiceRichResult:
         return False
 
     def format_llm_prompt_text(self, *, enable_emotion_tags: bool = True) -> str:
-        """Optionally prepend concise emotion/event cues for RWKV-7 without altering UI text."""
+        """Optionally prepend concise language-matched emotion/event cues for RWKV-7."""
         if not enable_emotion_tags or not self.text:
             return self.text
         tags: list[str] = []
-        emo_zh = _EMOTION_ZH_MAP.get(self.emotion)
-        if emo_zh:
-            tags.append(f"[情绪:{emo_zh}]")
-        ev_zh = _EVENT_ZH_MAP.get(self.event)
-        if ev_zh:
-            tags.append(f"[{ev_zh}]")
+        if self.lang_code == "en":
+            emo_en = _EMOTION_EN_MAP.get(self.emotion)
+            if emo_en:
+                tags.append(f"[Emotion:{emo_en}]")
+            ev_en = _EVENT_EN_MAP.get(self.event)
+            if ev_en:
+                tags.append(f"[{ev_en}]")
+        else:
+            emo_zh = _EMOTION_ZH_MAP.get(self.emotion)
+            if emo_zh:
+                tags.append(f"[情绪:{emo_zh}]")
+            ev_zh = _EVENT_ZH_MAP.get(self.event)
+            if ev_zh:
+                tags.append(f"[{ev_zh}]")
         if not tags:
             return self.text
         return f"{''.join(tags)} {self.text}"

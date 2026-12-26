@@ -715,7 +715,6 @@ def _generate_on_policy_replies(
         return reply
 
     sys_ids = tokenizer.encode(f"System: {VOICE_SYSTEM_PROMPT}")
-    user_open_ids = tokenizer.encode("\n\nUser: ")
     asst_open_ids = tokenizer.encode("\n\nAssistant:")
 
     use_batched = True
@@ -727,7 +726,7 @@ def _generate_on_policy_replies(
                 caches = []
                 first_toks = []
                 for q in chunk_qs:
-                    ids = sys_ids + user_open_ids + tokenizer.encode(q) + asst_open_ids
+                    ids = sys_ids + tokenizer.encode(f"\n\nUser: {q.strip()}") + asst_open_ids
                     inp = torch.tensor([ids], dtype=torch.long, device=device)
                     out = rwkv_model(input_ids=inp, use_cache=True)
                     caches.append(out.past_key_values)
@@ -777,7 +776,7 @@ def _generate_on_policy_replies(
             for i, q in enumerate(chunk_qs):
                 if replies[start + i]:
                     continue
-                ids = sys_ids + user_open_ids + tokenizer.encode(q) + asst_open_ids
+                ids = sys_ids + tokenizer.encode(f"\n\nUser: {q.strip()}") + asst_open_ids
                 inp = torch.tensor([ids], dtype=torch.long, device=device)
                 out = rwkv_model(input_ids=inp, use_cache=True)
                 pkv = out.past_key_values

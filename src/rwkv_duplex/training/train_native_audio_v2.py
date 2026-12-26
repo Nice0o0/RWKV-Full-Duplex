@@ -447,7 +447,9 @@ def _compute_online_kl_distill_loss(
     audio_embs, audio_lens = bridge(headers, speech, speech_lens)
     audio_embs = audio_embs.to(dtype=dtype)
 
-    sys_ids = tokenizer.encode(f"System: {VOICE_SYSTEM_PROMPT}") + tokenizer.encode("\n\nUser: ")
+    sys_only_ids = tokenizer.encode(f"System: {VOICE_SYSTEM_PROMPT}")
+    user_hdr_ids = tokenizer.encode("\n\nUser: ")
+    sys_ids = sys_only_ids + user_hdr_ids
     asst_ids = tokenizer.encode("\n\nAssistant:")
     sys_e_base = _embed_ids(rwkv_model, sys_ids, device, dtype)
     asst_e_base = _embed_ids(rwkv_model, asst_ids, device, dtype)
@@ -460,11 +462,18 @@ def _compute_online_kl_distill_loss(
     for i, it in enumerate(items):
         q_txt = str(it.get("clean_text", it.get("question", it.get("text", "")))).strip()
         a_txt = str(it.get("answer", "")).strip()
-        q_ids = tokenizer.encode(q_txt)
+        # Encode "\n\nUser: {q_txt}" in one call so RWKV World keeps leading-space English words merged
+        tea_user_ids = tokenizer.encode(f"\n\nUser: {q_txt}")
         ans_ids = tokenizer.encode(f" {a_txt}") + [261]
 
         a_len = int(audio_lens[i].item())
-        max_ans = max(8, cfg.max_seq_len - len(sys_ids) - len(asst_ids) - max(a_len, len(q_ids)) - 2)
+        max_ans = max(
+            8,
+            cfg.max_seq_len
+            - max(len(sys_ids) + a_len, len(sys_only_ids) + len(tea_user_ids))
+            - len(asst_ids)
+            - 2,
+        )
         ans_ids = ans_ids[:max_ans]
         a_len = min(a_len, cfg.max_seq_len - len(sys_ids) - len(asst_ids) - len(ans_ids))
 
@@ -474,8 +483,8 @@ def _compute_online_kl_distill_loss(
         stu_seqs.append(stu_seq)
         stu_ans_slices.append((stu_asst_pos, len(ans_ids), ans_ids))
 
-        tea_ids = sys_ids + q_ids + asst_ids + ans_ids
-        tea_asst_pos = len(sys_ids) + len(q_ids) + len(asst_ids) - 1
+        tea_ids = sys_only_ids + tea_user_ids + asst_ids + ans_ids
+        tea_asst_pos = len(sys_only_ids) + len(tea_user_ids) + len(asst_ids) - 1
         tea_id_seqs.append(tea_ids)
         tea_ans_slices.append((tea_asst_pos, len(ans_ids)))
 

@@ -101,47 +101,82 @@ WHISPER_TIMESLICE = TimeSliceSpec(
 )
 
 
-class Phase1PromptFormatter:
-    """Incremental RWKV-7 G1 prompt formatter for zero-recompute stateful turns.
+def _clean_rwkv_text(text: str) -> str:
+    """Official BlinkDL clean_txt(): normalize CRLF -> LF, collapse >=2 newlines to '\\n', strip edges."""
+    s = text.replace("\r\n", "\n").replace("\r", "\n")
+    while "\n\n" in s:
+        s = s.replace("\n\n", "\n")
+    return s.strip()
 
-    Matches RWKV-Infer4CUDA's `format_openai_prompt(..., ThinkType::Fast)` so
-    the recurrent state stays 100% aligned with RWKV-7 G1m/G1n training format.
+
+class Phase1PromptFormatter:
+    """Incremental RWKV-7 G1/World prompt formatter for zero-recompute stateful turns.
+
+    Matches official BlinkDL `RWKV7-G1x-templates.txt` multi-turn QA format:
+      `System: xxx\\n\\nUser: xxx\\n\\nAssistant: xxx\\n\\nUser: xxx\\n\\nAssistant:`
+    Strictly omits any trailing space after `Assistant:` (the model generates leading token 33 `' '`
+    itself) and never injects `<think>\\n</think>\\n` into multi-turn RNN state.
     """
 
-    ASSISTANT_THINK_FAST_PREFIX = "\n\nAssistant: <think>\n</think>\n"
+    ASSISTANT_OPEN_PREFIX = "\n\nAssistant:"
+    # Backwards-compatible alias kept for external callers referencing the old constant name
+    ASSISTANT_THINK_FAST_PREFIX = ASSISTANT_OPEN_PREFIX
 
     def format_system_prefix(self, system_prompt: str) -> str:
-        clean = system_prompt.strip()
+        clean = _clean_rwkv_text(system_prompt)
         if not clean:
             return ""
         return f"System: {clean}"
 
-    def format_user_only(self, user_text: str, has_prior_context: bool = True) -> str:
+    def format_user_only(
+        self,
+        user_text: str,
+        has_prior_context: bool = True,
+        prior_context: str = "",
+    ) -> str:
         """Format only the `User: ...` segment (snapshot taken right here for pre-speech rollback)."""
-        clean = user_text.strip()
-        lead = "\n\n" if has_prior_context else ""
-        return f"{lead}User: {clean}"
+        clean = _clean_rwkv_text(user_text)
+        if not has_prior_context:
+            return f"User: {clean}"
+        # Guarantee an exact "\n\n" role separator without ever stacking 3+ newlines
+        if prior_context.endswith("\n\n"):
+            return f"User: {clean}"
+        if prior_context.endswith("\n"):
+            return f"\nUser: {clean}"
+        return f"\n\nUser: {clean}"
 
     def format_user_continuation(self, user_text: str) -> str:
         """Append follow-up user text when previous assistant turn was interrupted before speaking."""
-        return f"\n{user_text.strip()}"
+        return f"\n{_clean_rwkv_text(user_text)}"
 
     def format_assistant_open(self) -> str:
-        return self.ASSISTANT_THINK_FAST_PREFIX
+        return self.ASSISTANT_OPEN_PREFIX
 
-    def format_user_turn(self, user_text: str, has_prior_context: bool = True) -> str:
-        return self.format_user_only(user_text, has_prior_context) + self.ASSISTANT_THINK_FAST_PREFIX
+    def format_user_turn(
+        self,
+        user_text: str,
+        has_prior_context: bool = True,
+        prior_context: str = "",
+    ) -> str:
+        return (
+            self.format_user_only(user_text, has_prior_context, prior_context)
+            + self.ASSISTANT_OPEN_PREFIX
+        )
 
-    def format_interrupted_user_turn(self, user_text: str) -> str:
+    def format_interrupted_user_turn(
+        self, user_text: str, prior_context: str = ""
+    ) -> str:
         """Suffix injected after rolling back GPU state to a partially-heard assistant snapshot.
 
         Avoids injecting artificial '...' markers that can induce ellipsis-imitation collapse.
         """
-        clean = user_text.strip()
-        return f"\n\nUser: {clean}{self.ASSISTANT_THINK_FAST_PREFIX}"
+        return (
+            self.format_user_only(user_text, has_prior_context=True, prior_context=prior_context)
+            + self.ASSISTANT_OPEN_PREFIX
+        )
 
     def format_backchannel_note(self, backchannel_text: str) -> str:
-        return f" [用户附和: {backchannel_text.strip()}]"
+        return f" [用户附和: {_clean_rwkv_text(backchannel_text)}]"
 
 
 class Phase2TimeSliceFormatter:

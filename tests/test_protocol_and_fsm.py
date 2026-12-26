@@ -126,6 +126,17 @@ def test_text_chunker_aggressive_first_chunk_and_think_strip() -> None:
     assert joined == "你好，有什么可以帮你的？"
 
 
+    # Ensure text BEFORE a mid-stream <think>...</think> block is preserved cleanly
+    c3 = StreamingTextChunker()
+    mid_chunks = c3.feed("先说重点，<think>内部推导</think>再说结论。")
+    mid_tail = c3.flush()
+    if mid_tail:
+        mid_chunks.append(mid_tail)
+    assert "先说重点" in "".join(mid_chunks)
+    assert "再说结论" in "".join(mid_chunks)
+    assert "内部推导" not in "".join(mid_chunks)
+
+
 def test_phase2_sample_and_pid_loss() -> None:
     sample = build_duplex_training_sample(
         "barge_in",
@@ -160,5 +171,16 @@ def test_fsm_transitions_and_prompt_formatter() -> None:
     assert seen[-1] == (DuplexState.ARBITRATING, DuplexState.ROLLING_BACK)
 
     fmt = Phase1PromptFormatter()
+    # Official BlinkDL RWKV-7 G1/World multi-turn format: strictly NO trailing space and NO <think>
     p = fmt.format_user_turn("你好", has_prior_context=True)
-    assert p.startswith("\n\nUser: 你好\n\nAssistant: <think>\n</think>\n")
+    assert p == "\n\nUser: 你好\n\nAssistant:"
+    assert not p.endswith(" ")
+    assert "<think>" not in p
+
+    # Official clean_txt() collapses CRLF and >=2 newlines inside System/User messages to single '\n'
+    assert fmt.format_system_prefix("第一行\r\n\r\n\r\n第二行  ") == "System: 第一行\n第二行"
+    assert fmt.format_user_only("A\n\n\nB", has_prior_context=False) == "User: A\nB"
+
+    # Triple-newline guard when prior_context already ends with '\n' or '\n\n'
+    assert fmt.format_user_only("继续", has_prior_context=True, prior_context="Assistant: 好\n") == "\nUser: 继续"
+    assert fmt.format_user_only("继续", has_prior_context=True, prior_context="Assistant: 好\n\n") == "User: 继续"
