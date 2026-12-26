@@ -13,7 +13,7 @@ on:
         default: ""
         type: string
       force_build:
-        description: "Force Windows/Linux/ROCm build even if v<VERSION> is already published"
+        description: "Force Windows/Linux CUDA build even if v<VERSION> is already published"
         required: false
         default: true
         type: boolean
@@ -23,22 +23,17 @@ on:
         default: false
         type: boolean
       rwkv_backend:
-        description: "CUDA inference backend (default: lightning; AMD ROCm always uses lightning)"
+        description: "CUDA inference backend (default: infer4cuda; optional: lightning submodule)"
         required: false
-        default: "lightning"
+        default: "infer4cuda"
         type: choice
         options:
-          - lightning
           - infer4cuda
+          - lightning
       cuda_archs:
         description: "CUDA SM architectures (Turing RTX 20 .. Blackwell RTX 50)"
         required: false
         default: "75;80;86;89;90;100;120"
-        type: string
-      hip_archs:
-        description: "AMD ROCm/HIP gfx architectures (RDNA3 RX 7000/W7900, RDNA4 RX 9070, CDNA2/3 MI250/MI300X)"
-        required: false
-        default: "gfx1100;gfx1101;gfx1102;gfx1200;gfx1201;gfx90a;gfx942"
         type: string
 
 permissions:
@@ -50,7 +45,6 @@ concurrency:
 
 env:
   CUDA_VERSION: "12.9.0"
-  ROCM_VERSION: "6.4.4-complete"
   ORT_VERSION: "1.20.1"
   SHERPA_VERSION: "2.0.4"
 
@@ -66,7 +60,6 @@ jobs:
       prerelease: ${{ steps.resolve.outputs.prerelease }}
       rwkv_backend: ${{ steps.resolve.outputs.rwkv_backend }}
       cuda_archs: ${{ steps.resolve.outputs.cuda_archs }}
-      hip_archs: ${{ steps.resolve.outputs.hip_archs }}
     steps:
       - name: Checkout RWKV-Full-Duplex
         uses: actions/checkout@v4
@@ -83,7 +76,6 @@ jobs:
           INPUT_PRERELEASE: ${{ github.event.inputs.prerelease }}
           INPUT_RWKV_BACKEND: ${{ github.event.inputs.rwkv_backend }}
           INPUT_CUDA_ARCHS: ${{ github.event.inputs.cuda_archs }}
-          INPUT_HIP_ARCHS: ${{ github.event.inputs.hip_archs }}
         shell: bash
         run: |
           set -euo pipefail
@@ -101,13 +93,12 @@ jobs:
             tag="v${version}"
           fi
 
-          rwkv_backend="${INPUT_RWKV_BACKEND:-lightning}"
-          if [[ "${rwkv_backend}" != "lightning" && "${rwkv_backend}" != "infer4cuda" ]]; then
-            echo "rwkv_backend must be 'lightning' or 'infer4cuda' (got: '${rwkv_backend}')" >&2
+          rwkv_backend="${INPUT_RWKV_BACKEND:-infer4cuda}"
+          if [[ "${rwkv_backend}" != "infer4cuda" && "${rwkv_backend}" != "lightning" ]]; then
+            echo "rwkv_backend must be 'infer4cuda' or 'lightning' (got: '${rwkv_backend}')" >&2
             exit 1
           fi
           cuda_archs="${INPUT_CUDA_ARCHS:-75;80;86;89;90;100;120}"
-          hip_archs="${INPUT_HIP_ARCHS:-gfx1100;gfx1101;gfx1102;gfx1200;gfx1201;gfx90a;gfx942}"
           prerelease="false"
           if [[ "${INPUT_PRERELEASE}" == "true" ]]; then
             prerelease="true"
@@ -140,7 +131,6 @@ jobs:
           echo "prerelease=${prerelease}" >> "${GITHUB_OUTPUT}"
           echo "rwkv_backend=${rwkv_backend}" >> "${GITHUB_OUTPUT}"
           echo "cuda_archs=${cuda_archs}" >> "${GITHUB_OUTPUT}"
-          echo "hip_archs=${hip_archs}" >> "${GITHUB_OUTPUT}"
           echo "VERSION=${version} | tag=${tag} | backend=${rwkv_backend} | release_state=${release_state} | should_build=${should_build} | should_release=${should_release}"
 
   build-windows-x64:
@@ -161,7 +151,7 @@ jobs:
           submodules: ${{ needs.version.outputs.rwkv_backend == 'lightning' && 'recursive' || 'false' }}
           persist-credentials: false
 
-      - name: Checkout unmodified RWKV-Infer4CUDA (optional)
+      - name: Checkout unmodified RWKV-Infer4CUDA
         if: env.RWKV_BACKEND == 'infer4cuda'
         uses: actions/checkout@v4
         with:
@@ -362,9 +352,9 @@ jobs:
 
       - name: Build Zero-Python Linux x64 CUDA Portable Archive via Docker
         run: |
-          use_lightning="ON"
-          if [[ "${RWKV_BACKEND}" == "infer4cuda" ]]; then
-            use_lightning="OFF"
+          use_lightning="OFF"
+          if [[ "${RWKV_BACKEND}" == "lightning" ]]; then
+            use_lightning="ON"
           fi
           docker build \
             --target builder \
@@ -398,71 +388,9 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
-  build-linux-x64-rocm:
-    name: Linux x64 (AMD ROCm 6.4 / lightning HIP)
-    needs: [version]
-    if: needs.version.outputs.should_build == 'true'
-    runs-on: ubuntu-22.04
-    timeout-minutes: 120
-    env:
-      HIP_ARCHS: ${{ needs.version.outputs.hip_archs }}
-      EXPECTED_VERSION: ${{ needs.version.outputs.version }}
-    steps:
-      - name: Checkout RWKV-Full-Duplex
-        uses: actions/checkout@v4
-        with:
-          submodules: recursive
-          persist-credentials: false
-
-      - name: Free Disk Space for ROCm Docker Build
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/share/chromium
-          docker system prune -af || true
-          df -h
-
-      - name: Build Zero-Python Linux x64 AMD ROCm Portable Archive via Docker
-        run: |
-          docker build \
-            -f Dockerfile.rocm \
-            --target builder \
-            --build-arg ROCM_VERSION="${ROCM_VERSION}" \
-            --build-arg ORT_VERSION="${ORT_VERSION}" \
-            --build-arg SHERPA_VERSION="${SHERPA_VERSION}" \
-            --build-arg HIP_ARCHS="${HIP_ARCHS}" \
-            --build-arg BUILD_JOBS=2 \
-            -t rwkv-duplex-rocm-builder .
-          docker create --name extract-rocm rwkv-duplex-rocm-builder
-          docker cp extract-rocm:/opt/rwkv-duplex-linux-x64-rocm.tar.gz ./rwkv-duplex-linux-x64-rocm.tar.gz
-          docker rm extract-rocm
-
-          # Verify extracted archive inside a clean ROCm base container (no build tree, no LD_LIBRARY_PATH)
-          docker run --rm \
-            -e EXPECTED_VERSION="${EXPECTED_VERSION}" \
-            -v "$PWD/rwkv-duplex-linux-x64-rocm.tar.gz:/tmp/pkg.tar.gz:ro" \
-            "rocm/dev-ubuntu-22.04:${ROCM_VERSION}" \
-            bash -euo pipefail -c '
-              mkdir -p /tmp/smoke-rocm
-              tar -xzf /tmp/pkg.tar.gz -C /tmp/smoke-rocm
-              env -u LD_LIBRARY_PATH /tmp/smoke-rocm/rwkv-duplex-linux-x64-rocm/rwkv-duplex --help
-              ver="$(env -u LD_LIBRARY_PATH /tmp/smoke-rocm/rwkv-duplex-linux-x64-rocm/rwkv-duplex --version | tr -d "\r\n")"
-              if [[ "${ver}" != "rwkv-duplex ${EXPECTED_VERSION}" ]]; then
-                echo "Version mismatch: expected '\''rwkv-duplex ${EXPECTED_VERSION}'\'', got '\''${ver}'\''" >&2
-                exit 1
-              fi
-              echo "Verified ROCm binary version: ${ver}"
-            '
-
-      - name: Upload Linux x64 AMD ROCm Release Archive
-        uses: actions/upload-artifact@v4
-        with:
-          name: rwkv-duplex-linux-x64-rocm
-          path: rwkv-duplex-linux-x64-rocm.tar.gz
-          if-no-files-found: error
-          compression-level: 0
-
   publish-release:
     name: Publish GitHub Release
-    needs: [version, build-windows-x64, build-linux-x64, build-linux-x64-rocm]
+    needs: [version, build-windows-x64, build-linux-x64]
     if: needs.version.outputs.should_release == 'true'
     runs-on: ubuntu-22.04
     permissions:
@@ -477,7 +405,7 @@ jobs:
       - name: Generate SHA-256 Checksums
         run: |
           cd release-assets
-          sha256sum rwkv-duplex-win-x64.zip rwkv-duplex-linux-x64.tar.gz rwkv-duplex-linux-x64-rocm.tar.gz > SHA256SUMS.txt
+          sha256sum rwkv-duplex-win-x64.zip rwkv-duplex-linux-x64.tar.gz > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Auto-Tag Commit & Publish GitHub Release
@@ -485,22 +413,22 @@ jobs:
         with:
           tag_name: ${{ needs.version.outputs.tag }}
           target_commitish: ${{ github.sha }}
-          name: "RWKV-Full-Duplex ${{ needs.version.outputs.tag }} (C++20 Portable · NVIDIA CUDA & AMD ROCm)"
+          name: "RWKV-Full-Duplex ${{ needs.version.outputs.tag }} (C++20 Portable)"
           prerelease: ${{ needs.version.outputs.prerelease == 'true' }}
           make_latest: ${{ needs.version.outputs.prerelease == 'true' && 'false' || 'true' }}
           generate_release_notes: true
           body: |
             ### RWKV-Full-Duplex ${{ needs.version.outputs.tag }} (C++20 Zero-Python Portable)
 
-            Self-contained binaries built with **[Alic-Li/rwkv_lightning_cuda](https://github.com/Alic-Li/rwkv_lightning_cuda)** (CUDA backend selector: `${{ needs.version.outputs.rwkv_backend }}`) and Apache-2.0 **sherpa-onnx v${{ env.SHERPA_VERSION }}** local offline neural TTS support:
-            - **NVIDIA CUDA ${{ env.CUDA_VERSION }}** (`SM ${{ needs.version.outputs.cuda_archs }}`, Turing RTX 20 through Blackwell RTX 50) — no Python, PyTorch, or CUDA Toolkit required.
-            - **AMD ROCm / HIP** (`${{ env.ROCM_VERSION }}`, `${{ needs.version.outputs.hip_archs }}`, RDNA3 RX 7000/W7900, RDNA4 RX 9070, CDNA2/3 MI250/MI300X) — links host `/opt/rocm/lib` via RPATH, no Python or PyTorch required.
+            Self-contained NVIDIA CUDA binaries built with **CUDA ${{ env.CUDA_VERSION }}** (`SM ${{ needs.version.outputs.cuda_archs }}`, Turing RTX 20 through Blackwell RTX 50, backend: `${{ needs.version.outputs.rwkv_backend }}`) and Apache-2.0 **sherpa-onnx v${{ env.SHERPA_VERSION }}** local offline neural TTS support.
+            End users only need an up-to-date NVIDIA GPU driver — **no Python, PyTorch, or CUDA Toolkit required**.
 
-            #### Downloads
-            - **Windows x64 (NVIDIA CUDA)**: `rwkv-duplex-win-x64.zip`
-            - **Linux x64 (NVIDIA CUDA, glibc 2.35+)**: `rwkv-duplex-linux-x64.tar.gz`
-            - **Linux x64 (AMD ROCm / HIP, glibc 2.35+)**: `rwkv-duplex-linux-x64-rocm.tar.gz`
+            #### Downloads (NVIDIA CUDA)
+            - **Windows x64**: `rwkv-duplex-win-x64.zip`
+            - **Linux x64** (glibc 2.35+): `rwkv-duplex-linux-x64.tar.gz`
             - **Checksums**: `SHA256SUMS.txt`
+
+            > **AMD ROCm / HIP (Linux / WSL2)**: due to cross-version ROCm ABI and per-`gfx` GPU architecture differences, prebuilt ROCm tarballs are not shipped. Clone with `--recursive` (pinned `third_party/rwkv_lightning_cuda` submodule) and build locally against your host ROCm via `-DRWKV_GPU_BACKEND=HIP` or `Dockerfile.rocm` (see `docs/DEPLOYMENT_GUIDE.md`).
 
             #### Quick Start (Recommended Default: Native Audio-In v2.1.1 · Zero-ASR)
             ```bash
@@ -526,5 +454,4 @@ jobs:
           files: |
             release-assets/rwkv-duplex-win-x64.zip
             release-assets/rwkv-duplex-linux-x64.tar.gz
-            release-assets/rwkv-duplex-linux-x64-rocm.tar.gz
             release-assets/SHA256SUMS.txt

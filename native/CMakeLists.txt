@@ -5,7 +5,7 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-option(RWKV_USE_LIGHTNING "Use Alic-Li/rwkv_lightning_cuda backend (supports CUDA and AMD HIP/ROCm; set OFF for RWKV-Infer4CUDA)" ON)
+option(RWKV_USE_LIGHTNING "Use Alic-Li/rwkv_lightning_cuda backend (supports CUDA and AMD HIP/ROCm; default OFF uses RWKV-Infer4CUDA)" OFF)
 set(RWKV_GPU_BACKEND "CUDA" CACHE STRING "GPU runtime backend: CUDA or HIP (HIP requires rwkv_lightning_cuda)")
 set_property(CACHE RWKV_GPU_BACKEND PROPERTY STRINGS CUDA HIP)
 string(TOUPPER "${RWKV_GPU_BACKEND}" RWKV_GPU_BACKEND)

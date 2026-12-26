@@ -196,7 +196,8 @@ CLI flags have the highest precedence. Relative CLI paths resolve against the **
 
 ## 4. Building the C++20 Runtime from Source
 
-The repository pins unmodified **[Alic-Li/rwkv_lightning_cuda](https://github.com/Alic-Li/rwkv_lightning_cuda)** as a Git submodule at `third_party/rwkv_lightning_cuda` (supporting both NVIDIA CUDA and AMD ROCm/HIP). Clone with `--recursive` (or run `git submodule update --init --recursive` on an existing checkout). **[RWKV-Infer4CUDA](https://github.com/Nice0o0/RWKV-Infer4CUDA)** remains supported as an optional CUDA-only backend via `-DRWKV_USE_LIGHTNING=OFF -DRWKV_INFER_ROOT=/path/to/RWKV-Infer4CUDA`.
+- **NVIDIA CUDA (Default)**: uses unmodified **[RWKV-Infer4CUDA](https://github.com/Nice0o0/RWKV-Infer4CUDA)** (`-DRWKV_INFER_ROOT=/path/to/RWKV-Infer4CUDA`); pass `-DRWKV_USE_LIGHTNING=ON` to build against the bundled `third_party/rwkv_lightning_cuda` submodule instead.
+- **AMD ROCm / HIP (Local Source Build on Linux / WSL2)**: the repository pins unmodified **[Alic-Li/rwkv_lightning_cuda](https://github.com/Alic-Li/rwkv_lightning_cuda)** as a Git submodule at `third_party/rwkv_lightning_cuda`. Clone with `--recursive` (or run `git submodule update --init --recursive`) and pass `-DRWKV_GPU_BACKEND=HIP` to compile natively for your host ROCm version and GPU `gfx` architecture.
 
 Download the prebuilt **[ONNX Runtime C++ SDK 1.20.1](https://github.com/microsoft/onnxruntime/releases)**, and optionally the pure Apache-2.0 **[sherpa-onnx v2.0.4](https://github.com/k2-fsa/sherpa-onnx/releases/tag/v2.0.4)** C API shared SDK to enable local offline Matcha / Kokoro TTS (omit `-DSHERPA_ONNX_ROOT` to build with Edge-TTS only).
 
@@ -205,16 +206,16 @@ Download the prebuilt **[ONNX Runtime C++ SDK 1.20.1](https://github.com/microso
 Install vcpkg ports (`x64-windows`): `eigen3`, `libdatachannel[core,srtp,ws]`, `opus`, `nlohmann-json`, `yaml-cpp`, `jsoncpp`, `sqlite3`, `openssl`, `zlib`.
 
 ```powershell
-# Uses third_party/rwkv_lightning_cuda submodule automatically (CUDA)
+# Default: RWKV-Infer4CUDA
 cmake -S cpp -B cpp/build -G "Visual Studio 17 2022" -A x64 `
   -DCMAKE_TOOLCHAIN_FILE=/path/to/vcpkg/scripts/buildsystems/vcpkg.cmake `
-  -DCMAKE_CXX_FLAGS="/Zc:preprocessor /EHsc /utf-8" `
-  -DCMAKE_CUDA_FLAGS="-Xcompiler=/Zc:preprocessor" `
+  -DRWKV_INFER_ROOT=/path/to/RWKV-Infer4CUDA `
   -DONNXRUNTIME_ROOT=/path/to/onnxruntime-win-x64-1.20.1 `
   -DSHERPA_ONNX_ROOT=/path/to/sherpa-onnx-v2.0.4-win-x64-shared-MD-Release-lib
 cmake --build cpp/build --config Release --target rwkv-duplex -j 8
 
-# (Optional) Switch to RWKV-Infer4CUDA: add -DRWKV_USE_LIGHTNING=OFF -DRWKV_INFER_ROOT=/path/to/RWKV-Infer4CUDA
+# (Optional) Build with rwkv_lightning_cuda submodule (CUDA):
+#   add -DRWKV_USE_LIGHTNING=ON -DCMAKE_CXX_FLAGS="/Zc:preprocessor /EHsc /utf-8" -DCMAKE_CUDA_FLAGS="-Xcompiler=/Zc:preprocessor"
 
 # Package self-contained portable ZIP (zero Python / zero CUDA Toolkit required on target)
 .\scripts\package_cpp_win.ps1 -SherpaOnnxRoot /path/to/sherpa-onnx-v2.0.4-win-x64-shared-MD-Release-lib -Zip
@@ -223,8 +224,9 @@ cmake --build cpp/build --config Release --target rwkv-duplex -j 8
 ### Linux (NVIDIA CUDA · Ubuntu 22.04 / 24.04, CMake >= 3.24)
 
 ```bash
-# Uses third_party/rwkv_lightning_cuda submodule by default (optional: -DRWKV_USE_LIGHTNING=OFF -DRWKV_INFER_ROOT=... for RWKV-Infer4CUDA)
+# Default: RWKV-Infer4CUDA (optional: pass -DRWKV_USE_LIGHTNING=ON for the rwkv_lightning_cuda submodule)
 cmake -S cpp -B cpp/build -DCMAKE_BUILD_TYPE=Release \
+  -DRWKV_INFER_ROOT=/path/to/RWKV-Infer4CUDA \
   -DONNXRUNTIME_ROOT=/opt/onnxruntime \
   -DSHERPA_ONNX_ROOT=/opt/sherpa-onnx
 cmake --build cpp/build --target rwkv-duplex -j"$(nproc)"
@@ -233,33 +235,36 @@ cmake --build cpp/build --target rwkv-duplex -j"$(nproc)"
 SHERPA_ONNX_ROOT=/opt/sherpa-onnx bash scripts/package_cpp_linux.sh
 ```
 
-### Linux (AMD ROCm / HIP · Ubuntu 22.04 / 24.04, ROCm 6.4+)
+### Linux / WSL2 (AMD ROCm / HIP · Local Source Build)
+
+Because ROCm shared-library ABIs vary across releases and AMD GPUs differ by `gfx` target, building locally against your installed ROCm SDK is recommended (set `CMAKE_HIP_ARCHITECTURES` to your GPU target, e.g., `gfx1100` for RX 7900/W7900, `gfx90a` for MI250, `gfx942` for MI300X):
 
 ```bash
+# Initialize third_party/rwkv_lightning_cuda submodule
+git submodule update --init --recursive
+
 cmake -S cpp -B cpp/build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_PREFIX_PATH=/opt/rocm \
   -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++ \
   -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ \
   -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm \
-  -DCMAKE_HIP_ARCHITECTURES="gfx1100;gfx1101;gfx1102;gfx1200;gfx1201;gfx90a;gfx942" \
+  -DCMAKE_HIP_ARCHITECTURES="gfx1100" \
   -DRWKV_GPU_BACKEND=HIP \
   -DONNXRUNTIME_ROOT=/opt/onnxruntime \
   -DSHERPA_ONNX_ROOT=/opt/sherpa-onnx
 cmake --build cpp/build-hip --target rwkv-duplex -j"$(nproc)"
-
-# Package portable ROCm archive with $ORIGIN/lib:/opt/rocm/lib RPATH (excludes multi-GB host /opt/rocm libs)
-RWKV_GPU_BACKEND=HIP SHERPA_ONNX_ROOT=/opt/sherpa-onnx \
-  bash scripts/package_cpp_linux.sh cpp/build-hip release/rwkv-duplex-linux-x64-rocm
 ```
+
+> Windows AMD users can build and run inside **WSL2 (Ubuntu 22.04 + AMD ROCm for WSL2)** using the steps above, then open `http://127.0.0.1:8765` in their native Windows browser for full-duplex WebRTC audio.
 
 ### Linux Docker
 
 ```bash
-# NVIDIA CUDA (defaults to third_party/rwkv_lightning_cuda; pass --build-arg RWKV_USE_LIGHTNING=OFF for RWKV-Infer4CUDA)
+# NVIDIA CUDA (default RWKV-Infer4CUDA; pass --build-arg RWKV_USE_LIGHTNING=ON to use rwkv_lightning_cuda submodule)
 docker compose up --build
 
-# AMD ROCm / HIP
-docker build -f Dockerfile.rocm -t rwkv-duplex-rocm .
+# AMD ROCm / HIP (build locally for your target gfx architecture & ROCm version)
+docker build -f Dockerfile.rocm --build-arg HIP_ARCHS="gfx1100" -t rwkv-duplex-rocm .
 # Open http://127.0.0.1:8765
 ```
 
@@ -270,15 +275,15 @@ docker build -f Dockerfile.rocm -t rwkv-duplex-rocm .
 For researchers modifying training scripts, running local evaluations, or prototyping in Python (zero local PyTorch required for inference):
 
 ```bash
-# 1. Clone (including rwkv_lightning_cuda submodule) and install dependencies
+# 1. Clone and install dependencies (use --recursive for AMD ROCm / rwkv_lightning_cuda submodule)
 git clone --recursive https://github.com/Nice0o0/RWKV-Full-Duplex.git && cd RWKV-Full-Duplex
 python -m venv .venv
 .\.venv\Scripts\pip.exe install -e ".[dev,speech]"   # Linux: ./.venv/bin/pip install -e ".[dev,speech]"
 
-# 2. Build the native C++/CUDA/HIP bridge library (uses rwkv_lightning_cuda submodule by default; auto-discovered via dll_path: "auto")
-cmake -S native -B native/build -DCMAKE_BUILD_TYPE=Release
-# For AMD ROCm add: -DRWKV_GPU_BACKEND=HIP -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++ -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++
-# Optional RWKV-Infer4CUDA: -DRWKV_USE_LIGHTNING=OFF -DRWKV_INFER_ROOT=/path/to/RWKV-Infer4CUDA
+# 2. Build the native C++/CUDA/HIP bridge library (auto-discovered via dll_path: "auto")
+cmake -S native -B native/build -DCMAKE_BUILD_TYPE=Release -DRWKV_INFER_ROOT=/path/to/RWKV-Infer4CUDA
+# Optional Lightning CUDA: -DRWKV_USE_LIGHTNING=ON
+# For AMD ROCm: -DRWKV_GPU_BACKEND=HIP -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++ -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++
 cmake --build native/build --config Release --parallel
 
 # 3. Download plugin / weights, configure path & run preflight check
@@ -306,4 +311,4 @@ For Colab single-stage plugin training and 3-stage LoRA fine-tuning, see **[PHAS
 
 Releases and commit tags are driven automatically by the root `VERSION` file:
 - Normal commits to `main` without changing `VERSION` run a fast version check and skip redundant CUDA builds and duplicate releases;
-- To cut a release, bump the semantic version in `VERSION` (e.g. `0.6.1`) and push to `main` — GitHub Actions automatically builds **Windows x64 CUDA**, **Linux x64 CUDA**, and **Linux x64 AMD ROCm** packages from the pinned `third_party/rwkv_lightning_cuda` submodule, verifies `rwkv-duplex --version`, tags that exact commit as `v0.6.1`, and publishes the GitHub Release (manual `workflow_dispatch` also allows selecting optional `rwkv_backend: infer4cuda` and custom `cuda_archs` / `hip_archs`).
+- To cut a release, bump the semantic version in `VERSION` (e.g. `0.7.0`) and push to `main` — GitHub Actions automatically builds **Windows x64 CUDA** and **Linux x64 CUDA** packages (using `RWKV-Infer4CUDA` by default; optional `lightning` via `workflow_dispatch`), verifies `rwkv-duplex --version`, tags that exact commit as `v0.7.0`, and publishes the GitHub Release. For AMD ROCm/HIP, build locally from source per Section 4.

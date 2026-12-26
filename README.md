@@ -96,10 +96,11 @@ flowchart TB
 
 ### 方式一：下载预编译包（推荐，零 Python / 零 CUDA Toolkit）
 
-前往 **[GitHub Releases](https://github.com/Nice0o0/RWKV-Full-Duplex/releases)** 下载对应平台的便携压缩包（基于 `rwkv_lightning_cuda`，支持 NVIDIA RTX 20–50 与 AMD ROCm GPU）：
-- **Windows x64（NVIDIA CUDA）**：`rwkv-duplex-win-x64.zip`（仅需 NVIDIA 显卡驱动）
-- **Linux x64（NVIDIA CUDA, glibc 2.35+）**：`rwkv-duplex-linux-x64.tar.gz`（仅需 NVIDIA 显卡驱动）
-- **Linux x64（AMD ROCm / HIP, glibc 2.35+）**：`rwkv-duplex-linux-x64-rocm.tar.gz`（仅需宿主机已安装 ROCm 6.4+，支持 RX 7000/W7900、RX 9070、MI250/MI300X）
+前往 **[GitHub Releases](https://github.com/Nice0o0/RWKV-Full-Duplex/releases)** 下载对应平台的便携压缩包（NVIDIA CUDA，仅需 NVIDIA 显卡驱动，支持 RTX 20 至 RTX 50 系列）：
+- **Windows x64（NVIDIA CUDA）**：`rwkv-duplex-win-x64.zip`
+- **Linux x64（NVIDIA CUDA, glibc 2.35+）**：`rwkv-duplex-linux-x64.tar.gz`
+
+> **AMD ROCm / HIP 平台（Linux / Windows WSL2）**：由于不同 ROCm 版本间动态库 ABI 及各代 AMD GPU `gfx` 架构差异较大，Release 不提供统一预编译包。请使用 `git clone --recursive` 拉取内置的 `third_party/rwkv_lightning_cuda` 子模块，按本机 ROCm 版本与显卡架构自行编译（或使用 `Dockerfile.rocm`），步骤见 **[docs/DEPLOYMENT_GUIDE.md](docs/DEPLOYMENT_GUIDE.md)**。
 
 解压后按默认 **Native Audio-In v2.1.1** 模式启动：
 
@@ -198,7 +199,7 @@ docker build -f Dockerfile.rocm -t rwkv-duplex-rocm .
 ```text
 RWKV-Full-Duplex/
 ├── cpp/                     # 纯 C++20 零 Python 跨平台全双工服务器 (rwkv-duplex)
-├── third_party/             # Git 子模块：Alic-Li/rwkv_lightning_cuda (默认 CUDA / AMD HIP 推理后端)
+├── third_party/             # Git 子模块：Alic-Li/rwkv_lightning_cuda (用于 AMD ROCm/HIP 及可选 Lightning CUDA 源码编译)
 ├── web/                     # 浏览器 WebRTC 实时通话界面、三态字幕与 RWKV 原始上下文查看器
 ├── configs/                 # phase2_native_audio.yaml (推荐默认) / phase2_plugin.yaml / phase2_l2.yaml / default.yaml
 ├── assets/                  # 内置 RWKV World 词表 (rwkv_vocab_v20230424.txt)
@@ -206,9 +207,9 @@ RWKV-Full-Duplex/
 ├── native/                  # Python 开发版使用的 C++/CUDA/HIP C ABI 桥接库
 ├── src/rwkv_duplex/         # Python 开发版运行时与 Colab 训练管线
 ├── docs/                    # 架构设计、部署配置手册与 Phase 2 训练指南（中/英）
-├── .github/workflows/       # GitHub Actions Windows CUDA / Linux CUDA / Linux AMD ROCm 自动构建
+├── .github/workflows/       # GitHub Actions Windows & Linux CUDA C++20 Release 自动构建
 ├── Dockerfile               # 多阶段零 Python Linux CUDA Runtime 镜像
-├── Dockerfile.rocm          # 多阶段零 Python Linux AMD ROCm/HIP Runtime 镜像
+├── Dockerfile.rocm          # 多阶段零 Python Linux AMD ROCm/HIP 本地自编译镜像
 └── docker-compose.yml       # Linux 一键 GPU Docker 启动配置
 ```
 
@@ -221,5 +222,5 @@ RWKV-Full-Duplex/
 - **Phase 2 云端训练与量化手册**（Colab L4 单阶段插件训练 / 三阶段 LoRA 微调 / 量化部署）：**[docs/PHASE2_L2_GUIDE.md](docs/PHASE2_L2_GUIDE.md)**
 - **原生音频模态 v2.1.1 在线自蒸馏方案与实测记录**（GPU CTC 清洗 / 冻结 G1n KL 自蒸馏 / 短麦底噪与打断切话题清洗 / 检查点归档）：**[docs/NATIVE_AUDIO_V2_PLAN.md](docs/NATIVE_AUDIO_V2_PLAN.md)**
 - **原生音频模态（Zero-ASR）基础管线与交接手册**（360h 数据集 / `NativeAudioAdapter` / C++20 Eigen3 对齐验证）：**[docs/NATIVE_AUDIO_HANDOVER.md](docs/NATIVE_AUDIO_HANDOVER.md)**
-- **底层推理引擎与权重仓库**：**[rwkv_lightning_cuda](https://github.com/Alic-Li/rwkv_lightning_cuda)**（默认子模块，支持 CUDA 与 AMD HIP） · **[RWKV-Infer4CUDA](https://github.com/Nice0o0/RWKV-Infer4CUDA)**（可选纯 CUDA 后端） · **[HuggingFace 权重](https://huggingface.co/Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex)**
+- **底层推理引擎与权重仓库**：**[RWKV-Infer4CUDA](https://github.com/Nice0o0/RWKV-Infer4CUDA)**（默认 NVIDIA CUDA 发行后端） · **[rwkv_lightning_cuda](https://github.com/Alic-Li/rwkv_lightning_cuda)**（内置子模块，支持 AMD ROCm/HIP 及可选 CUDA 编译） · **[HuggingFace 权重](https://huggingface.co/Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex)**
 - **开源协议**：本项目基于 **[Apache License 2.0](LICENSE)** 协议开源。

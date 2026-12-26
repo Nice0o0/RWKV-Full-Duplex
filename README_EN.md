@@ -96,10 +96,11 @@ flowchart TB
 
 ### Option 1: Download Prebuilt Binary (Recommended — Zero Python, Zero CUDA Toolkit)
 
-Download the portable archive from **[GitHub Releases](https://github.com/Nice0o0/RWKV-Full-Duplex/releases)** (powered by `rwkv_lightning_cuda`, supporting NVIDIA RTX 20–50 and AMD ROCm GPUs):
-- **Windows x64 (NVIDIA CUDA)**: `rwkv-duplex-win-x64.zip` (NVIDIA GPU driver only)
-- **Linux x64 (NVIDIA CUDA, glibc 2.35+)**: `rwkv-duplex-linux-x64.tar.gz` (NVIDIA GPU driver only)
-- **Linux x64 (AMD ROCm / HIP, glibc 2.35+)**: `rwkv-duplex-linux-x64-rocm.tar.gz` (requires host ROCm 6.4+, supports RX 7000/W7900, RX 9070, MI250/MI300X)
+Download the portable NVIDIA CUDA archive from **[GitHub Releases](https://github.com/Nice0o0/RWKV-Full-Duplex/releases)** (only an NVIDIA GPU driver required; supports RTX 20 through RTX 50):
+- **Windows x64 (NVIDIA CUDA)**: `rwkv-duplex-win-x64.zip`
+- **Linux x64 (NVIDIA CUDA, glibc 2.35+)**: `rwkv-duplex-linux-x64.tar.gz`
+
+> **AMD ROCm / HIP (Linux / Windows WSL2)**: due to cross-version ROCm ABI and per-`gfx` GPU architecture differences, prebuilt ROCm tarballs are not shipped. Clone with `--recursive` (pinned `third_party/rwkv_lightning_cuda` submodule) and build locally against your host ROCm via `-DRWKV_GPU_BACKEND=HIP` or `Dockerfile.rocm` (see **[docs/DEPLOYMENT_GUIDE_EN.md](docs/DEPLOYMENT_GUIDE_EN.md)**).
 
 Extract and launch the default **Native Audio-In v2.1.1** mode:
 
@@ -198,7 +199,7 @@ Measured on **RTX 5070 Ti Laptop GPU (12 GB, `sm_120`)** with zero local PyTorch
 ```text
 RWKV-Full-Duplex/
 ├── cpp/                     # Pure C++20 zero-Python cross-platform server (rwkv-duplex)
-├── third_party/             # Git submodule: Alic-Li/rwkv_lightning_cuda (default CUDA / AMD HIP backend)
+├── third_party/             # Git submodule: Alic-Li/rwkv_lightning_cuda (for AMD ROCm/HIP & optional Lightning CUDA source builds)
 ├── web/                     # Browser WebRTC voice UI, three-state subtitles & RWKV raw context viewer
 ├── configs/                 # phase2_native_audio.yaml (recommended default) / phase2_plugin.yaml / phase2_l2.yaml / default.yaml
 ├── assets/                  # Bundled RWKV World vocabulary (rwkv_vocab_v20230424.txt)
@@ -206,9 +207,9 @@ RWKV-Full-Duplex/
 ├── native/                  # C++/CUDA/HIP C ABI bridge for the optional Python dev runtime
 ├── src/rwkv_duplex/         # Python dev runtime & Colab training pipeline
 ├── docs/                    # Architecture, deployment/config guide & Phase 2 training guide (EN/ZH)
-├── .github/workflows/       # GitHub Actions automated Windows CUDA / Linux CUDA / Linux AMD ROCm Release workflow
+├── .github/workflows/       # GitHub Actions automated Windows & Linux CUDA C++20 Release workflow
 ├── Dockerfile               # Multi-stage zero-Python Linux CUDA Runtime image
-├── Dockerfile.rocm          # Multi-stage zero-Python Linux AMD ROCm/HIP Runtime image
+├── Dockerfile.rocm          # Multi-stage zero-Python Linux AMD ROCm/HIP local source-build image
 └── docker-compose.yml       # One-command Linux GPU Docker compose config
 ```
 
@@ -221,5 +222,5 @@ RWKV-Full-Duplex/
 - **Phase 2 Cloud Training & Quantization Guide** (Colab L4 plugin training / 3-stage LoRA / quantization): **[docs/PHASE2_L2_GUIDE_EN.md](docs/PHASE2_L2_GUIDE_EN.md)**
 - **Native Audio-In v2.1.1 Online Self-Distillation & Experiment Log** (GPU CTC cleaning / frozen-G1n KL distillation / short-mic & topic-pivot polish / checkpoints): **[docs/NATIVE_AUDIO_V2_PLAN.md](docs/NATIVE_AUDIO_V2_PLAN.md)**
 - **Native Audio-In (Zero-ASR) Base Pipeline & Handover Guide** (360h dataset / `NativeAudioAdapter` / C++20 Eigen3 verification): **[docs/NATIVE_AUDIO_HANDOVER.md](docs/NATIVE_AUDIO_HANDOVER.md)**
-- **Inference Engine & Weights**: **[rwkv_lightning_cuda](https://github.com/Alic-Li/rwkv_lightning_cuda)** (default submodule, CUDA & AMD HIP) · **[RWKV-Infer4CUDA](https://github.com/Nice0o0/RWKV-Infer4CUDA)** (optional CUDA-only backend) · **[Hugging Face Weights](https://huggingface.co/Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex)**
+- **Inference Engine & Weights**: **[RWKV-Infer4CUDA](https://github.com/Nice0o0/RWKV-Infer4CUDA)** (default NVIDIA CUDA release backend) · **[rwkv_lightning_cuda](https://github.com/Alic-Li/rwkv_lightning_cuda)** (bundled submodule for AMD ROCm/HIP & optional CUDA source builds) · **[Hugging Face Weights](https://huggingface.co/Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex)**
 - **License**: Released under the **[Apache License 2.0](LICENSE)**.

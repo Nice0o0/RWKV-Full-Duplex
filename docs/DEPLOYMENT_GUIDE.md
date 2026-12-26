@@ -196,7 +196,8 @@ CLI 路径参数优先级最高，相对路径优先按**当前工作目录 (CWD
 
 ## 4. 从源码编译纯 C++20 引擎与打包
 
-仓库已通过 Git 子模块内置未修改的 **[Alic-Li/rwkv_lightning_cuda](https://github.com/Alic-Li/rwkv_lightning_cuda)**（`third_party/rwkv_lightning_cuda`，同时支持 NVIDIA CUDA 与 AMD ROCm/HIP），克隆时带上 `--recursive` 即可自动就绪（若已普通克隆，执行 `git submodule update --init --recursive`）。同时保留 **[RWKV-Infer4CUDA](https://github.com/Nice0o0/RWKV-Infer4CUDA)** 作为可选纯 CUDA 后端（传 `-DRWKV_USE_LIGHTNING=OFF -DRWKV_INFER_ROOT=/path/to/RWKV-Infer4CUDA` 切换）。
+- **NVIDIA CUDA（默认后端）**：使用未修改的 **[RWKV-Infer4CUDA](https://github.com/Nice0o0/RWKV-Infer4CUDA)**（传 `-DRWKV_INFER_ROOT=/path/to/RWKV-Infer4CUDA`）；也支持传 `-DRWKV_USE_LIGHTNING=ON` 切换至内置子模块 `third_party/rwkv_lightning_cuda`。
+- **AMD ROCm / HIP（Linux / Windows WSL2 本地自编译）**：仓库已通过 Git 子模块内置未修改的 **[Alic-Li/rwkv_lightning_cuda](https://github.com/Alic-Li/rwkv_lightning_cuda)**（`third_party/rwkv_lightning_cuda`）。克隆时带上 `--recursive`（或执行 `git submodule update --init --recursive`），传 `-DRWKV_GPU_BACKEND=HIP` 即可针对本机 ROCm 版本与具体显卡 `gfx` 架构编译。
 
 构建前置 SDK：准备 **[ONNX Runtime C++ SDK 1.20.1](https://github.com/microsoft/onnxruntime/releases)**；如需启用本地离线 Matcha / Kokoro TTS，额外下载纯 Apache-2.0 的 **[sherpa-onnx v2.0.4](https://github.com/k2-fsa/sherpa-onnx/releases/tag/v2.0.4)** C API 动态库（可选，未传 `-DSHERPA_ONNX_ROOT` 时仅启用 Edge-TTS）。
 
@@ -205,16 +206,16 @@ CLI 路径参数优先级最高，相对路径优先按**当前工作目录 (CWD
 安装 vcpkg 依赖：`eigen3`、`libdatachannel[core,srtp,ws]`、`opus`、`nlohmann-json`、`yaml-cpp`、`jsoncpp`、`sqlite3`、`openssl`、`zlib`（triplet `x64-windows`）。
 
 ```powershell
-# 默认自动使用子模块 third_party/rwkv_lightning_cuda（CUDA）
+# 默认使用 RWKV-Infer4CUDA
 cmake -S cpp -B cpp/build -G "Visual Studio 17 2022" -A x64 `
   -DCMAKE_TOOLCHAIN_FILE=/path/to/vcpkg/scripts/buildsystems/vcpkg.cmake `
-  -DCMAKE_CXX_FLAGS="/Zc:preprocessor /EHsc /utf-8" `
-  -DCMAKE_CUDA_FLAGS="-Xcompiler=/Zc:preprocessor" `
+  -DRWKV_INFER_ROOT=/path/to/RWKV-Infer4CUDA `
   -DONNXRUNTIME_ROOT=/path/to/onnxruntime-win-x64-1.20.1 `
   -DSHERPA_ONNX_ROOT=/path/to/sherpa-onnx-v2.0.4-win-x64-shared-MD-Release-lib
 cmake --build cpp/build --config Release --target rwkv-duplex -j 8
 
-# （可选）切换为 RWKV-Infer4CUDA 后端：追加 -DRWKV_USE_LIGHTNING=OFF -DRWKV_INFER_ROOT=/path/to/RWKV-Infer4CUDA
+# （可选）切换为子模块 rwkv_lightning_cuda（CUDA）：
+#   追加 -DRWKV_USE_LIGHTNING=ON -DCMAKE_CXX_FLAGS="/Zc:preprocessor /EHsc /utf-8" -DCMAKE_CUDA_FLAGS="-Xcompiler=/Zc:preprocessor"
 
 # 打包零 Python / 零 CUDA Toolkit 依赖的绿色便携压缩包
 .\scripts\package_cpp_win.ps1 -SherpaOnnxRoot /path/to/sherpa-onnx-v2.0.4-win-x64-shared-MD-Release-lib -Zip
@@ -223,8 +224,9 @@ cmake --build cpp/build --config Release --target rwkv-duplex -j 8
 ### Linux (NVIDIA CUDA · Ubuntu 22.04 / 24.04, CMake >= 3.24)
 
 ```bash
-# 默认自动使用子模块 third_party/rwkv_lightning_cuda（可选传 -DRWKV_USE_LIGHTNING=OFF -DRWKV_INFER_ROOT=... 切回 RWKV-Infer4CUDA）
+# 默认使用 RWKV-Infer4CUDA（可选传 -DRWKV_USE_LIGHTNING=ON 切换子模块 rwkv_lightning_cuda）
 cmake -S cpp -B cpp/build -DCMAKE_BUILD_TYPE=Release \
+  -DRWKV_INFER_ROOT=/path/to/RWKV-Infer4CUDA \
   -DONNXRUNTIME_ROOT=/opt/onnxruntime \
   -DSHERPA_ONNX_ROOT=/opt/sherpa-onnx
 cmake --build cpp/build --target rwkv-duplex -j"$(nproc)"
@@ -233,33 +235,36 @@ cmake --build cpp/build --target rwkv-duplex -j"$(nproc)"
 SHERPA_ONNX_ROOT=/opt/sherpa-onnx bash scripts/package_cpp_linux.sh
 ```
 
-### Linux (AMD ROCm / HIP · Ubuntu 22.04 / 24.04, ROCm 6.4+)
+### Linux / WSL2 (AMD ROCm / HIP · 本地自编译)
+
+由于不同 ROCm 版本的动态库 ABI 与各代 AMD 显卡 `gfx` 架构差异较大，AMD 平台推荐直接在本机针对当前 ROCm 与目标显卡编译（将 `CMAKE_HIP_ARCHITECTURES` 替换为你的显卡架构，如 RX 7900/W7900 用 `gfx1100`、MI250 用 `gfx90a`、MI300X 用 `gfx942`）：
 
 ```bash
+# 确保已初始化 third_party/rwkv_lightning_cuda 子模块
+git submodule update --init --recursive
+
 cmake -S cpp -B cpp/build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_PREFIX_PATH=/opt/rocm \
   -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++ \
   -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ \
   -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm \
-  -DCMAKE_HIP_ARCHITECTURES="gfx1100;gfx1101;gfx1102;gfx1200;gfx1201;gfx90a;gfx942" \
+  -DCMAKE_HIP_ARCHITECTURES="gfx1100" \
   -DRWKV_GPU_BACKEND=HIP \
   -DONNXRUNTIME_ROOT=/opt/onnxruntime \
   -DSHERPA_ONNX_ROOT=/opt/sherpa-onnx
 cmake --build cpp/build-hip --target rwkv-duplex -j"$(nproc)"
-
-# 打包带 $ORIGIN/lib:/opt/rocm/lib RPATH 的 ROCm 便携归档（自动排除宿主机 /opt/rocm 大体积运行时库）
-RWKV_GPU_BACKEND=HIP SHERPA_ONNX_ROOT=/opt/sherpa-onnx \
-  bash scripts/package_cpp_linux.sh cpp/build-hip release/rwkv-duplex-linux-x64-rocm
 ```
+
+> Windows AMD 用户可在 **WSL2（Ubuntu 22.04 + AMD ROCm for WSL2）** 中按上述命令编译运行，然后在 Windows 本机浏览器打开 `http://127.0.0.1:8765` 进行全双工语音对话。
 
 ### Linux Docker 一键部署
 
 ```bash
-# NVIDIA CUDA（默认走子模块 rwkv_lightning_cuda；可加 --build-arg RWKV_USE_LIGHTNING=OFF 切回 RWKV-Infer4CUDA）
+# NVIDIA CUDA（默认 RWKV-Infer4CUDA；可加 --build-arg RWKV_USE_LIGHTNING=ON 切至子模块 rwkv_lightning_cuda）
 docker compose up --build
 
-# AMD ROCm / HIP
-docker build -f Dockerfile.rocm -t rwkv-duplex-rocm .
+# AMD ROCm / HIP（本地针对目标显卡构建镜像，按需修改 --build-arg ROCM_VERSION 与 HIP_ARCHS）
+docker build -f Dockerfile.rocm --build-arg HIP_ARCHS="gfx1100" -t rwkv-duplex-rocm .
 # 浏览器访问 http://127.0.0.1:8765
 ```
 
@@ -270,15 +275,15 @@ docker build -f Dockerfile.rocm -t rwkv-duplex-rocm .
 适合需要修改训练管线、评测模型或二次开发 Python 原型的开发者（本地推理端零 PyTorch 依赖）：
 
 ```bash
-# 1. 克隆（含 rwkv_lightning_cuda 子模块）并安装依赖
+# 1. 克隆并安装依赖（AMD ROCm 平台加 --recursive 拉取 rwkv_lightning_cuda 子模块）
 git clone --recursive https://github.com/Nice0o0/RWKV-Full-Duplex.git && cd RWKV-Full-Duplex
 python -m venv .venv
 .\.venv\Scripts\pip.exe install -e ".[dev,speech]"   # Linux: ./.venv/bin/pip install -e ".[dev,speech]"
 
-# 2. 编译原生 C++/CUDA/HIP 桥接库（默认走子模块 rwkv_lightning_cuda；dll_path: "auto" 自动定位）
-cmake -S native -B native/build -DCMAKE_BUILD_TYPE=Release
-# AMD ROCm 平台追加：-DRWKV_GPU_BACKEND=HIP -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++ -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++
-# 可选切回 RWKV-Infer4CUDA：-DRWKV_USE_LIGHTNING=OFF -DRWKV_INFER_ROOT=/path/to/RWKV-Infer4CUDA
+# 2. 编译原生 C++/CUDA/HIP 桥接库（dll_path: "auto" 自动定位）
+cmake -S native -B native/build -DCMAKE_BUILD_TYPE=Release -DRWKV_INFER_ROOT=/path/to/RWKV-Infer4CUDA
+# 可选 Lightning CUDA：-DRWKV_USE_LIGHTNING=ON
+# AMD ROCm 平台：-DRWKV_GPU_BACKEND=HIP -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++ -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++
 cmake --build native/build --config Release --parallel
 
 # 3. 拉取插件 / 权重并配置模型路径 & 体检
@@ -306,4 +311,4 @@ python scripts/eval_l2_plugin_local.py \
 
 仓库采用根目录 `VERSION` 文件自动驱动版本号与 GitHub Releases：
 - 仅修改代码或文档并推送至 `main`（不修改 `VERSION`）时，GitHub Actions 仅执行几秒钟的版本校验并自动跳过重编译与重复发版；
-- 需要发版时，只需将根目录 `VERSION` 更新为新语义化版本号（如 `0.6.1`）随代码推送到 `main`，Action 会自动基于 `third_party/rwkv_lightning_cuda` 子模块完成 **Windows x64 CUDA / Linux x64 CUDA / Linux x64 AMD ROCm** 三平台构建、冒烟校验 `rwkv-duplex --version`、自动为该 commit 打上 `v0.6.1` Tag 并发布 GitHub Release（手动触发 `workflow_dispatch` 时可选切换 `rwkv_backend: infer4cuda` 以及自定义 `cuda_archs` / `hip_archs`）。
+- 需要发版时，只需将根目录 `VERSION` 更新为新语义化版本号（如 `0.7.0`）随代码推送到 `main`，Action 会自动完成 **Windows x64 CUDA / Linux x64 CUDA** 双平台构建（默认 `RWKV-Infer4CUDA`，手动 `workflow_dispatch` 可选切换 `rwkv_backend: lightning` 及自定义 `cuda_archs`）、冒烟校验 `rwkv-duplex --version`、自动为该 commit 打上 `v0.7.0` Tag 并发布 GitHub Release。AMD ROCm/HIP 请按第 4 节在本机从源码编译。
