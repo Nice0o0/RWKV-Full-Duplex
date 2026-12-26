@@ -18,23 +18,23 @@ Built around a **pure C++20 zero-Python standalone runtime** and a **44 MB hot-p
 
 ## Architecture & Capabilities
 
-- **Pure C++20 Zero-Python Engine**: statically links unmodified `RWKV-Infer4CUDA` (0 upstream edits) and bundles CUDA / cuBLAS / ONNX Runtime / `sherpa-onnx` / WebRTC dependencies — extract and run with only an NVIDIA GPU driver (RTX 20–50, ~5.3 GB VRAM).
-- **44 MB Hot-Pluggable Turn-Taking (`L2-Plugin`, Default)**: leaves official RWKV-7 2.9B weights unmodified, using a `34 MB` rich-context projector + `10 MB` State Tuning + `15 KB` linear control head for 360 ms turn/barge-in arbitration (**8.8–9.1 ms** GPU step, verified zero-shot transfer across `G1n` / `G1m`); the same SenseVoice CPU INT8 pass extracts `[lang, emotion, event, itn]` to block cough/BGM false triggers and inject empathy cues.
+- **Pure C++20 Zero-Python Engine**: statically links unmodified `RWKV-Infer4CUDA` (0 upstream edits) and bundles CUDA / cuBLAS / ONNX Runtime / `sherpa-onnx` / WebRTC dependencies — extract and run with only an NVIDIA GPU driver (RTX 20–50, ~5.0–5.3 GB VRAM).
+- **44 MB Hot-Pluggable Turn-Taking (`L2-Plugin`, Default)**: leaves official RWKV-7 2.9B weights unmodified, running a single 3-embed GPU pass per 360 ms slice via a `34 MB` rich-context projector (`[emo_vec, event_vec]` 1024d residual) + `10 MB` State Tuning + `15 KB` linear control head (**8.8–9.1 ms** GPU step, verified zero-shot transfer across `G1n` / `G1m`), paired with an utterance/overlap SenseVoice 4-prompt CTC pass (one encoder pass yielding text + `[lang, emotion, event, itn]` tags) for cough/BGM shielding, backchannel filtering, and empathy cue injection.
 - **Zero-ASR Native Audio-In v2.1.1 (`Native Audio-In`)**: feeds continuous speech embeddings directly into RWKV-7 `inputs_embeds` via a `52 MB` C++20 Eigen3 `NativeAudioAdapter` (`14–18 ms` CPU, `cos = 1.000000` vs PyTorch). Trained with online frozen-G1n KL self-distillation plus short-mic & barge-in topic-pivot polish, achieving **`0.86%` AISHELL CER**, **`6.48%` LibriSpeech Val WER**, **`100%` short-mic (24/24) & topic-pivot (16/16) accuracy**, and pure-text validation loss `0.6434` (vs `0.6994` on the frozen official base).
-- **1 ms Bit-Exact State Rollback & Live-Switchable TTS**: keeps 64 full RWKV-7 snapshots in Pinned CPU RAM (Capture **0.81 ms** / Restore **0.84 ms**, bit-exact); defaults to offline **Matcha-zh-en** (41–113 ms CPU, graceful fallback to **Edge-TTS** if omitted), hot-swappable live with **Kokoro-v1.1-zh** (103 voices) and **Edge-TTS**.
+- **1 ms Bit-Exact State Rollback & Live-Switchable TTS**: keeps 64 full RWKV-7 snapshots in Pinned CPU RAM (`10.81 MiB`/slot including state + logits + sampler penalties; synchronous DMA Capture **0.81 ms** / Restore **0.84 ms**), captured per TTS clause and aligned with 100 ms browser `pc.getStats()` jitter-buffer `playback_ack`; defaults to offline **Matcha-zh-en** (41–113 ms CPU, graceful fallback to **Edge-TTS** if omitted), hot-swappable live with **Kokoro-v1.1-zh** (103 voices) and **Edge-TTS**.
 - **Real-Time WebRTC Console**: follows OS Light/Dark theme by default, offers instant **ZH / EN** UI language switching, playback-synced three-state subtitles, a live **RWKV Raw Context Inspector**, and mid-call hot-switchable **Noise Suppression (NS/AGC)** and **Echo Cancellation (AEC)** raw-audio toggles.
 
 ### System Overview
 
-One RWKV-7 2.9B W8A16 model on a dedicated GPU actor thread serves two isolated **10.81 MB** recurrent states (`l2_ctrl_state_` runs 360 ms acoustic turn-taking; `state_` drives chat generation and `< 1 ms` rollback):
+One RWKV-7 2.9B W8A16 model on a dedicated GPU actor thread serves two isolated working recurrent states (**10.31 MiB** pure FP16 RWKV-7 state; **10.81 MiB** per Ring Buffer slot with logits + penalties; `L2-Plugin` also keeps one read-only `l2_ctrl_init_state_` on GPU for per-turn D2D reset):
 
 ```mermaid
 flowchart TB
     Mic["Browser WebRTC Audio Track<br/>48 kHz Opus · Live NS/AGC & AEC Toggles"] -->|"libopus decode + resample<br/>16 kHz / 20ms PCM"| VAD["Silero VAD + Near-Field RMS Gate<br/>+ PID Silence Freeze + 240ms Pre-roll"]
 
-    VAD -->|"360ms Sliding Window<br/>(1.8s Lookback)"| CtrlEnc["SenseVoiceSmall CPU INT8 (4-Prompt)<br/>+ 34MB CausalAudioProjector -> 3x2560"]
-    CtrlEnc -->|"GPU: forward_embeds_hidden_f16<br/>(8.8–9.1 ms)"| CtrlBrain["Isolated Control State l2_ctrl_state_ (10.81 MB)<br/>10MB State Tuning + 15KB ctrl_head"]
-    CtrlBrain -->|"3-Way Arbitration Logits<br/>(Incomplete / Ignore / Response)"| Orch["DuplexOrchestrator<br/>FSM + Backchannel / Noise Shield + Barge-In"]
+    VAD -->|"360ms Sliding Window<br/>(1.8s Lookback)"| CtrlEnc["SenseVoiceSmall CPU INT8 (4-Prompt)<br/>[emo_vec, event_vec] + 34MB Projector -> 3x2560"]
+    CtrlEnc -->|"GPU: forward_embeds_hidden_f16<br/>(1 pass, 3 embeds · 8.8–9.1 ms)"| CtrlBrain["Isolated Control State l2_ctrl_state_ (10.31 MiB)<br/>10MB State Tuning + 15KB ctrl_head"]
+    CtrlBrain -->|"3-Way Logits (Incomplete / Ignore / Response)<br/>+ Overlap Check (CTC + Lexicon Arbitrator)"| Orch["DuplexOrchestrator<br/>FSM + Backchannel / Noise Shield + Barge-In"]
 
     VAD -->|"Utterance / Overlap Buffer (16 kHz)"| UttEnc["SenseVoiceSmall 4-Prompt ONNX<br/>Shared Features enc_full [4+T, 512]"]
     UttEnc -->|"Default L2-Plugin"| CtcPath["25MB SenseVoiceCtcDecoder<br/>Text + Lang / Emotion / Noise Shield"]
@@ -43,10 +43,10 @@ flowchart TB
     CtcPath --> Orch
     AdpPath --> Orch
 
-    Orch -->|"Text prefill or<br/>forward_embeds_f16"| Chat["RWKV-7 2.9B Main State state_ (10.81 MB)<br/>Streaming Decode + StreamingTextChunker"]
-    Chat -->|"Per-clause capture (0.81 ms)"| Ring["StateRingManager<br/>64-Slot Pinned CPU RAM Ring Buffer"]
+    Orch -->|"Text prefill or<br/>forward_embeds_f16"| Chat["RWKV-7 2.9B Main State state_ (10.31 MiB)<br/>Streaming Decode + StreamingTextChunker"]
+    Chat -->|"Per-clause sync DMA capture (0.81 ms)"| Ring["StateRingManager<br/>64-Slot Pinned CPU RAM Ring (10.81 MiB/slot)"]
     Chat -->|"PrefetchSlot Clauses"| TTS["Live-Switchable TTS: Matcha (Default) / Kokoro / Edge-TTS<br/>24kHz PCM -> WebRtcAudioOutputSink (48kHz Opus)"]
-    TTS -.->|"bind_audio_pts(start, end)<br/>+ played_ms clock"| Ring
+    TTS -.->|"bind_audio_pts(start, end)<br/>+ client jitter-buffer playback_ack"| Ring
     Orch -.->|"Confirmed Barge-In -> FLUSH_AUDIO<br/>rollback_to_pts(played_ms) (~0.84 ms)"| Ring
     Ring -.->|"DMA Restore Snapshot into state_"| Chat
 ```
@@ -57,7 +57,7 @@ flowchart TB
 | :--- | :--- | :--- | :--- |
 | **Backbone Weights** | Unmodified official 2.9B (read-only frozen) | v2.1.1 online KL self-distilled merged LoRA model | Merged LoRA `r=32` + trailing vocab control rows |
 | **Chat Audio Input** | SenseVoice 4-header CTC + emotion/event shield | `52 MB` `NativeAudioAdapter` continuous embeddings | SenseVoice 4-header CTC (or `L2-Pure` research mode) |
-| **Turn Controller** | `44 MB` plugin (State Tuning + `ctrl_head`, **~9 ms** GPU) | Reuses the same `44 MB` `L2-Plugin` (**~9 ms** GPU) | LoRA + full 65536-vocab `lm_head` (**~14 ms** GPU) |
+| **Turn Controller** | `44 MB` plugin (1 pass, 3 embeds → `d_hidden_out` + `15 KB ctrl_head`, **~9 ms** GPU) | Reuses the same `44 MB` `L2-Plugin` (**~9 ms** GPU) | LoRA + vocab control rows (5 embeds + 1 control decode = 2 passes / 6 steps, **~14 ms** GPU) |
 | **Best For** | **Production default**: preserves exact official backbone behavior, cross-version drop-in | End-to-end Zero-ASR speech chat (`0.86%` AISHELL CER) | All-in-one HF weights without external backbone |
 
 > See full layered topology, FSM details & ablations in **[docs/ARCHITECTURE_EN.md](docs/ARCHITECTURE_EN.md)**; Native Audio-In v2.1.1 online self-distillation & benchmarks in **[docs/NATIVE_AUDIO_V2_PLAN.md](docs/NATIVE_AUDIO_V2_PLAN.md)**; earlier 360h handover in **[docs/NATIVE_AUDIO_HANDOVER.md](docs/NATIVE_AUDIO_HANDOVER.md)**.
@@ -78,7 +78,7 @@ Extract and run in 3 steps:
 # 1. Download the 44 MB L2-Plugin + SenseVoice frontend (optional mirror: --hf-endpoint https://hf-mirror.com)
 .\rwkv-duplex.exe --download-plugin
 
-# 2. Download default local offline TTS weights (Matcha ~95 MB; auto-falls back to Edge-TTS if omitted; also supports kokoro / all)
+# 2. Download default local offline TTS weights (Matcha + Vocos ~125 MB; auto-falls back to Edge-TTS if omitted; also supports kokoro ~168 MB / all)
 .\rwkv-duplex.exe --download-tts matcha
 
 # 3. Launch with any official RWKV-7 2.9B .rwkvq (defaults to Matcha; pass --tts matcha|kokoro|edge or switch live in the Web UI)
@@ -103,7 +103,7 @@ docker compose up --build
 ```
 
 > - **No-GPU Preview**: run `rwkv-duplex --mock` to explore the WebRTC UI, FSM, and live context inspector.
-> - **YAML Configuration / All 4 Modes / Build from Source / Python Dev**: drop weights into `models/` for zero-config auto-discovery, or copy `configs/local.example.yaml` to `configs/local.yaml` to customize paths, prompts, sampling, and voices. Full guide in **[docs/DEPLOYMENT_GUIDE_EN.md](docs/DEPLOYMENT_GUIDE_EN.md)**.
+> - **YAML Configuration / All 5 Modes / Build from Source / Python Dev**: drop weights into `models/` for zero-config auto-discovery, or copy `configs/local.example.yaml` to `configs/local.yaml` to customize paths, prompts, sampling, and voices. Full guide in **[docs/DEPLOYMENT_GUIDE_EN.md](docs/DEPLOYMENT_GUIDE_EN.md)**.
 
 ---
 
@@ -115,9 +115,9 @@ docker compose up --build
 | **Native Audio-In (Zero-ASR)** | `configs/phase2_native_audio.yaml` | C++20 | Native-Audio 2.9B W8A16 + `native_audio_adapter.npz` (52 MB) + `plugin_v1/` | **Direct audio embeddings**: zero ASR text input to chat LLM, bilingual audio QA, paired with 44 MB L2-Plugin |
 | **L2-Hybrid** | `configs/phase2_l2.yaml` | C++20 / Python | HF `rwkv7-g1n-2.9b-l2-w8a16.rwkvq` (3.06 GB) + `local_bundle/` | All-in-one HF merged weights with no external official backbone |
 | **L2-Pure** | `configs/phase2_l2.yaml` (`pure_l2`) | Python | Same as `L2-Hybrid` | ASR-free end-to-end audio research & alignment evaluation |
-| **Phase 1 Base** | `configs/default.yaml` | C++20 / Python | Any official RWKV-7 1.5B / 2.9B | Lightweight baseline without Phase 2 audio bundle |
+| **Phase 1 Base** | `configs/default.yaml` | C++20 / Python | Any official RWKV-7 1.5B / 2.9B | Lightweight baseline (Python supports local Zipformer; C++20 uses Browser ASR / text input) |
 
-> Step-by-step setup & launch instructions for all four modes live in **[docs/DEPLOYMENT_GUIDE_EN.md](docs/DEPLOYMENT_GUIDE_EN.md)**.
+> Step-by-step setup & launch instructions for all five modes live in **[docs/DEPLOYMENT_GUIDE_EN.md](docs/DEPLOYMENT_GUIDE_EN.md)**.
 
 ---
 
@@ -129,13 +129,14 @@ Measured on **RTX 5070 Ti Laptop GPU (12 GB, `sm_120`)** with zero local PyTorch
 
 | Metric | Measured Result | Notes |
 | :--- | :--- | :--- |
-| **Weight VRAM / Total VRAM** | **2,924 MiB / ~5.3 GB** | Includes GPU embeddings (320 MiB) and 10.81 MB/slot states |
+| **Weight VRAM / Total VRAM** | **2,924 MiB / ~5.0–5.3 GB** | Includes GPU embeddings (320 MiB) and `10.31 MiB` working states (`L2-Plugin` no longer allocates duplicate `raw_emb_f16`) |
 | **360 ms Time-Slice Latency** | **101.0 – 101.8 ms** | CPU INT8 SenseVoice ~92 ms + GPU 8.8–9.1 ms (3.5× real-time margin) |
-| **RWKV-7 2.9B Decode Speed** | **4.61 – 6.82 ms/tok** (~150–217 tok/s) | `RWKV_CUDA_GRAPH=1` + official `User:/Assistant:` clean RNN state format |
+| **RWKV-7 2.9B Decode Speed** | **4.61 – 6.82 ms/tok** (~150–217 tok/s) | `RWKV_CUDA_GRAPH=1` (text decode/prefill) + official `User:/Assistant:` clean RNN state format |
 | **Local Offline TTS (Matcha / Kokoro)** | **Matcha 41 – 113 ms** (`RTF 0.033`, 0 VRAM) | Pure Apache-2.0 `sherpa-onnx v2.0.4`; also supports Kokoro-v1.1-zh (103 voices) & live UI hot-swap |
 | **Cloud Edge-TTS TTFA (Warm WSS)** | **238 – 343 ms** | On-demand async warmup + smooth punctuation-first streaming, 0 retries |
-| **State Ring Buffer DMA** | **Capture 0.81–0.84 ms / Restore 0.84–1.05 ms** | 64 slots in Pinned CPU RAM, bit-exact (`max_abs_diff == 0.0`) |
-| **Long-Silence Recall (`L_PID`)** | **100% recall after 10.8 s & 21.6 s** | PID silence gate freezes recurrent state (`S_t = S_{t-1}`) across silence |
+| **State Ring Buffer DMA** | **Capture 0.81–0.84 ms / Restore 0.84–1.05 ms** | 64 slots in Pinned CPU RAM (`10.81 MiB`/slot); restored logits buffer diff `0.0` (≤ 1 FP16 ULP after subsequent prefill, identical argmax) |
+| **Long-Silence Freeze (`PIDSilenceGate`)** | **100% recall after 60 s** (3,000 frames skipped) | Runtime hard gate freezes recurrent state (`S_t = S_{t-1}`, `tests/test_native_rwkv_gpu.py`) |
+| **Idle-Decay Regularization (`L_PID`)** | **100% recall after 10.8 s & 21.6 s** | `L2-Hybrid` actively fed 30 / 60 silence-noise slices without freezing (`scripts/eval_l2_local_gt.py`) |
 
 ### 2. L2-Plugin Unseen Stereo Eval & Cross-Version Transfer (`unseen_test_clip.wav`)
 
@@ -145,6 +146,8 @@ Measured on **RTX 5070 Ti Laptop GPU (12 GB, `sm_120`)** with zero local PyTorch
 | **Python Bridge + official `g1n-2.9b` + 44 MB Plugin** | **77.1%** | **63.6%** | R 90.9% / F1 84.9% | R 89.9% / F1 86.4% | **8.83 ms** |
 | Ablation: without State Tuning (zero state) | 64.2% | 59.2% | — | — | 8.83 ms |
 | **Zero-Shot Transfer**: official `g1m-2.9b` + same plugin | **77.1%** | **63.6%** | R 90.9% / F1 84.9% | R 89.9% / F1 86.4% | **8.93 ms** |
+
+> Note: The historical `78.8%` vs `77.1%` gap on `unseen_test_clip.wav` stemmed from linear vs. polyphase resampling and a missing `c_txt` window tie-breaker in earlier `c1_parity_test.cpp` (window selection has since been aligned with `eval_l2_local_gt.py`).
 
 ---
 

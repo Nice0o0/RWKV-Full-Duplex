@@ -27,7 +27,7 @@
 | **官方 RWKV-7 权重**（`.rwkvq` 推荐，或 `.pth`） | `models/`（自动发现，优先 `.rwkvq`） | **`L2-Plugin` / `Phase 1` 必选** | 从 BlinkDL HuggingFace 下载 `.pth`，可用 `RWKV-Infer4CUDA` 的 `rwkv_quantize` 转为 W8A16 `.rwkvq` |
 | **RWKV World 词表** | `assets/rwkv_vocab_v20230424.txt` | **已内置** | 随仓库与 Release 便携包附带，无需手动配置 |
 | **Silero VAD ONNX**（2.2 MB） | `models/silero_vad.onnx` | 可选 | 运行 `rwkv-duplex --download-plugin` 时自动拉取；缺失时自动回退能量门限 RMS-VAD |
-| **本地离线 TTS 权重**（Matcha ~95 MB / Kokoro ~125 MB） | `models/matcha-icefall-zh-en/`、`models/kokoro-v1.1-zh/` | 推荐（可选） | 运行 `rwkv-duplex --download-tts matcha\|kokoro\|all` 一键拉取；默认优先使用 Matcha，本地文件缺失时自动优雅回退云端 Edge-TTS，亦可在 Web UI 顶栏实时切换 |
+| **本地离线 TTS 权重**（Matcha + Vocos ~125 MB / Kokoro ~168 MB） | `models/matcha-icefall-zh-en/`、`models/kokoro-v1.1-zh/` | 推荐（可选） | 运行 `rwkv-duplex --download-tts matcha\|kokoro\|all` 一键拉取；默认优先使用 Matcha，本地文件缺失时自动优雅回退云端 Edge-TTS，亦可在 Web UI 顶栏实时切换 |
 
 ---
 

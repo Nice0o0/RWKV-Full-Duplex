@@ -27,7 +27,7 @@ All pre-trained assets are hosted at 🤗 **[Nice0o0/RWKV7-G1n-2.9B-L2-FullDuple
 | **Official RWKV-7 Weights** (`.rwkvq` recommended, or `.pth`) | `models/` (auto-discovered, `.rwkvq` preferred) | **`L2-Plugin` / `Phase 1`** | Download official `.pth` from BlinkDL Hugging Face; quantize to W8A16 `.rwkvq` via `rwkv_quantize` in `RWKV-Infer4CUDA` |
 | **RWKV World Vocabulary** | `assets/rwkv_vocab_v20230424.txt` | **Bundled** | Included in repo and portable release archives |
 | **Silero VAD ONNX** (2.2 MB) | `models/silero_vad.onnx` | Optional | Fetched automatically by `rwkv-duplex --download-plugin`; falls back to RMS energy VAD if absent |
-| **Local Offline TTS Models** (Matcha ~95 MB / Kokoro ~125 MB) | `models/matcha-icefall-zh-en/`, `models/kokoro-v1.1-zh/` | Recommended (Optional) | Fetched by `rwkv-duplex --download-tts matcha\|kokoro\|all`; Matcha is the default backend with automatic graceful fallback to cloud Edge-TTS if not downloaded, and is live-switchable in the Web UI |
+| **Local Offline TTS Models** (Matcha + Vocos ~125 MB / Kokoro ~168 MB) | `models/matcha-icefall-zh-en/`, `models/kokoro-v1.1-zh/` | Recommended (Optional) | Fetched by `rwkv-duplex --download-tts matcha\|kokoro\|all`; Matcha is the default backend with automatic graceful fallback to cloud Edge-TTS if not downloaded, and is live-switchable in the Web UI |
 
 ---
 

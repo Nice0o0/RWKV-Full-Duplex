@@ -2,9 +2,9 @@
 
 [简体中文](ARCHITECTURE.md) | [English](ARCHITECTURE_EN.md)
 
-> **版本**：v0.2（Phase 1 工程闭环 + Phase 2 L2 原生训练 & L2-Hybrid 本地部署已完成）  
+> **版本**：v0.5（纯 C++20 零 Python 引擎 + 44 MB 热插拔 `L2-Plugin` + `Native Audio-In v2.1.1` + Python 开发版）  
 > **定位**：面向单张消费级 GPU（12–24GB VRAM）的 RWKV-7 实时全双工语音对话系统  
-> **演进路线**：渐进式双阶段（Phase 1 工程基座 → Phase 2 L2 360ms 时间片微调 & L2-Hybrid 零 PyTorch 本地部署）
+> **演进路线**：渐进式双阶段（Phase 1 工程基座 → Phase 2 L2 360ms 时间片微调、44 MB 热插拔 `L2-Plugin` 与零-ASR `Native Audio-In v2.1.1`）
 
 ---
 
@@ -12,26 +12,26 @@
 
 ### 1.1 目标指标
 
-本项目旨在充分释放 **RWKV-7 ("Goose")** 的纯 RNN 线性递归架构红利——`O(1)` 恒定显存与单步延迟、原生状态机跟踪能力、毫秒级零重算 State Rollback——在单张 16–24GB 消费级 GPU 上落地一套可交互、可观测、可演进的全双工语音系统，并通过 **浏览器 WebRTC** 直接体验。
+本项目旨在充分释放 **RWKV-7 ("Goose")** 的纯 RNN 线性递归架构红利——`O(1)` 恒定显存与单步延迟、原生状态机跟踪能力、毫秒级零重算 State Rollback——在单张 12–24GB 消费级 GPU 上落地一套可交互、可观测、可演进的全双工语音系统，并通过 **浏览器 WebRTC** 直接体验。
 
 | 指标维度 | Phase 1 目标（工程闭环） | Phase 2 目标（L2 原生全双工） |
 | :--- | :--- | :--- |
 | **端到端首声响应延迟 (TTFA)** | P50 ≤ 350ms / P95 ≤ 500ms | P50 ≤ 280ms / P95 ≤ 400ms |
-| **打断级联取消 + 状态回滚耗时** | ≤ 250ms（含 VAD 确认） | ≤ 200ms（原生 `<response>` 触发） |
-| **状态回滚对齐误差** | 与实际已播语音偏差 ≤ 200ms（约 1 字） | 与实际已播语音偏差 ≤ 200ms（约 1 字） |
-| **附和（Backchannel）误打断率** | ≤ 15%（规则 + 轻量语义仲裁） | ≤ 5%（端到端 `<ignore>` 原生判别） |
-| **长静音记忆保持（60s / 300s 静音）** | 100% 无衰减（硬门控 State Freeze） | ≥ 98%（硬门控 + 训练侧 PID 正则双保险） |
+| **打断级联取消 + 状态回滚耗时** | ≤ 250ms（含 VAD 确认） | ≤ 200ms（原生 `<incomplete>` + 抢话复核） |
+| **状态回滚对齐精度** | 分句边界对齐（零未播尾字泄漏） | 分句边界对齐（零未播尾字泄漏） |
+| **附和（Backchannel）误打断率** | ≤ 15%（规则 + 词表仲裁） | ≤ 5%（`L2-Plugin` + CTC 与附和词表联合仲裁） |
+| **长静音记忆保持（60s / 300s 静音）** | 100% 无衰减（硬门控 State Freeze） | ≥ 98%（硬门控 + 训练侧 `L_PID` 正则双保险） |
 | **长时通话显存稳定性（≥ 30 分钟）** | VRAM 增长斜率为 0（严格 `O(1)`） | VRAM 增长斜率为 0（严格 `O(1)`） |
 | **单卡显存占用上限** | 16GB 卡 ≤ 8GB / 24GB 卡 ≤ 16GB | 16GB 卡 ≤ 10GB / 24GB 卡 ≤ 18GB |
 
 ### 1.2 四项不可妥协的架构原则
 
-1. **单引擎双阶段同构（Single Runtime, Two Phases）**：Phase 1（流式 ASR 文本输入）与 Phase 2（连续声学编码器特征输入）共享同一套 WebRTC 传输层、全双工编排器、State Ring Buffer、静音门控和流式 TTS 管线，仅通过可插拔的 `PerceptionFrontend` 与 `TurnArbitrator` 完成平滑升级。
-2. **播放时间轴为唯一真相源（Playback Clock as Source of Truth）**：所有状态快照（State Snapshot）必须绑定到音频播放时间轴（PTS），而非 LLM token 生成时刻，从根本上解决“生成快于播放”导致的上下文污染。
+1. **单引擎双阶段同构（Single Runtime, Two Phases）**：Phase 1（文本/ASR 输入）与 Phase 2（连续声学编码器特征输入）共享同一套 WebRTC 传输层、全双工编排器、State Ring Buffer、静音门控和流式 TTS 管线，仅通过可插拔的声学前端与控场器完成升级。
+2. **播放时间轴为唯一真相源（Playback Clock as Source of Truth）**：所有状态快照（State Snapshot）必须绑定到音频播放时间轴（PTS）与客户端抖动缓冲遥测，而非 LLM token 生成时刻，从根本上解决“生成快于播放”导致的上下文污染。
 3. **严守 RWKV-7 状态安全不变式**：
    - 严禁在纯静音期向 RWKV-7 持续输入占位符触发空转衰减（PID）。
-   - 严禁在未 `.detach().clone()` 的情况下持有 RWKV-7 状态引用（防范 CUDA/Triton 内核 in-place 覆盖破坏快照）。
-4. **训练与推理时间片协议 100% 一致**：Phase 2 离线数据合成脚本与线上流式推理引擎必须调用同一份 `TimeSliceProtocol` 实现，杜绝任何模板或切分粒度偏差。
+   - 严禁在未拷贝至 Pinned CPU RAM 快照环的情况下持有 RWKV-7 状态引用（防范 CUDA 内核 in-place 覆盖破坏快照）。
+4. **训练与推理时间片协议 100% 一致**：Phase 2 离线数据预处理脚本与线上流式推理引擎严格共享同一份 `360 ms / 3 audio tokens` 时间片对齐协议。
 
 ---
 
@@ -43,116 +43,111 @@
 flowchart TB
     subgraph Client["浏览器客户端 (WebRTC + AEC)"]
         Mic["麦克风采集 (getUserMedia AEC/NS/AGC)"]
-        Spk["WebAudio 播放器 (实时上报 played_ms)"]
-        UI["调试与可观测面板 (FSM / 延迟 / Rollback)"]
+        Spk["远端音频播放 (<audio> + 100ms pc.getStats() 抖动缓冲上报)"]
+        UI["调试与可观测面板 (FSM / 延迟 / Rollback / 原始上下文)"]
     end
 
-    subgraph Transport["实时传输层 (FastAPI + aiortc)"]
-        WS["信令服务 (SDP / ICE)"]
-        InTrack["Inbound Audio Track (48kHz Opus → 16kHz PCM 20ms)"]
-        OutTrack["Outbound Audio Track (可中断队列 + PTS 计数)"]
-        DC["WebRTC DataChannel (控制事件 / 字幕 / 遥测)"]
+    subgraph Transport["实时传输层 (C++20 libdatachannel+libopus / Python FastAPI+aiortc)"]
+        WS["HTTP 信令服务 (SDP / ICE)"]
+        InTrack["Inbound Audio Track (48kHz Opus -> 16kHz PCM 20ms)"]
+        OutTrack["Outbound Audio Track (可中断队列 + 语音 PTS 计数)"]
+        DC["WebRTC DataChannel (控制事件 / 字幕 / 遥测 / playback_ack)"]
     end
 
-    subgraph Perception["可插拔听觉感知前端"]
-        VAD["Silero VAD + 能量门控 (CPU)"]
-        P1["Phase 1: 流式 ASR (Sherpa-ONNX Zipformer)"]
-        P2["Phase 2: 连续声学 Encoder + Causal MLP Projector"]
+    subgraph Perception["可插拔听觉感知前端 (CPU)"]
+        VAD["Silero VAD + 近场 RMS 门控"]
+        P1["Phase 1: 浏览器 ASR (C++20) 或 Sherpa Zipformer (Python)"]
+        P2["Phase 2: SenseVoiceSmall INT8 ONNX + CausalAudioProjector / NativeAudioAdapter / 四头 CTC"]
     end
 
-    subgraph Core["全双工核心编排引擎 (Duplex Orchestrator)"]
-        FSM["全双工状态机 (IDLE / LISTEN / SPEAK / ARBITRATE)"]
-        PIDGate["PID 静音状态冻结门控 (Skip-Step)"]
-        StateMgr["RWKV-7 State Manager + Pinned RAM Ring Buffer"]
-        Arb["话语权仲裁器 (Barge-in / Backchannel / Noise)"]
+    subgraph Core["全双工核心编排引擎 (独占 GPU Actor 线程)"]
+        FSM["全双工状态机 (IDLE / LISTENING / SPEAKING / ROLLING_BACK)"]
+        PIDGate["PID 静音状态冻结门控 (Skip-Step + 240ms Pre-roll)"]
+        StateMgr["StateRingManager (64 槽位 Pinned CPU RAM 快照环)"]
+        Arb["联合仲裁器 (L2 控制头 + SenseVoice CTC + 附和/抢话词表)"]
     end
 
-    subgraph Backbone["RWKV-7 文本领跑推理层"]
-        RWKV["RWKV-7 G1 (1.5B / 2.9B) 推理后端"]
-        MemHook["异步外挂记忆钩子 (可选长记忆补偿)"]
+    subgraph Backbone["RWKV-7 推理层 (RWKV-Infer4CUDA)"]
+        RWKV["RWKV-7 2.9B W8A16 (state_ + l2_ctrl_state_ + 只读 l2_ctrl_init_state_)"]
     end
 
-    subgraph SpeechOut["轻量流式语音合成层"]
-        Chunker["首句激进分句器 (Text Chunker)"]
-        TTS["流式 TTS (Kokoro-82M-zh / CosyVoice2-0.5B / RWKVTTS)"]
+    subgraph SpeechOut["可热切换流式语音合成层"]
+        Chunker["标点优先分句器 (StreamingTextChunker)"]
+        TTS["Matcha-zh-en (默认) / Kokoro-v1.1-zh / Edge-TTS"]
     end
 
     Mic -->|"Opus 20ms"| InTrack
     OutTrack -->|"Opus 20ms"| Spk
-    Spk -.->|"played_ms + 调试指令"| DC
-    DC -.->|"状态 / 字幕 / 回滚轨迹"| UI
+    Spk -.->|"playback_ack (buffer_ms) + 调试指令"| DC
+    DC -.->|"状态 / 字幕 / 回滚轨迹 / 上下文"| UI
 
     InTrack --> VAD
     VAD -->|"有效语音帧"| P1
     VAD -->|"有效语音帧"| P2
     VAD -->|"纯静音信号"| PIDGate
 
-    P1 -->|"Phase 1 增量文本"| Arb
-    P2 -->|"Phase 2 连续 Embedding"| RWKV
+    P1 -->|"Phase 1 文本"| Arb
+    P2 -->|"360ms 控场嵌入 & 整句 CTC / 原生音频嵌入"| RWKV
     Arb <--> FSM
     PIDGate --> StateMgr
     FSM <--> StateMgr
     StateMgr <--> RWKV
-    RWKV <--> MemHook
 
-    RWKV -->|"流式文本 Token + 控制 Token"| Chunker
+    RWKV -->|"流式文本 Token"| Chunker
     Chunker -->|"短句 + snapshot_id"| TTS
-    TTS -->|"24kHz PCM + 词级 PTS"| OutTrack
+    TTS -->|"24kHz PCM -> 48kHz Opus + PTS"| OutTrack
     TTS -.->|"绑定播放时间戳"| StateMgr
 ```
 
 ### 2.2 全双工状态机（Turn-Taking FSM）
 
-系统内部维护五个核心状态，Phase 1 由外部状态机 + 轻量仲裁驱动，Phase 2 由 RWKV-7 原生预测的 `<|incomplete|>` / `<|ignore|>` / `<|response|>` 直接驱动状态转移：
+> 注：枚举中的 `ARBITRATING` 状态目前仅用于 Python Phase 1 本地 ASR 路径；在 C++20 全模式及 Python Phase 2（`L2-Plugin` / `Native Audio-In` / `L2-Hybrid`）中，重叠语音复核在 `SPEAKING` 态内联执行，确认实质抢话后再切入 `ROLLING_BACK`。
 
 ```mermaid
 stateDiagram-v2
     [*] --> IDLE
-    IDLE --> LISTENING: VAD 触发语音活动 (解除 State Freeze)
+    IDLE --> LISTENING: VAD 触发近场语音活动 (解除 State Freeze)
     IDLE --> IDLE: 静音期 (PID 门控激活, S_t = S_t_minus_1)
 
-    LISTENING --> IDLE: 超时无有效语音 / 判定 Noise (ignore)
-    LISTENING --> LISTENING: 用户未说完 (incomplete)
-    LISTENING --> SPEAKING: 话轮结束或触发回复 (response)
+    LISTENING --> IDLE: 超时无有效语音 / 非人声护盾拦截 (Cough/BGM 等)
+    LISTENING --> LISTENING: 用户未说完 (incomplete / 近场持续发声)
+    LISTENING --> SPEAKING: 话轮结束确认 (response + 静音>=220ms 或 VAD 硬静音兜底)
 
-    SPEAKING --> ARBITRATING: 播放期间检测到用户开口 (AEC 后仍有声)
-    SPEAKING --> IDLE: 播放完毕且队列清空 (eot)
+    SPEAKING --> SPEAKING: 播放期间重叠复核 (L2 incomplete -> CTC + 附和词表 -> 附和/噪声忽略续播)
+    SPEAKING --> ROLLING_BACK: 确认实质抢话 (CTC + 关键词/持续重叠/短指令爆发)
+    SPEAKING --> IDLE: 播放完毕且队列清空
 
-    ARBITRATING --> SPEAKING: 判定为附和 Backchannel / 噪声 (ignore, 丢弃扰动续播)
-    ARBITRATING --> ROLLING_BACK: 判定为真抢话 Barge-in (response 或持续抢话)
-
-    ROLLING_BACK --> LISTENING: 掐断播放 + 原子回滚至 played_ms 快照 + 注入打断语音
+    ROLLING_BACK --> LISTENING: 掐断播放 + 原子回滚至 played_ms 快照 + 续接打断语音
     ROLLING_BACK --> SPEAKING: 短打断指令已完整, 立即切入新回复
 ```
 
 ### 2.3 Barge-in 毫秒级级联取消与 State Rollback 时序
 
-当模型正在播报第 6 个字（但 LLM 已超前生成到第 20 个字）时用户突然插话打断，系统必须在 **200–250ms** 内完成以下闭环：
+当模型已超前生成多句、浏览器尚在播放前句时，用户插话打断的真实执行闭环如下：
 
 ```mermaid
 sequenceDiagram
     participant User as 用户 (Browser AEC)
-    participant VAD as VAD / 感知前端
-    participant Orch as Duplex Orchestrator
-    participant RWKV as RWKV-7 + State RingBuffer
-    participant TTS as 流式 TTS + Outbound Queue
+    participant VAD as VAD / SenseVoice 前端
+    participant Orch as DuplexOrchestrator
+    participant RWKV as RWKV-7 + StateRingManager
+    participant TTS as 流式 TTS + Outbound 队列
 
-    Note over RWKV,TTS: LLM 已生成 20 字, 浏览器实际刚播到第 6 字 (PTS=1420ms)
-    User->>VAD: T+0ms 用户开始抢话 ("等一下，换个方案")
-    VAD->>Orch: T+60ms 检测到有效人声活动 (进入 ARBITRATING)
-    Orch->>RWKV: T+120ms 影子分支校验 / 预测控制 Token
-    RWKV-->>Orch: T+150ms 确认为 Barge-in (非 Backchannel/Noise)
+    Note over RWKV,TTS: LLM 已超前生成多句，浏览器实际播至 effective_played_ms
+    User->>VAD: 用户开始抢话 ("等一下，换个方案")
+    VAD->>Orch: 高门限重叠 VAD 触发 + 拼接 240ms Pre-roll
+    Orch->>RWKV: 360ms L2 控制切片预测 Incomplete（或短指令停顿 >=200ms 直通）
+    Orch->>VAD: SenseVoice CTC + 非人声护盾 + Phase1Arbitrator 词表/时长确认
 
-    par 级联取消 (T+150ms ~ T+180ms)
-        Orch->>TTS: 立即取消在途 TTS 合成 & 清空 WebRTC 播放缓冲
-        Orch->>RWKV: 取消旧的 LLM 生成协程 (cancel task)
-        Orch->>User: DataChannel 发送 flush_audio 指令 (清空前端播放缓存)
+    par 级联取消
+        Orch->>TTS: 立即取消在途 TTS 预取线程 & 清空 WebRTC Opus 发送队列
+        Orch->>RWKV: 取消旧的 LLM 生成线程
+        Orch->>User: DataChannel 发送 flush_audio 指令（前端静音 <audio> 120ms 抑尾音）
     end
 
-    Orch->>RWKV: T+180ms 查询 actual_played_ms (1420ms) 对应快照 S_6
-    RWKV->>RWKV: T+182ms 原子恢复 current_state = S_6 (< 1ms DMA)
-    RWKV->>RWKV: T+185ms 注入 interrupted 截断标记与用户已缓存的 180ms 语音输入
-    Note over User,TTS: T+200ms 完成无污染切换, 进入新回复或持续倾听
+    Orch->>RWKV: 查询最大完整已播快照 (end_pts_ms <= effective_played_ms，否则回退 turn_start)
+    RWKV->>RWKV: 独立 Copy Stream 同步 DMA 恢复 state_ (~0.84 ms)
+    Orch->>RWKV: 直接衔接干净 `\n\nUser: ...` 对话格式（不注入 `<|interrupted|>` 特殊符）
 ```
 
 ---
@@ -163,73 +158,65 @@ sequenceDiagram
 
 RWKV-7 采用广义 Delta 规则更新固定大小的矩阵状态：
 
-$$S_t = S_{t-1}(\operatorname{diag}(w_t) + a_t^\top b_t) + v_t^\top k_t$$
+$$S_t = S_{t-1}\left(\operatorname{diag}(1 + w_{\Delta,t}) - \hat{k}_t(\hat{k}_t \odot a_t)^\top\right) + \tilde{k}_t v_t^\top$$
 
-在推理时，每一层需要维护三个状态张量：
-- `att_x_prev`：Time-Mixing 的 token-shift 向量，形状 `[C]`
-- `wkv_state`：广义 Delta 规则矩阵状态，形状 `[H, N, N]`（固定 `N = head_size = 64`）
-- `ffn_x_prev`：Channel-Mixing 的 token-shift 向量，形状 `[C]`
+在 `RWKV-Infer4CUDA` 中，每一层维护三个状态张量（显存物理布局为 `[B, H, K, V]`，与 BlinkDL/FLA `.pth` 落盘布局 `[H, V, K]` 互为转置）：
+- `shift0`（`att_x_prev`）：Time-Mixing 的 token-shift 向量，形状 `[C]`（FP16）
+- `wkv_state`：广义 Delta 规则矩阵状态，形状 `[H, 64, 64]`（默认 FP16，`use_wkv32: true` 时为 FP32）
+- `shift1`（`ffn_x_prev`）：Channel-Mixing 的 token-shift 向量，形状 `[C]`（FP16）
 
-下表给出 **RWKV-7 G1 1.5B** 与 **2.9B** 的精确状态体积（为保证长流数值稳定，建议 `wkv_state` 保持 `FP32`，`x_prev` 保持 `BF16`）：
+下表给出 **RWKV-7 G1 1.5B** 与 **2.9B** 的精确状态与快照槽体积（`NativeRingPool` 每个快照槽除纯状态外，还打包 `logits` `0.25 MiB` 与采样器惩罚表 `penalties` `0.25 MiB`）：
 
-| 模型规格 | `n_layer (L)` | `n_embd (C)` | `n_head (H)` | 单快照 `wkv_state` (FP32) | 单快照 `x_prev` (BF16) | **单快照总大小** | 60 槽位 Ring Buffer 占用 |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **RWKV-7 1.5B** | 24 | 2048 | 32 | `24×32×64×64×4B` = 12.00 MB | `24×2×2048×2B` = 0.19 MB | **12.19 MB** | **~731 MB** |
-| **RWKV-7 2.9B** | 32 | 2560 | 40 | `32×40×64×64×4B` = 20.97 MB | `32×2×2560×2B` = 0.32 MB | **21.29 MB** | **~1.28 GB** |
+| 模型规格 | `L / C / H` | 纯 `wkv_state` (FP16 / FP32) | `shift` (FP16) | **纯隐状态体积** | **单快照槽总计（含 logits + 惩罚表）** | 64 槽位 Pinned Host RAM |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **RWKV-7 1.5B** | 24 / 2048 / 32 | 6.00 MiB / 12.00 MiB | 0.19 MiB | **6.19 MiB / 12.19 MiB** | **6.69 MiB / 12.69 MiB** | ~428–812 MiB（**0 VRAM**） |
+| **RWKV-7 2.9B** | 32 / 2560 / 40 | 10.00 MiB / 20.00 MiB | 0.31 MiB | **10.31 MiB / 20.31 MiB** | **10.81 MiB / 20.81 MiB** | ~692 MiB–1.33 GiB（**0 VRAM**） |
 
 **工程优化设计：Pinned CPU RAM 环形状态池（Zero-VRAM Ring Buffer）**
-- 单卡 16GB 显存宝贵，若把 60 个快照全放显存会吃掉近 1GB VRAM。
-- 改为在主机内存中预分配固定槽位（如 `capacity = 64`，覆盖最近约 12–15 秒的播放窗口）的 **页锁定内存（`pin_memory=True`）**，仅在 GPU 保留 **3 份活跃状态槽**（`active_state`、`shadow_arbitrate_state`、`staging_copy_buf`）。
-- 每次存档快照时，先在 GPU 内将 `active_state` 拷贝至 `staging_copy_buf`（防止主计算流 in-place 覆盖），再通过独立 CUDA Copy Stream 以 `non_blocking=True` 异步 DMA 至 CPU Pinned Ring Buffer。
-- 带宽实测估算：PCIe 4.0 x16 有效双向带宽 > 20 GB/s，传输 12.2 MB（1.5B）或 21.3 MB（2.9B）仅耗时 **0.6ms – 1.1ms**，对实时推理完全无感，且 **Ring Buffer 显存开销接近于 0**。
+- 在主机页锁定内存（`cudaHostAlloc`）预分配固定 `64` 槽位，GPU 上仅保留活跃工作状态（C++20 `L2-Plugin` 为 `state_`、`l2_ctrl_state_` 及只读 `l2_ctrl_init_state_` 共 3 份状态，无额外的 `shadow_arbitrate_state` 与 `staging_copy_buf`）。
+- 每次存档/恢复快照在独占 GPU Actor 线程上通过独立 CUDA Copy Stream 执行**同步 DMA（`cudaStreamSynchronize`）**；PCIe 4.0 x16 下传输 `10.81 MiB`（2.9B FP16 WKV 槽）实测 Capture **0.81–0.84 ms**、Restore **0.84–1.05 ms**，**Ring Buffer 显存开销严格为 0**。
 
 ### 3.2 难点一：静音期“占位符空转衰减（PID）”防护
 
 若在用户沉默期间持续向 RWKV-7 喂入 `[silence]` / `<|listen|>` 占位符，衰减项 $\operatorname{diag}(w_t)$ 会随时间步指数级冲刷历史记忆 $S_t$。本项目采用 **工程硬门控 + 训练恒等正则** 双层防线：
 
 1. **工程侧：静音门控状态冻结（Phase 1 & Phase 2 常驻）**
-   - 前端结合 RMS 能量阈值与 Silero VAD 概率（连续 `N_sil` 帧无语音，如 300ms）进入 `SILENCE_FROZEN` 子态。
+   - 前端结合近场 RMS 能量阈值与 Silero VAD 概率（连续 `300 ms` 无语音）进入 `SILENCE_FROZEN` 子态。
    - 冻结期间**完全不调用 `rwkv.forward()`**，严格维持 $S_t = S_{t-1}$；仅由外部时钟累加 `silence_duration_ms`。
-   - 只有当 VAD 再次激活（含前置 160ms pre-roll 环形音频缓存，防止切掉首音节）或外部定时器触发主动交互（如超过 15s 主动关怀提示）时，才解除冻结恢复前向步进。
+   - 维护可配置的环形 Pre-roll 音频缓存（`pid_gate.pre_roll_ms`，默认 **`240 ms`**），在 `IDLE` 与 `SPEAKING` 状态持续滚动，确保起音辅音不被切掉。
 2. **训练侧：静音帧恒等映射正则（Phase 2 引入）**
-   - 现实环境中常存在空调声、键盘声等低幅噪声导致 VAD 偶发穿透，此时模型会收到无语义的音频时间片并预测 `<|ignore|>`。
-   - 在 Phase 2 微调时，对标注为 `<|ignore|>` / 背景底噪的音频切片步长 $t \in \mathcal{T}_{\text{idle}}$，直接从 RWKV-7 Time-Mixing 模块导出衰减门 $w_t \in (0,1)^C$ 与写入键 $k_t \in \mathbb{R}^C$，施加辅助 PID 防护损失：
+   - 现实环境中空调声、键盘声等低幅噪声偶发穿透 VAD 时，模型会收到无语义音频切片并预测 `<|ignore|>`。
+   - 在 Phase 2 训练时，对标注为 `<|ignore|>` / 背景底噪的切片步长 $t \in \mathcal{T}_{\text{idle}}$，对衰减门 $w_t$ 与写入键 $k_t$ 施加辅助 PID 防护损失：
 
 $$\mathcal{L}_{\text{PID}} = \frac{1}{|\mathcal{T}_{\text{idle}}|} \sum_{t \in \mathcal{T}_{\text{idle}}} \left( \lambda_w \|1 - w_t\|_2^2 + \lambda_k \|k_t\|_2^2 \right)$$
 
-   - 物理含义：迫使模型在识别到无信息音频帧时自动把递归更新收敛为恒等变换 $S_t \approx S_{t-1}$，彻底免疫残余噪声导致的记忆漂移。
+   - 物理含义：迫使模型在识别到无信息音频帧时自动收敛为恒等变换 $S_t \approx S_{t-1}$，缓解残余噪声导致的记忆漂移。
 
 ### 3.3 难点二：播放进度与 State Rollback 的精准对齐
 
 TTS 合成速度通常是播放速度的 5–10 倍，单靠 LLM 生成进度记录快照必然导致“用户没听到的字留在记忆里”。解法如下：
 
 1. **三级对齐时间戳机制**：
-   - **Token → Text Segment**：LLM 输出文本在分句/词边界（每约 2–4 个汉字或每 200ms 估算音频时长）触发一次快照，生成 `snapshot_id`，记录截至该点的 `committed_text`。
-   - **Text Segment → Audio PTS**：流式 TTS 每产出对应分段的 PCM 帧，由 `OutboundAudioTrack` 分配连续单调的音频流播放时间戳 `[start_pts_ms, end_pts_ms]`，回填到该 `snapshot_id` 的元数据中。
-   - **Client Playback Ack**：浏览器端 `WebAudio` 播放节点每 100ms 通过 DataChannel 上报实际渲染游标 `client_played_ms`（自动抵消 WebRTC Jitter Buffer 带来的 40–100ms 网络缓冲偏移）；服务端用 `effective_played_ms = min(sent_pts_ms - estimated_buffer_ms, client_played_ms)` 计算真实听达位置。
-2. **三种并发打断场景的精确状态策略**：
-   - **Barge-in（真抢话）**：定位满足 `end_pts_ms <= effective_played_ms` 的最大 `snapshot_id`（若打断发生在首词播出前则回滚至 `turn_start_snapshot`），原子恢复 `active_state`，追加 `<|interrupted|>` 告知模型“刚才的话说到这里被用户打断”，随后写入用户打断语音。
-   - **Backchannel（附和：“嗯、对、明白”）**：仲裁期间通过独立 `shadow_arbitrate_state`（从当前快照克隆）评估，一旦确认为附和，**直接丢弃影子状态**，不中断正在播放的语音，也不扰动 `active_state` 的生成连贯性。
-   - **False Alarm（瞬间杂音/残余回声）**：VAD 触发但持续不足阈值或识别为空/噪声，直接丢弃输入缓冲，零状态回滚开销。
+   - **分句边界快照**：`StreamingTextChunker` 按标点切出完整子句（首句软标点 ≥ 6 字、后续 ≥ 12 字或硬标点、安全上限 64 字），每切出 1 个 TTS 子句触发 1 次 `StateRingManager::capture`，记录 `snapshot_id` 与 `committed_text`。
+   - **子句 → 音频 PTS**：`WebRtcAudioOutputSink` / `DuplexAudioOutputTrack` 按纯语音帧累进单调时间区间 `[start_pts_ms, end_pts_ms]`，回填到对应 `snapshot_id`。
+   - **客户端抖动缓冲上报（`playback_ack`）**：浏览器每 100 ms 调用 W3C `pc.getStats()` 读取 `inbound-rtp` 音频轨的 `jitterBufferDelay / jitterBufferEmittedCount`，通过 DataChannel 上报 `{ type: "playback_ack", buffer_ms }`（服务端同时兼容显式 `played_ms` 供单测与自定义客户端使用）；服务端据此计算 `effective_played_ms = max(0, sent_pts_ms - client_buffer_ms)`（无遥测时回退静态 `playback_jitter_compensation_ms: 60`）。
+2. **三种并发打断场景的状态策略**：
+   - **Barge-in（真抢话）**：严格定位满足 `end_pts_ms <= effective_played_ms` 的最大完整已播 `snapshot_id`（若第 1 句尚未播完则回滚至 `is_turn_start` 快照，杜绝未播尾字残留），DMA 恢复 `state_` 后直接拼接干净的 `\n\nUser: ...` 对话前缀（不注入 `<|interrupted|>` 特殊标记）。
+   - **Backchannel（附和：“嗯、对、明白”）**：由独立控制态 `l2_ctrl_state_` + SenseVoice CTC + `Phase1Arbitrator` 识别并忽略，不中断正在播放的语音，也完全不扰动主对话态 `state_`。
+   - **False Alarm（咳嗽/BGM/瞬间杂音）**：由 SenseVoice 四头非人声护盾拦截并丢弃，零状态回滚开销。
 
-### 3.4 难点三：超长对话精确回忆补偿（轻量外挂钩子）
+### 3.4 难点三：超长对话精确回忆补偿（规划预留）
 
-针对 RWKV-7 固定状态容量在 20–30 分钟以上长对话中对早期数字、专有名词精确召回偏弱的问题：
-- 架构预留异步 `EpisodicMemoryHook`（运行在后台独立协程/CPU，不阻塞实时对话线程）：
-  - 在每轮对话结束后，异步抽取关键实体/数字/偏好写入本地轻量键值/BM25 索引。
-  - 当检测到用户询问“刚才那个手机号/前面提到的预算”等回溯意图时，在下一轮输入前缀无感注入一行极简事实提示。
-- 同时在 `RWKVBackend` 层保持模型结构抽象，后续可直接无缝迁移至具备混合注意力/ROSA 无损记忆能力的 **RWKV-8** 底座。
+针对 RWKV-7 固定状态容量在 20–30 分钟以上长对话中对早期数字、专有名词精确召回偏弱的问题，可在 `RwkvEngine` / `RWKVBackend` 抽象层预留外挂异步记忆钩子（`EpisodicMemoryHook`，**当前代码库尚未实现**）或未来平滑切换至 **RWKV-8** 混合记忆底座。
 
 ### 3.5 难点四：训练与推理时间片严格对齐（Time-Slice Alignment）
 
-为彻底消灭帧率小数漂移，本项目强制规定所有时间片长度必须是 **WebRTC 帧长（20ms）** 与 **声学编码器下采样后帧长** 的公倍数：
+为彻底消灭帧率小数漂移，本项目规定时间片长度必须是 **WebRTC 帧长（20ms）** 与 **声学编码器下采样后帧长** 的公倍数：
 
-| 声学前端方案 | 原始输出帧率 | Projector 因果下采样 | 下采样后帧率 | **锁定时间片窗口** | 每时间片 WebRTC 帧数 | 每时间片音频 Token 数 |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **SenseVoiceSmall（推荐）** | 16.67 Hz (60ms/帧) | `stride=2` | **8.33 Hz (120ms/tok)** | **360 ms** | 18 帧 | 严格 **3 tokens** |
-| **Whisper-small（备选）** | 50.00 Hz (20ms/帧) | `stride=5` | **10.00 Hz (100ms/tok)** | **400 ms** | 20 帧 | 严格 **4 tokens** |
-
-> Phase 1 虽然输入的是 ASR 文本，但其编排循环依然以相同的 **360ms / 400ms 时间片心跳（Tick）** 驱动事件聚合与状态采样，保证向 Phase 2 迁移时整套调度时序零改动。
+| 声学前端方案 | 原始输出帧率 | Projector 因果下采样 | 下采样后帧率 | **锁定时间片窗口** | 每时间片 WebRTC 帧数 | 每时间片音频 Token 数 | 实现状态 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **SenseVoiceSmall（主力）** | 16.67 Hz (60ms/帧) | `stride=2` | **8.33 Hz (120ms/tok)** | **360 ms** | 18 帧 | 严格 **3 tokens** | 已实现 |
+| **Whisper-small（协议预留）** | 50.00 Hz (20ms/帧) | `stride=5` | **10.00 Hz (100ms/tok)** | **400 ms** | 20 帧 | 严格 **4 tokens** | 仅协议常量 |
 
 ---
 
@@ -321,23 +308,24 @@ Phase 1 的核心价值是 **在不消耗训练算力的前提下，先验证 RW
 
 ## 5. 关键模块选型对比与资源预算
 
-### 5.1 核心组件横向选型与默认推荐
+### 5.1 核心组件实现现状（已落地 vs. 远期规划）
 
-| 模块 | 候选方案 | 显存占用 | 延迟表现 | 核心优缺点 | **本项目选型策略** |
-| :--- | :--- | :---: | :---: | :--- | :--- |
-| **RWKV-7 推理引擎** | `RWKV-LM` 官方 CUDA / `rwkv-fla` (Triton) | 模型本体 | 单步 3–6ms (1.5B) | `RWKV-LM` 原生 CUDA 单步极快；`rwkv-fla` 同时支持高速 chunk 训练与递归推理 | 抽象统一 `RWKVBackend`：**Phase 1/2 推理优先原生 CUDA 或 `rwkv-fla` fused recurrent，训练统一 `rwkv-fla`** |
-| **Phase 1 流式 ASR** | `sherpa-onnx` Zipformer vs `FunASR` Paraformer | **0 GB (CPU)** vs ~1.2 GB | **< 80ms** vs ~120ms | `sherpa-onnx` 纯 CPU、零显存、Windows/Linux 跨平台极稳 | **默认 `sherpa-onnx` 流式双语 Zipformer** |
-| **Phase 2 连续音频编码器** | `SenseVoiceSmall` vs `Whisper-small` | ~0.6 GB vs ~0.4 GB | ~15ms/chunk vs ~20ms/chunk | `SenseVoiceSmall` 中文+情感+声学事件更强且 16.67Hz 更紧凑 | **默认 `SenseVoiceSmall`（保留 `Whisper-small` 适配器）** |
-| **流式 TTS** | `Kokoro-82M-v1.1-zh` | **~0.8 GB** | **TTFA 30–100ms** | 极低显存与延迟，支持中英混读，音色较少 | **16GB GPU 与极速默认档** |
-| **流式 TTS** | `CosyVoice2-0.5B` | ~4.5–6.0 GB | TTFA 150–250ms | 中文自然度与情感韵律顶级、支持零样本克隆 | **24GB GPU 高品质档** |
-| **流式 TTS** | `RWKVTTS` (`yynil/RWKVTTS`) | ~1.5–2.5 GB | TTFA ~150–250ms | 纯 RWKV 生态同构、长流稳定 | **生态探索可插拔档** |
-| **WebRTC 服务端** | `FastAPI + aiortc` vs `LiveKit` | CPU 极低 | 局域网 < 20ms | `aiortc` 纯 Python 零外部依赖、极易调试；LiveKit 适合多用户生产集群 | **首期默认 `FastAPI + aiortc`**，预留 MediaTransport 抽象 |
+| 模块 | 生产默认（C++20） | Python 开发版 | 显存占用 | 延迟表现 | 说明 |
+| :--- | :--- | :--- | :---: | :---: | :--- |
+| **RWKV-7 推理引擎** | 静态链接 `RWKV-Infer4CUDA` W8A16 | C ABI `rwkv_duplex_bridge` | ~2.92 GiB（权重）+ 320 MiB（GPU Emb） | 4.6–6.8 ms/tok | `RWKV_CUDA_GRAPH=1` 覆盖文本 decode/prefill（`forward_embeds` 走 eager CUDA） |
+| **VAD** | `Silero VAD v5` ONNX（CPU） | 同左（`RMSVad` 兜底） | 0 GB | < 1 ms/帧 | 跨平台零显存 |
+| **Phase 1 ASR** | 浏览器 Web Speech API / 文本输入 | `sherpa-onnx` 流式双语 Zipformer 或浏览器 ASR | 0 GB (CPU) | < 80 ms | C++20 生产模式推荐使用 Phase 2 本地 SenseVoice |
+| **Phase 2 编码器 + ASR** | `SenseVoiceSmall` INT8 ONNX + 25 MB CTC + `NativeAudioAdapter`（52 MB Eigen3） | 同左（不含 `NativeAudioAdapter`） | 0 GB (CPU) | ~92 ms/360ms 切片，70–145 ms CTC | 360 ms 控场与整句 CTC 各自独立编码；`Native Audio-In` 整句编码与 CTC 共享特征（`Whisper-small` 仅保留协议常量） |
+| **流式 TTS** | `Matcha-zh-en`（默认）/ `Kokoro-v1.1-zh`（`sherpa-onnx` CPU）/ `Edge-TTS`（OpenSSL WSS） | `Kokoro` / `Edge-TTS` / `ToneTestTTS` | 0 GB | 41–113 ms（Matcha）/ 238–343 ms（Edge） | 支持通话中热切换（`CosyVoice2-0.5B` 与 `RWKVTTS` 属于未实现的远期备选） |
+| **WebRTC 服务端** | `libdatachannel` + `libopus` + `cpp-httplib` | `FastAPI` + `aiortc` | CPU | 局域网 < 20 ms | 零外部媒体服务器依赖 |
 
-### 5.2 单卡 16GB vs 24GB 精确显存预算表（推理态）
+> 注：下表 5.2 为早期 PyTorch BF16 设计估算；实际基于 `RWKV-Infer4CUDA` W8A16 + CPU ONNX 前端与 CPU 离线 TTS 的 2.9B 实测整卡占用仅约 **5.0–5.3 GB**（见第 10 节与 README 实测表）。
 
-> 所有方案均启用 **Pinned CPU RAM Ring Buffer**（64 槽位快照存主机内存，显存仅留 3 份活跃工作区）。
+### 5.2 早期 BF16/PyTorch 显存估算参考
 
-| 组件 | 档位 A：16GB 甜点版（1.5B + Kokoro） | 档位 B：24GB 高质量版（2.9B + CosyVoice2） |
+> 以下为 Phase 1 设计初期的 PyTorch BF16 估算表（保留作对比参考；当前默认 C++20 W8A16 零 PyTorch 引擎显存占用已大幅降低）。
+
+| 组件 | 档位 A：16GB 甜点版（1.5B + Kokoro） | 档位 B：24GB 规划档（2.9B + CosyVoice2，未实现） |
 | :--- | :---: | :---: |
 | **RWKV-7 主干权重 (BF16)** | 3.05 GB (`1.5B`) | 5.90 GB (`2.9B`) |
 | **RWKV-7 活跃状态区 (3 槽位 FP32)** | 0.04 GB | 0.07 GB |
@@ -354,28 +342,28 @@ Phase 1 的核心价值是 **在不消耗训练算力的前提下，先验证 RW
 | 环节 | Phase 1 预算 | Phase 2 预算 | 说明 |
 | :--- | :---: | :---: | :--- |
 | 浏览器采集 + Opus 编码 + 上行传输 | 30 ms | 30 ms | 20ms 打包 + 局域网 10ms |
-| VAD / 感知前端处理 | 75 ms | 25 ms | Phase 1 为 Zipformer 解码；Phase 2 为 Encoder+MLP 单次前向 |
-| RWKV-7 判定 + 生成首句前 6 个 Token | 65 ms | 55 ms | 1.5B 单步 ~5ms + 控制 Token 步进 |
-| 流式 TTS 首块音频合成 | 80 ms | 80 ms | Kokoro-82M GPU 实测区间（CosyVoice2 约 160–220ms） |
-| Opus 打包 + 下行传输 + 浏览器 Jitter Buffer | 60 ms | 60 ms | 低延迟 WebRTC Audio Track 配置 |
-| **合计端到端 TTFA** | **~310 ms** | **~250 ms** | 处于人类自然对话响应区间（200–350ms） |
+| VAD / 感知前端处理 | 75 ms | 70–145 ms | Phase 1 为 Zipformer；Phase 2 为 SenseVoice 整句 CTC 或 Adapter |
+| RWKV-7 生成首句前 6 个 Token | 65 ms | 35–45 ms | 2.9B W8A16 CUDA Graph 单步 ~5–6 ms |
+| 流式 TTS 首块音频合成 | 41–113 ms | 41–113 ms | 本地 Matcha-zh-en CPU 实测区间（云端热连接 Edge-TTS 约 238–343 ms） |
+| Opus 打包 + 下行传输 + 浏览器 Jitter Buffer | 60 ms | 60 ms | WebRTC Audio Track 实测由 `pc.getStats()` 动态校准 |
+| **合计端到端 TTFA** | **~270–340 ms** | **~250–350 ms** | 处于人类自然对话响应区间 |
 
 #### B. 说话中途打断响应（Barge-in → 停播 + 状态回滚完成）
 | 环节 | 延迟预算 | 说明 |
 | :--- | :---: | :--- |
 | WebRTC 上行音频到达 | 30 ms | 20ms 帧 |
-| VAD 激活 + 持续防抖窗口 / 仲裁决策 | 140–160 ms | 避免瞬间敲击声误打断，兼顾附和识别 |
+| VAD 激活 + 重叠确认（L2 切片 / 短爆发 + CTC 仲裁） | 140–220 ms | 过滤附和与非人声误打断 |
 | 级联取消（停 TTS + 清 Outbound + 下发前端 `flush_audio`） | 15 ms | 异步事件广播 |
-| RWKV-7 State Ring Buffer DMA 原子回滚 | < 2 ms | Pinned CPU RAM → GPU 拷贝 |
-| **合计打断切换耗时** | **~190–210 ms** | 听感接近真人即时收声 |
+| RWKV-7 State Ring Buffer DMA 原子回滚 | < 1.1 ms | Pinned CPU RAM → GPU 同步 DMA |
+| **合计打断切换耗时** | **~190–265 ms** | 听感接近真人即时收声 |
 
 ---
 
 ## 6. WebRTC 浏览器交互与可观测调试台
 
-浏览器 Demo 不仅用于体验对话，更是全双工时序调试的核心仪器：
+浏览器控制台不仅用于体验对话，更是全双工时序调试的核心仪器：
 
-1. **浏览器侧音频约束（原生免费 AEC）**：
+1. **浏览器侧音频约束与实时抖动缓冲校准**：
    ```javascript
    const stream = await navigator.mediaDevices.getUserMedia({
      audio: {
@@ -387,13 +375,15 @@ Phase 1 的核心价值是 **在不消耗训练算力的前提下，先验证 RW
      }
    });
    ```
-   - 页面提供 **外放 AEC 自检指示** 与 **当前回放进度上报（每 100ms 通过 DataChannel 上报 `client_played_ms`）**。
-   - 收到服务端 `flush_audio` 控制帧时，前端立即重置/静音抖动缓冲区，消除打断后长达数百毫秒的“余音拖尾”。
+   - 支持通话中独立热切换 **自带降噪（NS/AGC）** 与 **回声消除（AEC）**；
+   - 连接建立后每 100 ms 调用 `pc.getStats()` 读取 `inbound-rtp` 音频轨的 `jitterBufferDelay / jitterBufferEmittedCount`，通过 DataChannel 上报 `{ type: "playback_ack", buffer_ms }` 实时校准服务端回滚时钟；
+   - 收到服务端 `flush_audio` 控制帧时，前端立即将 `<audio id="remoteAudio">` 静音 120 ms，抑制打断瞬间残留的抖动缓冲尾音。
 2. **DataChannel 实时遥测协议（JSON Events）**：
-   - `state_transition`：实时高亮当前 FSM 状态（`IDLE / LISTEN / SPEAK / ARBITRATE / ROLLBACK`）与 PID 静音冻结指示灯（`FROZEN`）。
-   - `transcript_stream`：区分展示“已听达的助手文本（实色）”、“已生成但未播出的超前文本（半透明）”以及“被 Barge-in 截断并回滚丢弃的文本（删除线）”，直观验证 State Rollback 精度。
-   - `latency_metrics`：实时曲线展示每轮 TTFA、打断延迟、RWKV 单步耗时与 Ring Buffer 槽位占用。
-   - `debug_controls`：支持在线一键开关 **PID 静音冻结**（方便直观对比开启/关闭静音门控在长静音后的记忆保持差异）、切换仲裁灵敏度与导出会话时序日志（JSONL）。
+   - `state_transition`：实时高亮当前 FSM 状态与 PID 静音冻结指示灯（`FROZEN`）。
+   - `transcript`：区分展示“已听达的助手文本（实色）”、“已生成但未播出的超前文本（半透明）”以及“被 Barge-in 截断并回滚丢弃的文本（删除线）”，直观验证 State Rollback 精度。
+   - `latency_metrics`：实时展示每轮 TTFA、打断延迟、RWKV 单步耗时、Ring Buffer DMA 耗时/槽位占用与显存状态。
+   - `context_snapshot`：实时联动回滚的 `RWKV 原始上下文` 查看器。
+   - 控制指令：支持在线开关 **PID 静音冻结**、调节近场 RMS 门限、热切换 TTS 后端与重置会话。
 
 ---
 
@@ -578,46 +568,46 @@ class StateRingBuffer(Protocol):
 在不改动上游 `RWKV-Infer4CUDA` 任何一行代码（保持与 `Alic-Li/rwkv_lightning_cuda` 同步零冲突）的前提下，v0.3 完成了两项关键升级：
 
 ### 12.1 零额外耗时 SenseVoice 四头富感知（Step 1）
-- 在 `SenseVoiceCtcDecoder.decode_full` 中利用原有 `[4 + T_lfr, 512]` 编码输出的前 4 帧同步解码 `[lang, emotion, event, itn]`（屏蔽 `<|EMO_UNKNOWN|>` 25009 防止情绪头坍缩）：
+- 在整句 / 抢话缓冲的 CTC 前向中，`SenseVoiceCtcDecoder.decode_full` 利用原有 `[4 + T_lfr, 512]` 编码输出的前 4 帧同步解码 `[lang, emotion, event, itn]`（屏蔽 `<|EMO_UNKNOWN|>` 25009 防止情绪头坍缩；C++20 对 `<= 2.2s` 且 `auto` 判为 `ja/ko/yue` 的短音频还会触发一次 `zh` 提示重编码防误识别）：
   - **非人声防误打断护盾**：在 `DuplexOrchestrator` 中拦截 `<|Cough|>`、`<|Sneeze|>`、`<|Breath|>`、`<|BGM|>`、`<|Applause|>` 与无文本 `<|Laughter|>`；
   - **无感共情提示注入**：非中性情绪（生气/开心/低落/紧张/惊讶等）与笑声/哭泣事件仅作为 `[情绪:...]` 前缀注入 RWKV-7 递归状态，UI 气泡保留干净原文；
-  - **多语种音色自动切换**：`EdgeStreamingTTS.select_voice` 依据 `lang` 头自动切换 ZH / EN / YUE / JA / KO 语音。
+  - **脚本优先的多语种音色路由**：Python `EdgeStreamingTTS.select_voice` 与 C++20 `EdgeTtsBackend::select_voice` 均以**助手回复文本自身的文字脚本**（假名 / 谚文 / 汉字 / 拉丁字母）为主路由，保守参考 SenseVoice `lang` 提示（C++20 仅在 `preferred_lang == "yue"` 且文本含粤语标记词时切 `zh-HK`），避免短语音 LID 误判导致选错音色。
 
 ### 12.2 44 MB 热插拔 L2 控制插件（Step 2，零底座修改）
-- **零上游冲突的隐状态导出**：直接复用 `RWKV-Infer4CUDA` `forward.cu` 原生支持的 `embed_in->d_hidden_out`，仅在仓库自有 `native/rwkv_duplex_bridge.cpp` 中封装 `rwkv_duplex_forward_embeds_hidden_host_f16`，跳过 `65536` 词表 `lm_head` 计算，将 3 步音频嵌入的 GPU 单切片推理降至 **`8.83 ms`**。
+- **零上游冲突的隐状态导出**：直接复用 `RWKV-Infer4CUDA` `forward.cu` 原生支持的 `embed_in->d_hidden_out`，在 C++20 `rwkv_engine.cpp` 与 Python 桥接 `native/rwkv_duplex_bridge.cpp` 中封装 `forward_embeds_hidden_f16`。相比 `L2-Hybrid` 每切片需 5 步嵌入 + 1 步 `forward_decode(ctrl_id)`（2 次 GPU 前向共 6 步），`L2-Plugin` 仅需 **1 次 GPU 前向（3 步音频嵌入）**，将单切片 GPU 推理降至 **`8.83–9.11 ms`**（注：上游 `RWKV-Infer4CUDA` 未改动时 `forward_embeds` 内部仍会执行一次 `lm_head`，若需跳过需修改上游 `forward.cu`）。同时，编排器在 `L2-Plugin` / `Native Audio-In` 模式下跳过 `lookup_raw_embeds_f16`，避免在 GPU 上额外懒加载第二份 320 MiB `raw_emb_f16`。
 - **三合一轻量插件（总计 `44.06 MB`）**：
-  1. 富上下文 `CausalAudioProjector`（`34.04 MB`）：零初始化残差投影融合 SenseVoice `[emo_vec, event_vec]` `1024d` 隐向量；
+  1. 富上下文 `CausalAudioProjector`（`34.04 MB`）：零初始化残差投影融合 360 ms 控场前向提取的 SenseVoice `[emo_vec, event_vec]` `1024d` 隐向量；
   2. RWKV-7 State Tuning `ctrl_init_state.pth`（`10.01 MB` BF16，`[32, 40, 64, 64]`）：经 `[K,V] → [V,K]` 数学探针自动对齐，Colab BF16 `FLA` ↔ 本地 RTX 5070 Ti W8A16 `RWKV-Infer4CUDA` 实测余弦相似度 **`cos = 0.99994`**；
-  3. 纯 NumPy 3 路控制头 `ctrl_head.npz`（**`15 KB`**，`Linear(2560 → 3)`）。
+  3. 纯 NumPy / C++20 3 路控制头 `ctrl_head.npz`（**`15 KB`**，`Linear(2560 → 3)`）。
 - **真机实测与消融（RTX 5070 Ti + 官方原版 `.rwkvq`）**：
   - 未见双声道盲测：`overall = 77.1%`、`macro_f1 = 63.6%`（`incomplete R=90.9%/F1=84.9%`、`ignore R=89.9%/F1=86.4%`），**关闭 State Tuning 消融降至 `64.2% / 59.2%`**（实证 10 MB 初始状态带来 **`+12.9%`** 绝对增益）；
-  - **零样本跨版本热插拔**：将 `G1n` 训练的 44 MB 插件直接插到从未见过的官方旧版 **`g1m-2.9b-w8a16.rwkvq`** 上，盲测结果 **`77.1% / 63.6%` 完全零掉点**；
+  - **零样本跨版本热插拔**：将 `G1n` 训练的 44 MB 插件直接插到从未见过的官方旧版 **`g1m-2.9b-w8a16.rwkvq`** 上，盲测结果同为 **`77.1% / 63.6%`**；
   - 真实多轮语音打断回滚耗时 `1.4 ms`，全套 **`35 / 35` 项测试**（含全部真机 GPU 测试）通过。
 
 ### 12.3 L2-Plugin 与 L2-Hybrid 具体实现对比
 
-两种模式共享同一底层设计：**单份 RWKV-7 2.9B W8A16 权重 + 两个显存仅 10.81 MB 的隔离状态**（`_l2_ctrl_state` 专职每 360 ms 听觉轮次/打断控制，`_state` 隔离承接本地 SenseVoice 四头 CTC 文本与 `< 1 ms` `StateRingBuffer` 回滚），核心差异如下：
+两种模式共享同一底层设计：**单份 RWKV-7 2.9B W8A16 权重 + 两路隔离 `10.31 MiB` 工作状态**（`l2_ctrl_state_` 专职每 360 ms 听觉轮次/打断控制并在 `L2-Plugin` 中从只读 `l2_ctrl_init_state_` 重置；`state_` 隔离承接本地 SenseVoice 四头 CTC 文本与 `< 1 ms` `10.81 MiB`/槽 `StateRingBuffer` 回滚），核心差异如下：
 
 | 对比维度 | **L2-Plugin（默认推荐）** | **L2-Hybrid（LoRA 合并版）** |
 | :--- | :--- | :--- |
 | **底座权重是否修改** | **0 修改**（直接加载任意官方原版 2.9B `.rwkvq`） | 需合并 LoRA `r=32` + 尾部 6 个词表控制行（`65530..65535`） |
 | **控制脑编程方式** | **10.01 MB RWKV-7 State Tuning**（`ctrl_init_state.pth`） | LoRA 权重微调 + 词表控制 Token |
 | **音频投影输入** | `6×512` 声学帧 + **`[emo_vec, event_vec]` 1024d** 残差融合（34.04 MB） | 仅 `6×512` 声学帧（32.03 MB） |
-| **控制输出方式 & 耗时** | `forward_embeds_hidden_f16` → **15 KB `ctrl_head`**（跳过 `lm_head`，**8.8–9.1 ms**） | `forward_embeds_f16` 走完整 65536 词表 `lm_head`（**~14 ms**） |
+| **控制输出方式 & 耗时** | `forward_embeds_hidden_f16`（1 次前向 3 步）→ **15 KB `ctrl_head`**（**8.8–9.1 ms**） | `forward_embeds_f16`（5 步）+ `forward_decode`（1 控制 token）= 2 次前向共 6 步（**~14 ms**） |
 | **附加体积 / 依赖** | **44.06 MB** 插件 + 自备官方 2.9B 底座 | **3.06 GB** 合并整模型（开箱即用）+ 32 MB Projector |
-| **跨官方底座热插拔** | **支持**（`G1n` → `G1m` 实测零掉点，未来 `G1o/G1p` 免重训） | 不支持（与训练底座绑定） |
-| **原版文本智力影响** | **0.00% 损失**（底座完全冻结） | 轻微（LoRA 合并可能小幅影响开放域分布） |
-| **是否支持 `L2-Pure` 无 ASR** | 否（专注生产级双工控制） | **支持**（将 `phase2_mode` 切为 `"pure_l2"`） |
+| **跨官方底座热插拔** | **支持**（`G1n` → `G1m` 已实测，未来 `G1o/G1p` 免重训） | 不支持（与训练底座绑定） |
+| **官方底座权重状态** | **完全冻结只读**（原版权重零修改） | 经 LoRA（`r=32`）合并修改 |
+| **是否支持 `L2-Pure` 无 ASR** | 否（专注生产级双工控制） | **支持**（Python 版将 `phase2_mode` 切为 `"pure_l2"`） |
 
 ---
 
 ## 13. 纯 C++20 零 Python 独立引擎架构（`cpp/`）
 
 为彻底消除终端用户的 Python / PyTorch / CUDA Toolkit / Conda 环境门槛，同时 100% 保留浏览器原生 WebRTC AEC/NS/AGC，系统提供纯 C++20 跨平台独立可执行程序（`rwkv-duplex.exe` / `rwkv-duplex`）：
-- **静态链接上游 `RWKV-Infer4CUDA`（0 行改动）**：直接复用 `ModelBackend`、W8A16 `.rwkvq`、`RWKV_CUDA_GRAPH=1`、State Tuning `.pth` 与 `cudaHostAlloc` 64 槽位页锁定状态环；
-- **纯 C++20 WebRTC 媒体与信令栈**：基于 `libdatachannel` + `libopus` + `cpp-httplib` 实现 48 kHz Opus 双工音频轨（1 ms 定时器发送队列、连续跨块无补零缓冲、VPN `198.18.0.0/15` ICE 候选过滤、有状态 15-tap FIR `Resampler48To16`）与 JSON DataChannel；
-- **内置保活长连接流式 Edge-TTS 与零 Python 模型下载器**：原生实现 `Sec-MS-GEC v2`、OpenSSL 保活 WSS 长连接、后台异步预热（`warmup_async()`）与 `dr_mp3` 浮点流式解码（热连接首声延迟 **272 – 372 ms**，连续句 0% 丢包），并内置 `--download-plugin` 断点续传 HTTPS 拉取器；
-- **全双工对话鲁棒性增强**：240 ms 全状态持续 Pre-roll、短语音防误判复核、800 ms 硬静音兜底、跨轮衰减重复惩罚（`decay_sampler`）、1:1 跟随真实播放进度的白/蓝字幕同步，以及前端实时联动回滚的 `RWKV 原始上下文` 查看器。
+- **静态链接上游 `RWKV-Infer4CUDA`（0 行改动）**：直接复用 `ModelBackend`、W8A16 `.rwkvq`、`RWKV_CUDA_GRAPH=1`（文本 decode/prefill）、State Tuning `.pth` 与 `cudaHostAlloc` 64 槽位页锁定状态环；
+- **纯 C++20 WebRTC 媒体与信令栈**：基于 `libdatachannel` + `libopus` + `cpp-httplib` 实现 48 kHz Opus 双工音频轨（1 ms 定时器发送队列、连续跨块无补零缓冲、VPN `198.18.0.0/15` ICE 候选过滤、有状态 15-tap FIR `Resampler48To16`）与 JSON DataChannel（含 100 ms `pc.getStats()` `playback_ack`）；
+- **内置保活长连接 Edge-TTS、本地 `sherpa-onnx` TTS 与零 Python 模型下载器**：原生实现 `Sec-MS-GEC v2`、OpenSSL 保活 WSS 长连接、后台异步预热（`warmup_async()`）与 `dr_mp3` 浮点流式解码（热连接首声延迟 **238 – 343 ms**，连续句 0% 丢包），内置 Matcha-zh-en（含 Vocos ~125 MB）与 Kokoro-v1.1-zh（~168 MB）离线合成支持及 `--download-plugin` / `--download-tts` 断点续传拉取器；
+- **全双工对话鲁棒性增强**：可配置连续 Pre-roll（默认 `240 ms`，覆盖全部状态）、短语音 CJK 防误判复核、短爆发抢话直通确认、800 ms 硬静音兜底、跨轮衰减重复惩罚（`decay_sampler`）、1:1 跟随真实播放进度的白/蓝字幕同步，以及前端实时联动回滚的 `RWKV 原始上下文` 查看器。
 
 
 

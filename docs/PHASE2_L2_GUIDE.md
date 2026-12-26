@@ -23,7 +23,7 @@
 - **冻结 100% 官方底座**：仅联合训练三个总计 `14.17M` 参数（导出仅 `44.06 MB`）的轻量插件模块：
   1. **`CausalAudioProjector(include_rich_ctx=True)`（`34.04 MB`）**：每 360ms 切片接收 `6×512` 因果声学帧 + SenseVoice 前置提示头输出 `[enc[1], enc[2]]`（`[emo_vec, event_vec]` `1024d` 情绪与非人声事件隐向量），经零初始化残差线性层融合后输出 `3×2560` 音频嵌入；
   2. **`ctrl_init_state`（`10.01 MB` BF16，`[32, 40, 64, 64]`）**：RWKV-7 State Tuning 初始递归状态，在不改任何权重的前提下把冻结的 2.9B 主干编程为全双工控制脑；
-  3. **`ctrl_head`（`15 KB`，`Linear(2560 → 3)`）**：直接读取每第 3 个音频 token 的 post-`ln_out` 隐向量（`d_hidden_out`），跳过 `65536` 词表 `lm_head` 矩阵乘，GPU 单切片延迟从 `~15 ms` 降至 **`8.83 ms`**。
+  3. **`ctrl_head`（`15 KB`，`Linear(2560 → 3)`）**：直接读取每第 3 个音频 token 的 post-`ln_out` 隐向量（`d_hidden_out`），省去 `<|a_start|>`/`<|a_end|>` 包装与二次 `forward_decode(ctrl_id)` 调用（从 `L2-Hybrid` 的 2 次前向共 6 步缩减为 1 次前向共 3 步），GPU 单切片延迟从 `~14–15 ms` 降至 **`8.83 ms`**（注：上游 `RWKV-Infer4CUDA` 未改动时 `forward_embeds` 内部仍会执行一次 `lm_head`，若需进一步跳过需修改上游 `forward.cu`）。
 - **State Tuning 矩阵朝向自动探针**：`train_l2_plugin.py` 启动时在 `fla.ops.rwkv7.chunk_rwkv7` 上运行单步恒等矩阵探针，实证确认 `fla` 使用 `[K, V]`，并在导出 `ctrl_init_state.pth` 时自动转置为 BlinkDL `[V, K]`（与 `RWKV-Infer4CUDA` `load_state_from_pth` 的 `transpose_time_state_for_runtime` 严格对齐，实测跨引擎余弦相似度 **`cos = 0.99994`**）。
 
 ### 0.2 Colab L4 一键单阶段训练（约 7 CU，峰值显存 13.8 GB）
