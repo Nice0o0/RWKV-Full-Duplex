@@ -2,12 +2,26 @@
 
 #include "audio/npz_reader.h"
 
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
-
-#include "rwkv/inference/sampler.hpp"
-#include "rwkv/inference/tokenizer.hpp"
-#include "rwkv/runtime/model_backend.hpp"
+#if defined(RWKV_USE_LIGHTNING) || \
+    (!defined(RWKV_USE_INFER4CUDA) && defined(__has_include) && \
+     __has_include("rwkv/runtime/rwkv_server_backend.hpp"))
+#  define RWKV_DUPLEX_BACKEND_LIGHTNING 1
+#  include "rwkv/runtime/rwkv_gpu_runtime.hpp"
+#  include "rwkv/inference/rwkv_sampler.hpp"
+#  include "rwkv/inference/rwkv_tokenizer.hpp"
+#  include "rwkv/runtime/rwkv_server_backend.hpp"
+#else
+#  define RWKV_DUPLEX_BACKEND_LIGHTNING 0
+#  if defined(__has_include) && __has_include("rwkv/runtime/gpu_runtime.hpp")
+#    include "rwkv/runtime/gpu_runtime.hpp"
+#  else
+#    include <cuda_fp16.h>
+#    include <cuda_runtime.h>
+#  endif
+#  include "rwkv/inference/sampler.hpp"
+#  include "rwkv/inference/tokenizer.hpp"
+#  include "rwkv/runtime/model_backend.hpp"
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -41,6 +55,7 @@ void set_env_var(const char* key, const char* val) {
 }
 
 using PenaltyElem = std::remove_pointer_t<decltype(rwkv7_server::SamplerPenaltyState::penalties.p)>;
+static_assert(sizeof(half) == sizeof(uint16_t), "GPU half must be 16-bit IEEE 754");
 
 inline float half_to_f32_host(half h) {
   uint16_t bits = 0;
@@ -130,7 +145,7 @@ class NativeRingPool final : public RwkvRingPool {
     auto& slot = slots_.at(static_cast<size_t>(slot_idx));
     const auto t0 = std::chrono::steady_clock::now();
 
-    require_cuda(cudaEventRecord(order_event_, 0), "record compute event");
+    require_cuda(cudaEventRecord(order_event_, nullptr), "record compute event");
     require_cuda(cudaStreamWaitEvent(copy_stream_, order_event_, 0), "wait compute event");
 
     const auto& gs = src.gen_state;
@@ -170,7 +185,7 @@ class NativeRingPool final : public RwkvRingPool {
     if (!slot.valid) throw std::runtime_error("Cannot restore uninitialized ring buffer slot");
 
     const auto t0 = std::chrono::steady_clock::now();
-    require_cuda(cudaEventRecord(order_event_, 0), "record pre-restore");
+    require_cuda(cudaEventRecord(order_event_, nullptr), "record pre-restore");
     require_cuda(cudaStreamWaitEvent(copy_stream_, order_event_, 0), "wait pre-restore");
 
     auto& gs = dst.gen_state;
@@ -227,7 +242,11 @@ class NativeRingPool final : public RwkvRingPool {
 class NativeRwkvEngine final : public RwkvEngine {
  public:
   explicit NativeRwkvEngine(const RwkvEngineConfig& cfg) {
+#ifdef RWKV_USE_HIP
+    set_env_var("RWKV_HIP_DECODE_GRAPH", cfg.cuda_graph ? "1" : "0");
+#else
     set_env_var("RWKV_CUDA_GRAPH", cfg.cuda_graph ? "1" : "0");
+#endif
     if (!std::filesystem::exists(cfg.model_path)) {
       throw std::runtime_error("RWKV model not found: " + cfg.model_path.string());
     }
@@ -258,7 +277,13 @@ class NativeRwkvEngine final : public RwkvEngine {
     info_.wkv_bytes = cfg.use_wkv32 ? probe.wkv_state32.n * sizeof(float) : probe.wkv_state.n * sizeof(half);
     info_.elapsed_bytes = probe.elapsed.n * sizeof(int32_t);
     info_.total_state_bytes = info_.shift_bytes + info_.wkv_bytes + info_.elapsed_bytes;
+#if defined(RWKV_USE_HIP)
+    name_ = "RWKV-Lightning-HIP (" + cfg.model_path.filename().string() + ")";
+#elif RWKV_DUPLEX_BACKEND_LIGHTNING
+    name_ = "RWKV-Lightning-CUDA (" + cfg.model_path.filename().string() + ")";
+#else
     name_ = "RWKV-Infer4CUDA (" + cfg.model_path.filename().string() + ")";
+#endif
   }
 
   std::string name() const override { return name_; }
@@ -299,26 +324,22 @@ class NativeRwkvEngine final : public RwkvEngine {
     st.penalties.penalties.zero("reset penalties");
     st.logits.values.zero("reset logits");
     st.has_logits = false;
-    require_cuda(cudaStreamSynchronize(0), "sync reset_state");
+    require_cuda(cudaStreamSynchronize(nullptr), "sync reset_state");
   }
 
   void reset_sampler(RwkvState& st_base) const override {
     auto& st = dynamic_cast<NativeRwkvState&>(st_base);
     st.penalties.penalties.zero("reset penalties");
-    require_cuda(cudaStreamSynchronize(0), "sync reset_sampler");
+    require_cuda(cudaStreamSynchronize(nullptr), "sync reset_sampler");
   }
 
-  void decay_sampler(RwkvState& st_base, float factor,
-                     const std::vector<int>& boost_tokens, float boost_amount) const override {
-    auto& st = dynamic_cast<NativeRwkvState&>(st_base);
-    if (!st.penalties.penalties.p || st.penalties.penalties.n == 0) return;
-    const size_t n = st.penalties.penalties.n;
-    const float clamped_factor = std::clamp(factor, 0.0f, 1.0f);
-
-    if constexpr (std::is_same_v<PenaltyElem, float>) {
-      // Legacy RWKV-Infer4CUDA (< 0.1.1): single FP32 penalty count per token
+  template <typename Elem>
+  static void decay_penalties_impl(Elem* device_ptr, size_t n, float clamped_factor,
+                                   const std::vector<int>& boost_tokens, float boost_amount) {
+    if constexpr (std::is_same_v<Elem, float>) {
+      // Legacy RWKV-Infer4CUDA (< 0.1.1) & older rwkv_lightning_cuda: single FP32 penalty count per token
       std::vector<float> buf(n, 0.0f);
-      require_cuda(cudaMemcpy(buf.data(), st.penalties.penalties.p, n * sizeof(float), cudaMemcpyDeviceToHost),
+      require_cuda(cudaMemcpy(buf.data(), device_ptr, n * sizeof(float), cudaMemcpyDeviceToHost),
                    "decay penalties D2H");
       for (float& v : buf) {
         if (v != 0.0f) {
@@ -333,12 +354,13 @@ class NativeRwkvEngine final : public RwkvEngine {
           }
         }
       }
-      require_cuda(cudaMemcpy(st.penalties.penalties.p, buf.data(), n * sizeof(float), cudaMemcpyHostToDevice),
+      require_cuda(cudaMemcpy(device_ptr, buf.data(), n * sizeof(float), cudaMemcpyHostToDevice),
                    "decay penalties H2D");
     } else {
-      // RWKV-Infer4CUDA >= 0.1.1 (Albatross-aligned): TokenHistory { half presence; half count; }
-      std::vector<PenaltyElem> buf(n);
-      require_cuda(cudaMemcpy(buf.data(), st.penalties.penalties.p, n * sizeof(PenaltyElem), cudaMemcpyDeviceToHost),
+      // RWKV-Infer4CUDA >= 0.1.1 & rwkv_lightning_cuda (Albatross-aligned):
+      // TokenHistory { half presence; half count; }
+      std::vector<Elem> buf(n);
+      require_cuda(cudaMemcpy(buf.data(), device_ptr, n * sizeof(Elem), cudaMemcpyDeviceToHost),
                    "decay token history D2H");
       const half zero_h = f32_to_half_host(0.0f);
       for (auto& h : buf) {
@@ -364,9 +386,21 @@ class NativeRwkvEngine final : public RwkvEngine {
           }
         }
       }
-      require_cuda(cudaMemcpy(st.penalties.penalties.p, buf.data(), n * sizeof(PenaltyElem), cudaMemcpyHostToDevice),
+      require_cuda(cudaMemcpy(device_ptr, buf.data(), n * sizeof(Elem), cudaMemcpyHostToDevice),
                    "decay token history H2D");
     }
+  }
+
+  void decay_sampler(RwkvState& st_base, float factor,
+                     const std::vector<int>& boost_tokens, float boost_amount) const override {
+    auto& st = dynamic_cast<NativeRwkvState&>(st_base);
+    if (!st.penalties.penalties.p || st.penalties.penalties.n == 0) return;
+    decay_penalties_impl(
+        st.penalties.penalties.p,
+        st.penalties.penalties.n,
+        std::clamp(factor, 0.0f, 1.0f),
+        boost_tokens,
+        boost_amount);
   }
 
   void copy_state_d2d(const RwkvState& src_base, RwkvState& dst_base) const override {
@@ -492,7 +526,7 @@ class NativeRwkvEngine final : public RwkvEngine {
       return best;
     }
     rwkv7_server::GenerateOptions opts;
-    opts.temperature = params.temperature > 0.0 ? params.temperature : 1e-5;
+    opts.temperature = std::clamp(params.temperature > 0.0 ? params.temperature : 0.001, 0.001, 1000.0);
     opts.top_k = params.temperature <= 0.0 ? 1 : std::max(1, params.top_k);
     opts.top_p = params.top_p;
     opts.alpha_presence = params.alpha_presence;

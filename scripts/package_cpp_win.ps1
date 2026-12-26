@@ -186,12 +186,16 @@ echo  RWKV-Full-Duplex (Pure C++20 Zero-Python WebRTC Server)
 echo ============================================================
 echo.
 if not exist "checkpoints\g1n-2.9b-l2-plugin\local_bundle\ctrl_head.npz" (
-  echo [1/2] Downloading 44MB L2-Plugin + SenseVoice ONNX...
+  echo [1/2] Downloading 44MB 360ms control branch + SenseVoice ONNX + Silero VAD...
   rwkv-duplex.exe --download-plugin
   echo.
 )
-echo [2/2] Starting server... Open http://127.0.0.1:8765 in Chrome/Edge!
-rwkv-duplex.exe --config configs\phase2_plugin.yaml %*
+set "DEFAULT_CFG=configs\phase2_plugin.yaml"
+if exist "checkpoints\g1n-2.9b-native-audio\native_audio_adapter.npz" (
+  set "DEFAULT_CFG=configs\phase2_native_audio.yaml"
+)
+echo [2/2] Starting server (%DEFAULT_CFG%)... Open http://127.0.0.1:8765 in Chrome/Edge!
+rwkv-duplex.exe --config "%DEFAULT_CFG%" %*
 pause
 "@
 Set-Content -Path (Join-Path $OutDir "start_duplex.bat") -Value $BatContent -Encoding UTF8

@@ -9,6 +9,8 @@ ARG CMAKE_VERSION=3.31.6
 ARG ORT_VERSION=1.20.1
 ARG SHERPA_VERSION=2.0.4
 ARG LIBDATACHANNEL_TAG=v0.24.9
+ARG RWKV_USE_LIGHTNING=ON
+ARG RWKV_LIGHTNING_REPO=https://github.com/Alic-Li/rwkv_lightning_cuda.git
 ARG RWKV_INFER_REPO=https://github.com/Nice0o0/RWKV-Infer4CUDA.git
 ARG CUDA_ARCHS="75;80;86;89;90;100;120"
 ARG BUILD_JOBS=2
@@ -22,6 +24,8 @@ ARG CMAKE_VERSION
 ARG ORT_VERSION
 ARG SHERPA_VERSION
 ARG LIBDATACHANNEL_TAG
+ARG RWKV_USE_LIGHTNING
+ARG RWKV_LIGHTNING_REPO
 ARG RWKV_INFER_REPO
 ARG CUDA_ARCHS
 ARG BUILD_JOBS
@@ -57,11 +61,21 @@ RUN git clone --depth 1 --branch "${LIBDATACHANNEL_TAG}" --recursive https://git
     cmake --install /tmp/libdatachannel/build && \
     ldconfig && rm -rf /tmp/libdatachannel
 
-# Clone unmodified RWKV-Infer4CUDA
-RUN git clone --depth 1 "${RWKV_INFER_REPO}" /src/RWKV-Infer4CUDA
-
-# Copy RWKV-Full-Duplex repo and build pure C++20 rwkv-duplex binary
+# Copy RWKV-Full-Duplex repo + pinned rwkv_lightning_cuda git submodule
 WORKDIR /src/RWKV-Full-Duplex
+COPY third_party ./third_party
+RUN if [ "${RWKV_USE_LIGHTNING}" = "ON" ]; then \
+      if [ -f third_party/rwkv_lightning_cuda/CMakeLists.txt ]; then \
+        echo "[docker] Using pinned git submodule third_party/rwkv_lightning_cuda"; \
+      else \
+        echo "[docker] Submodule not initialized locally; cloning ${RWKV_LIGHTNING_REPO}..."; \
+        rm -rf third_party/rwkv_lightning_cuda && \
+        git clone --depth 1 "${RWKV_LIGHTNING_REPO}" third_party/rwkv_lightning_cuda; \
+      fi; \
+    else \
+      git clone --depth 1 "${RWKV_INFER_REPO}" /src/RWKV-Infer4CUDA; \
+    fi
+
 COPY cpp ./cpp
 COPY web ./web
 COPY assets ./assets
@@ -70,10 +84,15 @@ COPY VERSION ./VERSION
 COPY LICENSE ./LICENSE
 COPY scripts/package_cpp_linux.sh ./scripts/package_cpp_linux.sh
 
-RUN cmake -S cpp -B cpp/build -G Ninja \
+RUN if [ "${RWKV_USE_LIGHTNING}" = "ON" ]; then \
+      BACKEND_ARGS="-DRWKV_USE_LIGHTNING=ON -DRWKV_LIGHTNING_ROOT=/src/RWKV-Full-Duplex/third_party/rwkv_lightning_cuda"; \
+    else \
+      BACKEND_ARGS="-DRWKV_USE_LIGHTNING=OFF -DRWKV_INFER_ROOT=/src/RWKV-Infer4CUDA"; \
+    fi && \
+    cmake -S cpp -B cpp/build -G Ninja \
       -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCHS}" \
-      -DRWKV_INFER_ROOT=/src/RWKV-Infer4CUDA \
+      ${BACKEND_ARGS} \
       -DONNXRUNTIME_ROOT=/opt/onnxruntime \
       -DSHERPA_ONNX_ROOT=/opt/sherpa-onnx && \
     cmake --build cpp/build --target rwkv-duplex -j"${BUILD_JOBS}" && \
@@ -98,4 +117,4 @@ EXPOSE 8765
 VOLUME ["/app/models", "/app/checkpoints"]
 
 ENTRYPOINT ["/app/rwkv-duplex"]
-CMD ["--config", "configs/phase2_plugin.yaml", "--host", "0.0.0.0", "--port", "8765"]
+CMD ["--config", "configs/phase2_native_audio.yaml", "--host", "0.0.0.0", "--port", "8765"]

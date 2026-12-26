@@ -2,9 +2,9 @@
 
 [English](ARCHITECTURE_EN.md) | [简体中文](ARCHITECTURE.md)
 
-> **Version**: v0.5 (Pure C++20 Zero-Python Runtime + 44 MB Hot-Pluggable L2-Plugin + Native Audio-In v2.1.1 + Optional Python Dev Runtime)  
+> **Version**: v0.6 (Pure C++20 Zero-Python Runtime · Recommended Default Zero-ASR `Native Audio-In v2.1.1` + 44 MB Turn-Control Branch / Optional Frozen-Backbone `L2-Plugin` + Optional Python Dev Runtime)  
 > **Target Hardware**: Single consumer NVIDIA GPU (12–24 GB VRAM)  
-> **Evolution Roadmap**: Two-phase architecture (Phase 1 engineering & state foundation → Phase 2 L2 360ms interleaved fine-tuning, 44 MB `L2-Plugin`, and Zero-ASR `Native Audio-In v2.1.1`)
+> **Evolution Roadmap**: Two-phase architecture (Phase 1 engineering & state foundation → Phase 2 L2 360ms turn-control, `L2-Plugin`, and default Zero-ASR `Native Audio-In v2.1.1`)
 
 ---
 
@@ -373,9 +373,9 @@ Keeping upstream `RWKV-Infer4CUDA` **100% untouched (0 lines modified)** for con
 
 ### 12.3 L2-Plugin vs. L2-Hybrid Implementation Comparison
 
-Both architectures share the same dual-state foundation — **one RWKV-7 2.9B W8A16 model with isolated `10.31 MiB` working states** (`l2_ctrl_state_` running the 360 ms acoustic turn-taking loop and resetting from read-only `l2_ctrl_init_state_` in `L2-Plugin`; `state_` running isolated SenseVoice 4-header CTC text chat with `< 1 ms` `10.81 MiB`/slot `StateRingBuffer` rollback) — and differ as follows:
+> Note: The recommended default mode is now **Zero-ASR `Native Audio-In v2.1.1`** (which feeds continuous embeddings via the `52 MB NativeAudioAdapter` into `state_` while reusing the 44 MB 360 ms turn-control branch below). The table below compares the frozen-backbone `L2-Plugin` controller against the legacy `L2-Hybrid` merged-LoRA controller:
 
-| Dimension | **L2-Plugin (Recommended Default)** | **L2-Hybrid (Merged LoRA)** |
+| Dimension | **L2-Plugin (Frozen Official Backbone / Native Audio Controller)** | **L2-Hybrid (Legacy Merged LoRA)** |
 | :--- | :--- | :--- |
 | **Backbone Modifications** | **Zero** (any unmodified official 2.9B `.rwkvq`) | Merged LoRA `r=32` + 6 trailing vocab rows (`65530..65535`) |
 | **Controller Mechanism** | **10.01 MB RWKV-7 State Tuning** (`ctrl_init_state.pth`) | Fine-tuned LoRA + vocab control tokens |

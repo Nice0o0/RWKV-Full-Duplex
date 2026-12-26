@@ -2,9 +2,9 @@
 
 [简体中文](ARCHITECTURE.md) | [English](ARCHITECTURE_EN.md)
 
-> **版本**：v0.5（纯 C++20 零 Python 引擎 + 44 MB 热插拔 `L2-Plugin` + `Native Audio-In v2.1.1` + Python 开发版）  
+> **版本**：v0.6（纯 C++20 零 Python 引擎 · 默认推荐 Zero-ASR `Native Audio-In v2.1.1` + 44 MB 实时控场支路 / 可选冻结底座 `L2-Plugin` + Python 开发版）  
 > **定位**：面向单张消费级 GPU（12–24GB VRAM）的 RWKV-7 实时全双工语音对话系统  
-> **演进路线**：渐进式双阶段（Phase 1 工程基座 → Phase 2 L2 360ms 时间片微调、44 MB 热插拔 `L2-Plugin` 与零-ASR `Native Audio-In v2.1.1`）
+> **演进路线**：渐进式双阶段（Phase 1 工程基座 → Phase 2 L2 360ms 时间片控场、`L2-Plugin` 与默认推荐的零-ASR `Native Audio-In v2.1.1`）
 
 ---
 
@@ -586,9 +586,9 @@ class StateRingBuffer(Protocol):
 
 ### 12.3 L2-Plugin 与 L2-Hybrid 具体实现对比
 
-两种模式共享同一底层设计：**单份 RWKV-7 2.9B W8A16 权重 + 两路隔离 `10.31 MiB` 工作状态**（`l2_ctrl_state_` 专职每 360 ms 听觉轮次/打断控制并在 `L2-Plugin` 中从只读 `l2_ctrl_init_state_` 重置；`state_` 隔离承接本地 SenseVoice 四头 CTC 文本与 `< 1 ms` `10.81 MiB`/槽 `StateRingBuffer` 回滚），核心差异如下：
+> 注：当前默认推荐模式已升级为 **Zero-ASR `Native Audio-In v2.1.1`**（主对话态由 `52 MB NativeAudioAdapter` 直喂连续声学向量，同时复用下表 `L2-Plugin` 的 44 MB 360ms 实时控场支路）；下表记录冻结原版底座 `L2-Plugin` 与早期 `L2-Hybrid` 控场机制的差异：
 
-| 对比维度 | **L2-Plugin（默认推荐）** | **L2-Hybrid（LoRA 合并版）** |
+| 对比维度 | **L2-Plugin（冻结官方底座 / Native Audio 控场支路）** | **L2-Hybrid（旧版 LoRA 合并版）** |
 | :--- | :--- | :--- |
 | **底座权重是否修改** | **0 修改**（直接加载任意官方原版 2.9B `.rwkvq`） | 需合并 LoRA `r=32` + 尾部 6 个词表控制行（`65530..65535`） |
 | **控制脑编程方式** | **10.01 MB RWKV-7 State Tuning**（`ctrl_init_state.pth`） | LoRA 权重微调 + 词表控制 Token |

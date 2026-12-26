@@ -12,10 +12,10 @@ All pre-trained assets are hosted at 🤗 **[Nice0o0/RWKV7-G1n-2.9B-L2-FullDuple
 
 | HF Path | Size | Contents & Purpose | Compatible Modes |
 | :--- | ---: | :--- | :--- |
-| `plugin_v1/` | **44.06 MB** (inference) | `audio_projector.npz` (34.04 MB rich-ctx projector) + `ctrl_init_state.pth` (10.01 MB State Tuning state) + `ctrl_head.npz` (15.5 KB 3-way head); also includes PyTorch `audio_projector.pt` (34.04 MB) & `summary.json` | **`L2-Plugin`** (attaches to any official 2.9B) |
-| `native_audio_v2/` | **52.10 MB** + **2.99 GiB** + **90.18 MB** | **Recommended Native Audio v2.1.1**: `native_audio_adapter.npz` (52.10 MB pure C++20 Eigen3 zero-ASR adapter) + `rwkv7-g1n-2.9b-native-audio-v2.1.1-w8a16.rwkvq` (2.99 GiB online frozen-G1n KL self-distilled W8A16 model) + `native_audio_lora_delta.npz` (90.18 MB standalone LoRA delta) + `metrics.json` | **`Native Audio-In`** (recommended Zero-ASR native audio input) |
+| `native_audio_v2/` | **52.10 MB** + **2.99 GiB** + **90.18 MB** | **Recommended Default · Native Audio v2.1.1**: `native_audio_adapter.npz` (52.10 MB pure C++20 Eigen3 zero-ASR adapter) + `rwkv7-g1n-2.9b-native-audio-v2.1.1-w8a16.rwkvq` (2.99 GiB online frozen-G1n KL self-distilled W8A16 model) + `native_audio_lora_delta.npz` (90.18 MB standalone LoRA delta) + `metrics.json` | **`Native Audio-In`** (recommended default Zero-ASR mode) |
+| `plugin_v1/` | **44.06 MB** (inference) | `audio_projector.npz` (34.04 MB rich-ctx projector) + `ctrl_init_state.pth` (10.01 MB State Tuning state) + `ctrl_head.npz` (15.5 KB external 3-way head, zero vocab changes); also includes PyTorch `audio_projector.pt` (34.04 MB) & `summary.json` | **`Native Audio-In`** (required for 360ms turn control) / **`L2-Plugin`** (attaches to any official 2.9B) |
 | `native_audio_v1/` | **52.10 MB** + **2.99 GiB** | Earlier archived baseline: `native_audio_adapter.npz` (52.10 MB) + `rwkv7-g1n-2.9b-native-audio-w8a16.rwkvq` (2.99 GiB `40/60 WiSE-FT` quantized model) | **`Native Audio-In`** (v1 archived) |
-| `local_bundle/` | **271.8 MB** | `sensevoice_encoder.onnx` (214.48 MB CPU INT8) + `sensevoice_ctc.npz` (25.33 MB 4-header CTC) + `sensevoice_frontend.npz` (6.3 KB); plus `audio_projector.npz` (32.03 MB) for merged LoRA weights | **`L2-Plugin`** (uses SenseVoice 3 files) / **`L2-Hybrid`** & **`L2-Pure`** (uses all 4) |
+| `local_bundle/` | **271.8 MB** | `sensevoice_encoder.onnx` (214.48 MB CPU INT8) + `sensevoice_ctc.npz` (25.33 MB 4-header CTC) + `sensevoice_frontend.npz` (6.3 KB); plus `audio_projector.npz` (32.03 MB) for merged LoRA weights | **`Native Audio-In`** & **`L2-Plugin`** (uses SenseVoice 3 files) / **`L2-Hybrid`** & **`L2-Pure`** (uses all 4) |
 | `rwkv7-g1n-2.9b-l2-w8a16.rwkvq` | **3.06 GB** | Ready-to-run 3-stage merged LoRA L2 2.9B W8A16 weights (no external official backbone needed) | **`L2-Hybrid`** / **`L2-Pure`** |
 | `rwkv7_l2_duplex_merged.pth` | **5.62 GB** | Unquantized BF16 merged LoRA weights (for custom re-quantization or continued fine-tuning) | **`L2-Hybrid`** / **`L2-Pure`** / Fine-tuning |
 | `l2_delta.npz` + `audio_projector.pt` | **90.25 MB** + **16.02 MB** | Standalone LoRA delta & PyTorch projector (merge into official `.pth` with `scripts/merge_l2_delta_to_pth.py`) | Custom merge / Research |
@@ -33,9 +33,34 @@ All pre-trained assets are hosted at 🤗 **[Nice0o0/RWKV7-G1n-2.9B-L2-FullDuple
 
 ## 2. Running All Five Operating Modes
 
-### Mode 1: `L2-Plugin` (Recommended Default — C++20 & Python)
+### Mode 1: `Native Audio-In v2.1.1` (Recommended Default · Zero-ASR Continuous Audio Embeddings — C++20)
 
-Attaches the 44 MB plugin to any unmodified official RWKV-7 2.9B backbone (read-only official weights, cross-version compatible):
+Feeds `NativeAudioAdapter` continuous acoustic embeddings directly into RWKV-7 2.9B `inputs_embeds` (zero ASR text input to the chat LLM) while keeping the 44 MB 360 ms turn-control branch and `< 1 ms` clause-exact DMA rollback active.
+
+1. **Prerequisite**: fetch SenseVoice ONNX + the 44 MB turn-control branch + Silero VAD via `./rwkv-duplex --download-plugin` (and optionally `--download-tts matcha`).
+2. **Download weights**: fetch `rwkv7-g1n-2.9b-native-audio-v2.1.1-w8a16.rwkvq` and `native_audio_adapter.npz` from Hugging Face `native_audio_v2/` (place them in **any directory** — YAML edits are not required).
+3. **Launch (pick either option)**:
+
+```bash
+# Option 1 (Recommended): pass explicit model & adapter paths on the CLI
+# Note: --config configs/phase2_native_audio.yaml loads the training-aligned system_prompt (no [emotion:...] tag instructions) and sampling preset
+./rwkv-duplex --config configs/phase2_native_audio.yaml \
+  --model /path/to/rwkv7-g1n-2.9b-native-audio-v2.1.1-w8a16.rwkvq \
+  --native-adapter /path/to/native_audio_adapter.npz
+
+# Option 2: place both files under checkpoints/g1n-2.9b-native-audio/ to use the YAML defaults with no extra flags
+# (Auto-discovers .rwkvq/.pth in that directory for both v2.1.1 and archived v1 filenames, preferring v2; never falls back to models/)
+./rwkv-duplex --config configs/phase2_native_audio.yaml
+```
+
+> - **Can `--config` be omitted?** Yes. Running `./rwkv-duplex --model <...> --native-adapter <...>` directly also enables `Native Audio-In` (when `--config` is omitted, the C++ CLI currently loads `configs/phase2_plugin.yaml` as base profile), though passing `--config configs/phase2_native_audio.yaml` is recommended for the aligned prompt and sampling parameters.
+> - **Strict path validation**: startup verifies that both the model and `native_audio_adapter.npz` exist and exits immediately on missing files (no silent fallback to CTC mode). Placing `native_audio_adapter.npz` inside `local_bundle/` is also auto-detected when `phase2_native_adapter_path` is unset.
+> - **Coexisting with `configs/local.yaml`**: if a global `configs/local.yaml` sets `rwkv.model_path` for another mode, it overrides Option 2's model path (startup logs a warning). Pass `--model` or move mode-specific `rwkv.model_path` entries into `configs/<profile>.local.yaml`.
+> - See **[docs/NATIVE_AUDIO_V2_PLAN.md](NATIVE_AUDIO_V2_PLAN.md)** for v2.1.1 online frozen-G1n KL self-distillation & benchmarks, and **[docs/NATIVE_AUDIO_HANDOVER.md](NATIVE_AUDIO_HANDOVER.md)** for zero-PyTorch merge/quantization and `c3_native_audio_test` verification.
+
+### Mode 2: `L2-Plugin` (Optional · Unmodified Official 2.9B Backbone — C++20 & Python)
+
+Attaches the 44 MB plugin to any unmodified official RWKV-7 2.9B backbone (read-only official weights, cross-version compatible, CTC text chat input):
 
 ```bash
 # C++20 portable or source build (optional mirror: --hf-endpoint https://hf-mirror.com)
@@ -49,7 +74,7 @@ python scripts/setup.py --config configs/phase2_plugin.yaml --download-l2 --l2-v
 
 > `[L2-Plugin]` activates automatically whenever `ctrl_head.npz` and `ctrl_init_state.pth` are present in `bundle_dir`.
 
-### Mode 2: `L2-Hybrid` (All-in-One Merged LoRA — C++20 & Python)
+### Mode 3: `L2-Hybrid` (Legacy Merged LoRA — C++20 & Python)
 
 1. **Download weights**:
    - One-command Python fetch (~3.3 GB for `rwkv7-g1n-2.9b-l2-w8a16.rwkvq` + `local_bundle/`):
@@ -70,7 +95,7 @@ python scripts/setup.py --config configs/phase2_plugin.yaml --download-l2 --l2-v
    ./scripts/run_server.sh --config configs/phase2_l2.yaml
    ```
 
-### Mode 3: `L2-Pure` (End-to-End ASR-Free Research Mode — Python)
+### Mode 4: `L2-Pure` (End-to-End ASR-Free Research Mode — Python)
 
 Reuse the `L2-Hybrid` checkpoint and `local_bundle/`, then create or edit `configs/phase2_l2.local.yaml`:
 
@@ -80,31 +105,6 @@ duplex:
 ```
 
 Launch with `./scripts/run_server.sh --config configs/phase2_l2.yaml` (or `.\scripts\run_server.ps1 -Config configs/phase2_l2.yaml` on Windows).
-
-### Mode 4: `Native Audio-In` (Zero-ASR Continuous Audio Embeddings — C++20)
-
-Feeds `NativeAudioAdapter` continuous acoustic embeddings directly into RWKV-7 2.9B `inputs_embeds` (zero ASR text input to the chat LLM) while keeping the 44 MB `L2-Plugin` controller and `< 1 ms` DMA rollback active.
-
-1. **Prerequisite**: fetch SenseVoice ONNX + the 44 MB `L2-Plugin` via `./rwkv-duplex --download-plugin` (and optionally `--download-tts matcha`).
-2. **Download weights**: fetch `rwkv7-g1n-2.9b-native-audio-v2.1.1-w8a16.rwkvq` and `native_audio_adapter.npz` from Hugging Face `native_audio_v2/` (place them in **any directory** — YAML edits are not required).
-3. **Launch (pick either option)**:
-
-```bash
-# Option 1 (Recommended): pass explicit model & adapter paths on the CLI
-# Note: --config configs/phase2_native_audio.yaml loads the training-aligned system_prompt (no [emotion:...] tag instructions) and sampling preset
-./rwkv-duplex --config configs/phase2_native_audio.yaml \
-  --model /path/to/rwkv7-g1n-2.9b-native-audio-v2.1.1-w8a16.rwkvq \
-  --native-adapter /path/to/native_audio_adapter.npz
-
-# Option 2: place both files under checkpoints/g1n-2.9b-native-audio/ to use the YAML defaults with no extra flags
-# (Auto-discovers .rwkvq/.pth in that directory for both v2.1.1 and archived v1 filenames; never falls back to models/)
-./rwkv-duplex --config configs/phase2_native_audio.yaml
-```
-
-> - **Can `--config` be omitted?** Yes. Running `./rwkv-duplex --model <...> --native-adapter <...>` directly also enables `Native Audio-In` (using the default `configs/phase2_plugin.yaml` base profile), though passing `--config configs/phase2_native_audio.yaml` is recommended for the aligned prompt and sampling parameters.
-> - **Strict path validation**: startup verifies that both the model and `native_audio_adapter.npz` exist and exits immediately on missing files (no silent fallback to CTC mode). Placing `native_audio_adapter.npz` inside `local_bundle/` is also auto-detected when `phase2_native_adapter_path` is unset.
-> - **Coexisting with `configs/local.yaml`**: if a global `configs/local.yaml` sets `rwkv.model_path` for another mode, it overrides Option 2's model path (startup logs a warning). Pass `--model` or move mode-specific `rwkv.model_path` entries into `configs/<profile>.local.yaml`.
-> - See **[docs/NATIVE_AUDIO_V2_PLAN.md](NATIVE_AUDIO_V2_PLAN.md)** for v2.1.1 online frozen-G1n KL self-distillation & benchmarks, and **[docs/NATIVE_AUDIO_HANDOVER.md](NATIVE_AUDIO_HANDOVER.md)** for zero-PyTorch merge/quantization and `c3_native_audio_test` verification.
 
 ### Mode 5: `Phase 1` Engineering Base (No Phase 2 Bundle Required — C++20 & Python)
 
@@ -196,29 +196,35 @@ CLI flags have the highest precedence. Relative CLI paths resolve against the **
 
 ## 4. Building the C++20 Runtime from Source
 
-Clone unmodified **[RWKV-Infer4CUDA](https://github.com/Nice0o0/RWKV-Infer4CUDA)** (0 upstream edits) and download the prebuilt **[ONNX Runtime C++ SDK 1.20.1](https://github.com/microsoft/onnxruntime/releases)**. To enable local offline Matcha / Kokoro TTS, also download the pure Apache-2.0 **[sherpa-onnx v2.0.4](https://github.com/k2-fsa/sherpa-onnx/releases/tag/v2.0.4)** C API shared SDK (optional; omit `-DSHERPA_ONNX_ROOT` to build with Edge-TTS only).
+The repository pins unmodified **[Alic-Li/rwkv_lightning_cuda](https://github.com/Alic-Li/rwkv_lightning_cuda)** as a Git submodule at `third_party/rwkv_lightning_cuda` (supporting both NVIDIA CUDA and AMD ROCm/HIP). Clone with `--recursive` (or run `git submodule update --init --recursive` on an existing checkout). **[RWKV-Infer4CUDA](https://github.com/Nice0o0/RWKV-Infer4CUDA)** remains supported as an optional CUDA-only backend via `-DRWKV_USE_LIGHTNING=OFF -DRWKV_INFER_ROOT=/path/to/RWKV-Infer4CUDA`.
 
-### Windows (Visual Studio 2022 + vcpkg + CUDA 12.x)
+Download the prebuilt **[ONNX Runtime C++ SDK 1.20.1](https://github.com/microsoft/onnxruntime/releases)**, and optionally the pure Apache-2.0 **[sherpa-onnx v2.0.4](https://github.com/k2-fsa/sherpa-onnx/releases/tag/v2.0.4)** C API shared SDK to enable local offline Matcha / Kokoro TTS (omit `-DSHERPA_ONNX_ROOT` to build with Edge-TTS only).
+
+### Windows (Visual Studio 2022 + vcpkg + CUDA 12.x/13.x)
 
 Install vcpkg ports (`x64-windows`): `eigen3`, `libdatachannel[core,srtp,ws]`, `opus`, `nlohmann-json`, `yaml-cpp`, `jsoncpp`, `sqlite3`, `openssl`, `zlib`.
 
 ```powershell
+# Uses third_party/rwkv_lightning_cuda submodule automatically (CUDA)
 cmake -S cpp -B cpp/build -G "Visual Studio 17 2022" -A x64 `
   -DCMAKE_TOOLCHAIN_FILE=/path/to/vcpkg/scripts/buildsystems/vcpkg.cmake `
-  -DRWKV_INFER_ROOT=/path/to/RWKV-Infer4CUDA `
+  -DCMAKE_CXX_FLAGS="/Zc:preprocessor /EHsc /utf-8" `
+  -DCMAKE_CUDA_FLAGS="-Xcompiler=/Zc:preprocessor" `
   -DONNXRUNTIME_ROOT=/path/to/onnxruntime-win-x64-1.20.1 `
   -DSHERPA_ONNX_ROOT=/path/to/sherpa-onnx-v2.0.4-win-x64-shared-MD-Release-lib
 cmake --build cpp/build --config Release --target rwkv-duplex -j 8
+
+# (Optional) Switch to RWKV-Infer4CUDA: add -DRWKV_USE_LIGHTNING=OFF -DRWKV_INFER_ROOT=/path/to/RWKV-Infer4CUDA
 
 # Package self-contained portable ZIP (zero Python / zero CUDA Toolkit required on target)
 .\scripts\package_cpp_win.ps1 -SherpaOnnxRoot /path/to/sherpa-onnx-v2.0.4-win-x64-shared-MD-Release-lib -Zip
 ```
 
-### Linux (Ubuntu 22.04 / 24.04, CMake >= 3.24)
+### Linux (NVIDIA CUDA · Ubuntu 22.04 / 24.04, CMake >= 3.24)
 
 ```bash
+# Uses third_party/rwkv_lightning_cuda submodule by default (optional: -DRWKV_USE_LIGHTNING=OFF -DRWKV_INFER_ROOT=... for RWKV-Infer4CUDA)
 cmake -S cpp -B cpp/build -DCMAKE_BUILD_TYPE=Release \
-  -DRWKV_INFER_ROOT=/path/to/RWKV-Infer4CUDA \
   -DONNXRUNTIME_ROOT=/opt/onnxruntime \
   -DSHERPA_ONNX_ROOT=/opt/sherpa-onnx
 cmake --build cpp/build --target rwkv-duplex -j"$(nproc)"
@@ -227,11 +233,33 @@ cmake --build cpp/build --target rwkv-duplex -j"$(nproc)"
 SHERPA_ONNX_ROOT=/opt/sherpa-onnx bash scripts/package_cpp_linux.sh
 ```
 
+### Linux (AMD ROCm / HIP · Ubuntu 22.04 / 24.04, ROCm 6.4+)
+
+```bash
+cmake -S cpp -B cpp/build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_PREFIX_PATH=/opt/rocm \
+  -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++ \
+  -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ \
+  -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm \
+  -DCMAKE_HIP_ARCHITECTURES="gfx1100;gfx1101;gfx1102;gfx1200;gfx1201;gfx90a;gfx942" \
+  -DRWKV_GPU_BACKEND=HIP \
+  -DONNXRUNTIME_ROOT=/opt/onnxruntime \
+  -DSHERPA_ONNX_ROOT=/opt/sherpa-onnx
+cmake --build cpp/build-hip --target rwkv-duplex -j"$(nproc)"
+
+# Package portable ROCm archive with $ORIGIN/lib:/opt/rocm/lib RPATH (excludes multi-GB host /opt/rocm libs)
+RWKV_GPU_BACKEND=HIP SHERPA_ONNX_ROOT=/opt/sherpa-onnx \
+  bash scripts/package_cpp_linux.sh cpp/build-hip release/rwkv-duplex-linux-x64-rocm
+```
+
 ### Linux Docker
 
 ```bash
-# Place official RWKV-7 .rwkvq in ./models (plugin in ./checkpoints)
+# NVIDIA CUDA (defaults to third_party/rwkv_lightning_cuda; pass --build-arg RWKV_USE_LIGHTNING=OFF for RWKV-Infer4CUDA)
 docker compose up --build
+
+# AMD ROCm / HIP
+docker build -f Dockerfile.rocm -t rwkv-duplex-rocm .
 # Open http://127.0.0.1:8765
 ```
 
@@ -242,13 +270,15 @@ docker compose up --build
 For researchers modifying training scripts, running local evaluations, or prototyping in Python (zero local PyTorch required for inference):
 
 ```bash
-# 1. Clone and install dependencies
-git clone https://github.com/Nice0o0/RWKV-Full-Duplex.git && cd RWKV-Full-Duplex
+# 1. Clone (including rwkv_lightning_cuda submodule) and install dependencies
+git clone --recursive https://github.com/Nice0o0/RWKV-Full-Duplex.git && cd RWKV-Full-Duplex
 python -m venv .venv
 .\.venv\Scripts\pip.exe install -e ".[dev,speech]"   # Linux: ./.venv/bin/pip install -e ".[dev,speech]"
 
-# 2. Build the native C++/CUDA bridge library (auto-discovered via dll_path: "auto")
-cmake -S native -B native/build -DCMAKE_BUILD_TYPE=Release -DRWKV_INFER_ROOT=/path/to/RWKV-Infer4CUDA
+# 2. Build the native C++/CUDA/HIP bridge library (uses rwkv_lightning_cuda submodule by default; auto-discovered via dll_path: "auto")
+cmake -S native -B native/build -DCMAKE_BUILD_TYPE=Release
+# For AMD ROCm add: -DRWKV_GPU_BACKEND=HIP -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++ -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++
+# Optional RWKV-Infer4CUDA: -DRWKV_USE_LIGHTNING=OFF -DRWKV_INFER_ROOT=/path/to/RWKV-Infer4CUDA
 cmake --build native/build --config Release --parallel
 
 # 3. Download plugin / weights, configure path & run preflight check
@@ -276,4 +306,4 @@ For Colab single-stage plugin training and 3-stage LoRA fine-tuning, see **[PHAS
 
 Releases and commit tags are driven automatically by the root `VERSION` file:
 - Normal commits to `main` without changing `VERSION` run a fast version check and skip redundant CUDA builds and duplicate releases;
-- To cut a release, bump the semantic version in `VERSION` (e.g. `0.2.1`) and push to `main` — GitHub Actions automatically builds both Windows x64 and Linux x64 packages, verifies `rwkv-duplex --version`, tags that exact commit as `v0.2.1`, and publishes the GitHub Release.
+- To cut a release, bump the semantic version in `VERSION` (e.g. `0.6.1`) and push to `main` — GitHub Actions automatically builds **Windows x64 CUDA**, **Linux x64 CUDA**, and **Linux x64 AMD ROCm** packages from the pinned `third_party/rwkv_lightning_cuda` submodule, verifies `rwkv-duplex --version`, tags that exact commit as `v0.6.1`, and publishes the GitHub Release (manual `workflow_dispatch` also allows selecting optional `rwkv_backend: infer4cuda` and custom `cuda_archs` / `hip_archs`).

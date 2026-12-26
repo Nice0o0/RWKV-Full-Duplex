@@ -12,10 +12,10 @@
 
 | HF 路径 | 体积 | 包含内容与用途 | 适用模式 |
 | :--- | ---: | :--- | :--- |
-| `plugin_v1/` | **44.06 MB**（推理必需） | `audio_projector.npz`（34.04 MB，富上下文投影器）+ `ctrl_init_state.pth`（10.01 MB，State Tuning 初始状态）+ `ctrl_head.npz`（15.5 KB，3 路控制头）；另附研究用 `audio_projector.pt`（34.04 MB）与 `summary.json` | **`L2-Plugin`**（挂载任意官方原版 2.9B） |
-| `native_audio_v2/` | **52.10 MB** + **2.99 GiB** + **90.18 MB** | **推荐原生音频 v2.1.1**：`native_audio_adapter.npz`（52.10 MB，纯 C++20 Eigen3 零-ASR 适配器）+ `rwkv7-g1n-2.9b-native-audio-v2.1.1-w8a16.rwkvq`（2.99 GiB，在线冻结 G1n KL 自蒸馏量化整模型）+ `native_audio_lora_delta.npz`（90.18 MB 独立 LoRA 增量）+ `metrics.json` | **`Native Audio-In`**（推荐零-ASR 原生音频输入） |
+| `native_audio_v2/` | **52.10 MB** + **2.99 GiB** + **90.18 MB** | **默认推荐 · 原生音频 v2.1.1**：`native_audio_adapter.npz`（52.10 MB，纯 C++20 Eigen3 零-ASR 适配器）+ `rwkv7-g1n-2.9b-native-audio-v2.1.1-w8a16.rwkvq`（2.99 GiB，在线冻结 G1n KL 自蒸馏量化整模型）+ `native_audio_lora_delta.npz`（90.18 MB 独立 LoRA 增量）+ `metrics.json` | **`Native Audio-In`**（默认推荐零-ASR 模式） |
+| `plugin_v1/` | **44.06 MB**（推理必需） | `audio_projector.npz`（34.04 MB，富上下文投影器）+ `ctrl_init_state.pth`（10.01 MB，State Tuning 初始状态）+ `ctrl_head.npz`（15.5 KB，3 路控制头，不增改词表）；另附研究用 `audio_projector.pt`（34.04 MB）与 `summary.json` | **`Native Audio-In`**（360ms 实时控场支路必需） / **`L2-Plugin`**（挂载任意官方原版 2.9B） |
 | `native_audio_v1/` | **52.10 MB** + **2.99 GiB** | 早期归档基线：`native_audio_adapter.npz`（52.10 MB）+ `rwkv7-g1n-2.9b-native-audio-w8a16.rwkvq`（2.99 GiB，`40/60 WiSE-FT` 融合量化整模型） | **`Native Audio-In`**（v1 归档兼容） |
-| `local_bundle/` | **271.8 MB** | `sensevoice_encoder.onnx`（214.48 MB，CPU INT8）+ `sensevoice_ctc.npz`（25.33 MB，四头 CTC）+ `sensevoice_frontend.npz`（6.3 KB）；另含 `audio_projector.npz`（32.03 MB，供 LoRA 合并版使用） | **`L2-Plugin`**（用 SenseVoice 三件套） / **`L2-Hybrid`** & **`L2-Pure`**（用全部 4 件） |
+| `local_bundle/` | **271.8 MB** | `sensevoice_encoder.onnx`（214.48 MB，CPU INT8）+ `sensevoice_ctc.npz`（25.33 MB，四头 CTC）+ `sensevoice_frontend.npz`（6.3 KB）；另含 `audio_projector.npz`（32.03 MB，供 LoRA 合并版使用） | **`Native Audio-In`** & **`L2-Plugin`**（用 SenseVoice 三件套） / **`L2-Hybrid`** & **`L2-Pure`**（用全部 4 件） |
 | `rwkv7-g1n-2.9b-l2-w8a16.rwkvq` | **3.06 GB** | 三阶段 LoRA 合并后的完整 L2 2.9B W8A16 量化权重（开箱直跑，无需自备官方底座） | **`L2-Hybrid`** / **`L2-Pure`** |
 | `rwkv7_l2_duplex_merged.pth` | **5.62 GB** | 未量化 BF16 LoRA 合并版完整权重（支持自行重定量化或继续微调） | **`L2-Hybrid`** / **`L2-Pure`** / 二次微调 |
 | `l2_delta.npz` + `audio_projector.pt` | **90.25 MB** + **16.02 MB** | 独立 LoRA 低秩增量与 PyTorch 投影器（可配合 `scripts/merge_l2_delta_to_pth.py` 零 PyTorch 合并至 BlinkDL 官方 `.pth`） | 自定义合并 / 研究 |
@@ -33,9 +33,34 @@
 
 ## 2. 五种运行模式启用指南
 
-### 模式一：`L2-Plugin`（默认推荐，C++20 / Python 均支持）
+### 模式一：`Native Audio-In v2.1.1`（默认推荐 · 零-ASR 连续音频直喂主模型，C++20 支持）
 
-使用任意官方原版 RWKV-7 2.9B 权重 + 44 MB 热插拔插件（不修改官方底座权重、跨版本兼容）：
+主对话状态直接接收 `NativeAudioAdapter` 输出的连续声学向量（跳过 CTC 文本输入），同时复用 44 MB 360ms 实时控场支路与 `< 1 ms` 句边界滚动回滚。
+
+1. **前置依赖**：确保已执行 `./rwkv-duplex --download-plugin` 拉取 SenseVoice ONNX、44 MB 实时控场支路与 Silero VAD（推荐再执行 `--download-tts matcha`）。
+2. **获取原生音频权重**：从 HuggingFace 仓库 `native_audio_v2/` 下载 `rwkv7-g1n-2.9b-native-audio-v2.1.1-w8a16.rwkvq` 与 `native_audio_adapter.npz`（放到**任意目录**均可，不强制走 YAML）。
+3. **启动方式（二选一，均不需要修改受 Git 追踪的 YAML）**：
+
+```bash
+# 方式 1（推荐）：命令行直接指定模型与适配器路径
+# 注：--config configs/phase2_native_audio.yaml 用于加载训练对齐的 system_prompt（无 [情绪:...] 标签提示）与采样参数
+./rwkv-duplex --config configs/phase2_native_audio.yaml \
+  --model /path/to/rwkv7-g1n-2.9b-native-audio-v2.1.1-w8a16.rwkvq \
+  --native-adapter /path/to/native_audio_adapter.npz
+
+# 方式 2：放入约定目录 checkpoints/g1n-2.9b-native-audio/，直接按 YAML 默认路径启动（免敲长参数）
+# （该目录自动发现 .rwkvq/.pth，兼容 v2.1.1 与 v1 归档文件名，优先 v2；不会误捞 models/ 下的官方底座）
+./rwkv-duplex --config configs/phase2_native_audio.yaml
+```
+
+> - **能否省略 `--config`？** 可以。直接运行 `./rwkv-duplex --model <...> --native-adapter <...>` 同样会开启 `Native Audio-In`（C++ CLI 无 `--config` 时默认加载 `configs/phase2_plugin.yaml`），但建议配合 `--config configs/phase2_native_audio.yaml` 以使用训练对齐的提示词与采样参数。
+> - **严格路径校验**：启动前会校验模型与 `native_audio_adapter.npz` 是否存在，缺失时直接报错退出（不会静默退化回 CTC 模式）。若将 `native_audio_adapter.npz` 放入 `local_bundle/` 且未显式指定 `phase2_native_adapter_path`，程序也会自动发现启用。
+> - **与 `configs/local.yaml` 共存提示**：若之前在全局 `configs/local.yaml` 中写过其他模式的 `rwkv.model_path`，使用方式 2 时会被 `local.yaml` 覆盖（启动时会打印警告）；建议通过方式 1 传 `--model`，或将各模式权重路径分别写入 `configs/<profile>.local.yaml`。
+> - v2.1.1 在线冻结 G1n KL 自蒸馏训练与评测记录见 **[docs/NATIVE_AUDIO_V2_PLAN.md](NATIVE_AUDIO_V2_PLAN.md)**；零-PyTorch 合并量化与 `c3_native_audio_test` 端到端验证见 **[docs/NATIVE_AUDIO_HANDOVER.md](NATIVE_AUDIO_HANDOVER.md)**。
+
+### 模式二：`L2-Plugin`（可选 · 挂载任意未修改官方原版 2.9B，C++20 / Python 均支持）
+
+使用任意官方原版 RWKV-7 2.9B 权重 + 44 MB 热插拔插件（不修改官方底座权重、跨版本兼容，主对话走 SenseVoice 四头 CTC 文本）：
 
 ```bash
 # C++20 便携包 / 源码编译版（国内网络可追加 --hf-endpoint https://hf-mirror.com）
@@ -49,7 +74,7 @@ python scripts/setup.py --config configs/phase2_plugin.yaml --download-l2 --l2-v
 
 > 程序检测到 `bundle_dir` 中存在 `ctrl_head.npz` 与 `ctrl_init_state.pth` 时，自动激活 `[L2-Plugin]`。
 
-### 模式二：`L2-Hybrid`（LoRA 合并整权重，无需自备官方底座，C++20 / Python 均支持）
+### 模式三：`L2-Hybrid`（旧版 LoRA 合并整权重，无需自备官方底座，C++20 / Python 均支持）
 
 1. **下载权重**：
    - Python 一键拉取（约 3.3 GB，包含 `rwkv7-g1n-2.9b-l2-w8a16.rwkvq` 与 `local_bundle/`）：
@@ -70,7 +95,7 @@ python scripts/setup.py --config configs/phase2_plugin.yaml --download-l2 --l2-v
    ./scripts/run_server.sh --config configs/phase2_l2.yaml
    ```
 
-### 模式三：`L2-Pure`（端到端纯音频无 ASR，Python 研究原型支持）
+### 模式四：`L2-Pure`（端到端纯音频无 ASR，Python 研究原型支持）
 
 复用 `L2-Hybrid` 下载好的合并权重与 `local_bundle/`，新建或编辑 `configs/phase2_l2.local.yaml`：
 
@@ -80,31 +105,6 @@ duplex:
 ```
 
 随后通过 Python 端启动：`./scripts/run_server.sh --config configs/phase2_l2.yaml`（Windows 使用 `.\scripts\run_server.ps1 -Config configs/phase2_l2.yaml`）。
-
-### 模式四：`Native Audio-In`（零-ASR 连续音频向量直喂主模型，C++20 支持）
-
-主对话状态直接接收 `NativeAudioAdapter` 输出的连续声学向量（跳过 CTC 文本输入），同时复用 44 MB `L2-Plugin` 实时控场与 `< 1 ms` 回滚。
-
-1. **前置依赖**：确保已执行 `./rwkv-duplex --download-plugin` 拉取 SenseVoice ONNX 与 44 MB `L2-Plugin`（推荐再执行 `--download-tts matcha`）。
-2. **获取原生音频权重**：从 HuggingFace 仓库 `native_audio_v2/` 下载 `rwkv7-g1n-2.9b-native-audio-v2.1.1-w8a16.rwkvq` 与 `native_audio_adapter.npz`（放到**任意目录**均可，不强制走 YAML）。
-3. **启动方式（二选一，均不需要修改受 Git 追踪的 YAML）**：
-
-```bash
-# 方式 1（推荐）：命令行直接指定模型与适配器路径
-# 注：--config configs/phase2_native_audio.yaml 用于加载训练对齐的 system_prompt（无 [情绪:...] 标签提示）与采样参数
-./rwkv-duplex --config configs/phase2_native_audio.yaml \
-  --model /path/to/rwkv7-g1n-2.9b-native-audio-v2.1.1-w8a16.rwkvq \
-  --native-adapter /path/to/native_audio_adapter.npz
-
-# 方式 2：放入约定目录 checkpoints/g1n-2.9b-native-audio/，直接按 YAML 默认路径启动（免敲长参数）
-# （该目录自动发现 .rwkvq/.pth，兼容 v2.1.1 与 v1 归档文件名；不会误捞 models/ 下的官方底座）
-./rwkv-duplex --config configs/phase2_native_audio.yaml
-```
-
-> - **能否省略 `--config`？** 可以。直接运行 `./rwkv-duplex --model <...> --native-adapter <...>` 同样会开启 `Native Audio-In`（底层默认加载 `configs/phase2_plugin.yaml`），但会沿用 `phase2_plugin.yaml` 的提示词与采样参数，效果建议配合 `--config configs/phase2_native_audio.yaml`。
-> - **严格路径校验**：启动前会校验模型与 `native_audio_adapter.npz` 是否存在，缺失时直接报错退出（不会静默退化回 CTC 模式）。若将 `native_audio_adapter.npz` 放入 `local_bundle/` 且未显式指定 `phase2_native_adapter_path`，程序也会自动发现启用。
-> - **与 `configs/local.yaml` 共存提示**：若之前在全局 `configs/local.yaml` 中写过其他模式的 `rwkv.model_path`，使用方式 2 时会被 `local.yaml` 覆盖（启动时会打印警告）；建议通过方式 1 传 `--model`，或将各模式权重路径分别写入 `configs/<profile>.local.yaml`。
-> - v2.1.1 在线冻结 G1n KL 自蒸馏训练与评测记录见 **[docs/NATIVE_AUDIO_V2_PLAN.md](NATIVE_AUDIO_V2_PLAN.md)**；零-PyTorch 合并量化与 `c3_native_audio_test` 端到端验证见 **[docs/NATIVE_AUDIO_HANDOVER.md](NATIVE_AUDIO_HANDOVER.md)**。
 
 ### 模式五：`Phase 1` 工程基座（无需 Phase 2 插件包，C++20 / Python 均支持）
 
@@ -196,29 +196,35 @@ CLI 路径参数优先级最高，相对路径优先按**当前工作目录 (CWD
 
 ## 4. 从源码编译纯 C++20 引擎与打包
 
-先克隆未修改的上游 **[RWKV-Infer4CUDA](https://github.com/Nice0o0/RWKV-Infer4CUDA)**（0 行代码改动）并准备 **[ONNX Runtime C++ SDK 1.20.1](https://github.com/microsoft/onnxruntime/releases)**；如需启用本地离线 Matcha / Kokoro TTS，可额外下载纯 Apache-2.0 的 **[sherpa-onnx v2.0.4](https://github.com/k2-fsa/sherpa-onnx/releases/tag/v2.0.4)** C API 动态库（可选，未传 `-DSHERPA_ONNX_ROOT` 时仅启用 Edge-TTS）。
+仓库已通过 Git 子模块内置未修改的 **[Alic-Li/rwkv_lightning_cuda](https://github.com/Alic-Li/rwkv_lightning_cuda)**（`third_party/rwkv_lightning_cuda`，同时支持 NVIDIA CUDA 与 AMD ROCm/HIP），克隆时带上 `--recursive` 即可自动就绪（若已普通克隆，执行 `git submodule update --init --recursive`）。同时保留 **[RWKV-Infer4CUDA](https://github.com/Nice0o0/RWKV-Infer4CUDA)** 作为可选纯 CUDA 后端（传 `-DRWKV_USE_LIGHTNING=OFF -DRWKV_INFER_ROOT=/path/to/RWKV-Infer4CUDA` 切换）。
 
-### Windows (Visual Studio 2022 + vcpkg + CUDA 12.x)
+构建前置 SDK：准备 **[ONNX Runtime C++ SDK 1.20.1](https://github.com/microsoft/onnxruntime/releases)**；如需启用本地离线 Matcha / Kokoro TTS，额外下载纯 Apache-2.0 的 **[sherpa-onnx v2.0.4](https://github.com/k2-fsa/sherpa-onnx/releases/tag/v2.0.4)** C API 动态库（可选，未传 `-DSHERPA_ONNX_ROOT` 时仅启用 Edge-TTS）。
+
+### Windows (Visual Studio 2022 + vcpkg + CUDA 12.x/13.x)
 
 安装 vcpkg 依赖：`eigen3`、`libdatachannel[core,srtp,ws]`、`opus`、`nlohmann-json`、`yaml-cpp`、`jsoncpp`、`sqlite3`、`openssl`、`zlib`（triplet `x64-windows`）。
 
 ```powershell
+# 默认自动使用子模块 third_party/rwkv_lightning_cuda（CUDA）
 cmake -S cpp -B cpp/build -G "Visual Studio 17 2022" -A x64 `
   -DCMAKE_TOOLCHAIN_FILE=/path/to/vcpkg/scripts/buildsystems/vcpkg.cmake `
-  -DRWKV_INFER_ROOT=/path/to/RWKV-Infer4CUDA `
+  -DCMAKE_CXX_FLAGS="/Zc:preprocessor /EHsc /utf-8" `
+  -DCMAKE_CUDA_FLAGS="-Xcompiler=/Zc:preprocessor" `
   -DONNXRUNTIME_ROOT=/path/to/onnxruntime-win-x64-1.20.1 `
   -DSHERPA_ONNX_ROOT=/path/to/sherpa-onnx-v2.0.4-win-x64-shared-MD-Release-lib
 cmake --build cpp/build --config Release --target rwkv-duplex -j 8
+
+# （可选）切换为 RWKV-Infer4CUDA 后端：追加 -DRWKV_USE_LIGHTNING=OFF -DRWKV_INFER_ROOT=/path/to/RWKV-Infer4CUDA
 
 # 打包零 Python / 零 CUDA Toolkit 依赖的绿色便携压缩包
 .\scripts\package_cpp_win.ps1 -SherpaOnnxRoot /path/to/sherpa-onnx-v2.0.4-win-x64-shared-MD-Release-lib -Zip
 ```
 
-### Linux (Ubuntu 22.04 / 24.04, CMake >= 3.24)
+### Linux (NVIDIA CUDA · Ubuntu 22.04 / 24.04, CMake >= 3.24)
 
 ```bash
+# 默认自动使用子模块 third_party/rwkv_lightning_cuda（可选传 -DRWKV_USE_LIGHTNING=OFF -DRWKV_INFER_ROOT=... 切回 RWKV-Infer4CUDA）
 cmake -S cpp -B cpp/build -DCMAKE_BUILD_TYPE=Release \
-  -DRWKV_INFER_ROOT=/path/to/RWKV-Infer4CUDA \
   -DONNXRUNTIME_ROOT=/opt/onnxruntime \
   -DSHERPA_ONNX_ROOT=/opt/sherpa-onnx
 cmake --build cpp/build --target rwkv-duplex -j"$(nproc)"
@@ -227,11 +233,33 @@ cmake --build cpp/build --target rwkv-duplex -j"$(nproc)"
 SHERPA_ONNX_ROOT=/opt/sherpa-onnx bash scripts/package_cpp_linux.sh
 ```
 
+### Linux (AMD ROCm / HIP · Ubuntu 22.04 / 24.04, ROCm 6.4+)
+
+```bash
+cmake -S cpp -B cpp/build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_PREFIX_PATH=/opt/rocm \
+  -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++ \
+  -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ \
+  -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm \
+  -DCMAKE_HIP_ARCHITECTURES="gfx1100;gfx1101;gfx1102;gfx1200;gfx1201;gfx90a;gfx942" \
+  -DRWKV_GPU_BACKEND=HIP \
+  -DONNXRUNTIME_ROOT=/opt/onnxruntime \
+  -DSHERPA_ONNX_ROOT=/opt/sherpa-onnx
+cmake --build cpp/build-hip --target rwkv-duplex -j"$(nproc)"
+
+# 打包带 $ORIGIN/lib:/opt/rocm/lib RPATH 的 ROCm 便携归档（自动排除宿主机 /opt/rocm 大体积运行时库）
+RWKV_GPU_BACKEND=HIP SHERPA_ONNX_ROOT=/opt/sherpa-onnx \
+  bash scripts/package_cpp_linux.sh cpp/build-hip release/rwkv-duplex-linux-x64-rocm
+```
+
 ### Linux Docker 一键部署
 
 ```bash
-# 将官方 RWKV-7 .rwkvq 放入 ./models（插件自动或手动放入 ./checkpoints）
+# NVIDIA CUDA（默认走子模块 rwkv_lightning_cuda；可加 --build-arg RWKV_USE_LIGHTNING=OFF 切回 RWKV-Infer4CUDA）
 docker compose up --build
+
+# AMD ROCm / HIP
+docker build -f Dockerfile.rocm -t rwkv-duplex-rocm .
 # 浏览器访问 http://127.0.0.1:8765
 ```
 
@@ -242,13 +270,15 @@ docker compose up --build
 适合需要修改训练管线、评测模型或二次开发 Python 原型的开发者（本地推理端零 PyTorch 依赖）：
 
 ```bash
-# 1. 克隆并安装依赖
-git clone https://github.com/Nice0o0/RWKV-Full-Duplex.git && cd RWKV-Full-Duplex
+# 1. 克隆（含 rwkv_lightning_cuda 子模块）并安装依赖
+git clone --recursive https://github.com/Nice0o0/RWKV-Full-Duplex.git && cd RWKV-Full-Duplex
 python -m venv .venv
 .\.venv\Scripts\pip.exe install -e ".[dev,speech]"   # Linux: ./.venv/bin/pip install -e ".[dev,speech]"
 
-# 2. 编译原生 C++/CUDA 桥接库（dll_path: "auto" 自动定位）
-cmake -S native -B native/build -DCMAKE_BUILD_TYPE=Release -DRWKV_INFER_ROOT=/path/to/RWKV-Infer4CUDA
+# 2. 编译原生 C++/CUDA/HIP 桥接库（默认走子模块 rwkv_lightning_cuda；dll_path: "auto" 自动定位）
+cmake -S native -B native/build -DCMAKE_BUILD_TYPE=Release
+# AMD ROCm 平台追加：-DRWKV_GPU_BACKEND=HIP -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++ -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++
+# 可选切回 RWKV-Infer4CUDA：-DRWKV_USE_LIGHTNING=OFF -DRWKV_INFER_ROOT=/path/to/RWKV-Infer4CUDA
 cmake --build native/build --config Release --parallel
 
 # 3. 拉取插件 / 权重并配置模型路径 & 体检
@@ -276,4 +306,4 @@ python scripts/eval_l2_plugin_local.py \
 
 仓库采用根目录 `VERSION` 文件自动驱动版本号与 GitHub Releases：
 - 仅修改代码或文档并推送至 `main`（不修改 `VERSION`）时，GitHub Actions 仅执行几秒钟的版本校验并自动跳过重编译与重复发版；
-- 需要发版时，只需将根目录 `VERSION` 更新为新语义化版本号（如 `0.2.1`）随代码推送到 `main`，Action 会自动完成 Windows/Linux 双平台构建、冒烟校验 `rwkv-duplex --version`、自动为该 commit 打上 `v0.2.1` Tag 并发布 GitHub Release。
+- 需要发版时，只需将根目录 `VERSION` 更新为新语义化版本号（如 `0.6.1`）随代码推送到 `main`，Action 会自动基于 `third_party/rwkv_lightning_cuda` 子模块完成 **Windows x64 CUDA / Linux x64 CUDA / Linux x64 AMD ROCm** 三平台构建、冒烟校验 `rwkv-duplex --version`、自动为该 commit 打上 `v0.6.1` Tag 并发布 GitHub Release（手动触发 `workflow_dispatch` 时可选切换 `rwkv_backend: infer4cuda` 以及自定义 `cuda_archs` / `hip_archs`）。

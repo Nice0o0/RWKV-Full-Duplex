@@ -12,12 +12,28 @@
 #include <type_traits>
 #include <vector>
 
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#if defined(RWKV_USE_LIGHTNING) || \
+    (!defined(RWKV_USE_INFER4CUDA) && defined(__has_include) && \
+     __has_include("rwkv/runtime/rwkv_server_backend.hpp"))
+#  define RWKV_DUPLEX_BACKEND_LIGHTNING 1
+#  include "rwkv/runtime/rwkv_gpu_runtime.hpp"
+#  include "rwkv/inference/rwkv_sampler.hpp"
+#  include "rwkv/inference/rwkv_tokenizer.hpp"
+#  include "rwkv/runtime/rwkv_server_backend.hpp"
+#else
+#  define RWKV_DUPLEX_BACKEND_LIGHTNING 0
+#  if defined(__has_include) && __has_include("rwkv/runtime/gpu_runtime.hpp")
+#    include "rwkv/runtime/gpu_runtime.hpp"
+#  else
+#    include <cuda_fp16.h>
+#    include <cuda_runtime.h>
+#  endif
+#  include "rwkv/inference/sampler.hpp"
+#  include "rwkv/inference/tokenizer.hpp"
+#  include "rwkv/runtime/model_backend.hpp"
+#endif
 
-#include "rwkv/inference/sampler.hpp"
-#include "rwkv/inference/tokenizer.hpp"
-#include "rwkv/runtime/model_backend.hpp"
+static_assert(sizeof(half) == sizeof(uint16_t), "GPU half must be 16-bit IEEE 754");
 
 namespace {
 
@@ -320,7 +336,7 @@ RWKV_DUPLEX_API int32_t rwkv_duplex_state_reset(
     state->penalties.penalties.zero("reset sampler penalties");
     state->logits.values.zero("reset logits");
     state->has_logits = false;
-    require_cuda_ok(cudaStreamSynchronize(0), "sync state reset");
+    require_cuda_ok(cudaStreamSynchronize(nullptr), "sync state reset");
     return 0;
   } catch (const std::exception& e) {
     set_error(e.what());
@@ -336,7 +352,7 @@ RWKV_DUPLEX_API int32_t rwkv_duplex_state_reset_sampler(
       throw std::runtime_error("null state");
     }
     state->penalties.penalties.zero("reset sampler penalties");
-    require_cuda_ok(cudaStreamSynchronize(0), "sync sampler reset");
+    require_cuda_ok(cudaStreamSynchronize(nullptr), "sync sampler reset");
     return 0;
   } catch (const std::exception& e) {
     set_error(e.what());
@@ -635,7 +651,7 @@ RWKV_DUPLEX_API int32_t rwkv_duplex_sample(
     }
 
     rwkv7_server::GenerateOptions opts;
-    opts.temperature = temperature > 0.0 ? temperature : 1e-5;
+    opts.temperature = std::clamp(temperature > 0.0 ? temperature : 0.001, 0.001, 1000.0);
     opts.top_k = temperature <= 0.0 ? 1 : std::max<int32_t>(1, top_k);
     opts.top_p = top_p;
     opts.alpha_presence = alpha_presence;
@@ -786,7 +802,7 @@ RWKV_DUPLEX_API int32_t rwkv_duplex_ring_capture(
     const auto& gs = src_state->gen_state;
 
     // Order D2H copies after any pending work on legacy stream 0
-    require_cuda_ok(cudaEventRecord(ring->order_event, 0), "record compute event");
+    require_cuda_ok(cudaEventRecord(ring->order_event, nullptr), "record compute event");
     require_cuda_ok(
         cudaStreamWaitEvent(ring->copy_stream, ring->order_event, 0),
         "wait compute event on copy stream");
@@ -871,7 +887,7 @@ RWKV_DUPLEX_API int32_t rwkv_duplex_ring_restore(
     const auto t0 = std::chrono::steady_clock::now();
     auto& gs = dst_state->gen_state;
 
-    require_cuda_ok(cudaEventRecord(ring->order_event, 0), "record pre-restore event");
+    require_cuda_ok(cudaEventRecord(ring->order_event, nullptr), "record pre-restore event");
     require_cuda_ok(
         cudaStreamWaitEvent(ring->copy_stream, ring->order_event, 0),
         "wait pre-restore event");

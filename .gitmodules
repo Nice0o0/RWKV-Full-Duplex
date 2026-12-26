@@ -1,0 +1,3 @@
+[submodule "third_party/rwkv_lightning_cuda"]
+	path = third_party/rwkv_lightning_cuda
+	url = https://github.com/Alic-Li/rwkv_lightning_cuda.git
