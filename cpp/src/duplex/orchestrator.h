@@ -36,6 +36,8 @@ class AudioOutputSink {
       const float* pcm_f32, size_t n, int sample_rate, int turn_id, int snapshot_id) = 0;
   virtual void flush(int turn_id, const std::string& reason) = 0;
   virtual double get_sent_pts_ms() const = 0;
+  virtual double get_idle_since_last_audio_ms() const { return 0.0; }
+  virtual void mark_turn_audio_complete() {}
   virtual bool is_playing() const = 0;
 };
 
@@ -143,6 +145,7 @@ class DuplexOrchestrator {
     std::atomic<bool> cancel{false};
     std::atomic<bool> gen_done{false};
     std::atomic<bool> tts_done{false};
+    std::atomic<bool> completed{false};
     double started_at_ms = 0.0;
     bool first_audio_sent = false;
     std::string preferred_tts_lang;
@@ -290,6 +293,9 @@ class DuplexOrchestrator {
   std::shared_ptr<SenseVoiceFrontend> frontend_;
   std::shared_ptr<ControlHead> ctrl_head_;
   bool l2_hybrid_ = false;
+
+  // Serializes turn transitions, barge-in rollbacks, resets, and TTS swaps across audio & DC threads
+  std::recursive_mutex turn_op_mu_;
 
   // Orchestrator state (protected by ctrl_mu_)
   mutable std::mutex ctrl_mu_;

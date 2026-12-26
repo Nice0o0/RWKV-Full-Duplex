@@ -471,7 +471,7 @@ int main(int argc, char** argv) {
     // Verify RWKV-Infer4CUDA >= 0.1.1 TokenHistory decay_sampler() does not corrupt FP16 {presence, count}
     if (use_gpu) {
       auto st = engine->create_state();
-      auto prompt_toks = engine->encode("User: 2+2等于几？只回答阿拉伯数字。\n\nAssistant: ");
+      auto prompt_toks = engine->encode("User: 2+2等于几？只回答阿拉伯数字。\n\nAssistant:");
       engine->forward_prefill(*st, prompt_toks, 128);
       SamplingParams sp_greedy;
       sp_greedy.temperature = 0.0;

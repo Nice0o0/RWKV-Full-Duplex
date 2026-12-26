@@ -39,6 +39,8 @@ class WebRtcAudioOutputSink final : public AudioOutputSink {
       const float* pcm_f32, size_t n, int sample_rate, int turn_id, int snapshot_id) override;
   void flush(int turn_id, const std::string& reason) override;
   double get_sent_pts_ms() const override;
+  double get_idle_since_last_audio_ms() const override;
+  void mark_turn_audio_complete() override;
   bool is_playing() const override;
 
  private:
@@ -49,6 +51,10 @@ class WebRtcAudioOutputSink final : public AudioOutputSink {
     double end_pts_ms = 0.0;
   };
 
+  double exact_queued_pts_ms_locked() const {
+    return queued_audio_pts_ms_ +
+           (static_cast<double>(pending_pcm_.size()) * 1000.0) / static_cast<double>(kSampleRate);
+  }
   void pacing_loop();
 
   OpusEncoder* encoder_ = nullptr;
@@ -57,12 +63,15 @@ class WebRtcAudioOutputSink final : public AudioOutputSink {
   uint8_t opus_pt_ = 111;
   std::vector<int16_t> pending_pcm_;  // Continuous carry-over buffer (prevents mid-word zero-padding!)
   std::deque<QueuedFrame> queue_;
-  double queued_audio_pts_ms_ = 0.0;
+  double queued_audio_pts_ms_ = 0.0;  // End PTS of complete 20ms frames queued so far
   double sent_audio_pts_ms_ = 0.0;
   uint32_t rtp_timestamp_ = 0;
   bool playback_active_ = false;
+  bool turn_audio_complete_ = false;
+  bool has_sent_audio_ = false;
   std::chrono::steady_clock::time_point first_queued_at_{};
   std::chrono::steady_clock::time_point last_enqueued_at_{};
+  std::chrono::steady_clock::time_point last_audio_sent_at_{};
 
   std::atomic<bool> stop_{false};
   std::thread pacing_thread_;

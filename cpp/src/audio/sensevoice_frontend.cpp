@@ -214,12 +214,35 @@ bool SenseVoiceRichResult::is_non_speech_noise() const {
 
 std::string SenseVoiceRichResult::format_llm_prompt_text(bool enable_emotion_tags) const {
   if (!enable_emotion_tags || text.empty()) return text;
+  static const std::unordered_map<std::string, std::string> kEmotionEnMap = {
+      {"<|HAPPY|>", "happy"},
+      {"<|SAD|>", "sad"},
+      {"<|ANGRY|>", "angry"},
+      {"<|FEARFUL|>", "fearful"},
+      {"<|DISGUSTED|>", "disgusted"},
+      {"<|SURPRISED|>", "surprised"},
+  };
+  static const std::unordered_map<std::string, std::string> kEventEnMap = {
+      {"<|Laughter|>", "laughter"},
+      {"<|Cry|>", "crying"},
+      {"<|Sing|>", "singing"},
+  };
+  const bool use_en = (lang_code() == "en");
   std::string tags;
-  if (auto it = kEmotionZhMap.find(emotion); it != kEmotionZhMap.end()) {
-    tags += "[\xE6\x83\x85\xE7\xBB\xAA:" + it->second + "]";  // [情绪:...]
-  }
-  if (auto it = kEventZhMap.find(event); it != kEventZhMap.end()) {
-    tags += "[" + it->second + "]";
+  if (use_en) {
+    if (auto it = kEmotionEnMap.find(emotion); it != kEmotionEnMap.end()) {
+      tags += "[Emotion:" + it->second + "]";
+    }
+    if (auto it = kEventEnMap.find(event); it != kEventEnMap.end()) {
+      tags += "[" + it->second + "]";
+    }
+  } else {
+    if (auto it = kEmotionZhMap.find(emotion); it != kEmotionZhMap.end()) {
+      tags += "[\xE6\x83\x85\xE7\xBB\xAA:" + it->second + "]";  // [情绪:...]
+    }
+    if (auto it = kEventZhMap.find(event); it != kEventZhMap.end()) {
+      tags += "[" + it->second + "]";
+    }
   }
   if (tags.empty()) return text;
   return tags + " " + text;

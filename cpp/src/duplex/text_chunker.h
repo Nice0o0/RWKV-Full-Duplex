@@ -18,6 +18,8 @@ class StreamingTextChunker {
   std::string flush();
   void strip_role_markers();
   void reset();
+  const std::string& pending_text() const { return buffer_; }
+  bool in_think() const { return in_think_; }
 
   static bool has_speakable_content(const std::string& text);
   static size_t utf8_char_count(const std::string& s);

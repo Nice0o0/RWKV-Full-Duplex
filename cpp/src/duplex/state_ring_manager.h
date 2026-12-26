@@ -76,10 +76,22 @@ class StateRingManager {
       const std::string& full_generated_text = "",
       bool restore_sampler_penalties = false);
 
+  bool restore_snapshot(
+      int snapshot_id,
+      RwkvState& dst_state,
+      bool restore_sampler_penalties = true,
+      bool invalidate_after = false);
+
+  bool invalidate_snapshot(int snapshot_id);
+
   void clear();
   RingStats stats() const;
 
  private:
+  std::optional<StateSnapshotMeta> find_snapshot_for_pts_locked(
+      double played_ms, std::optional<int> turn_id) const;
+  void invalidate_future_locked(int turn_id, int after_snapshot_id);
+
   std::unique_ptr<RwkvRingPool> pool_;
   int capacity_ = 64;
   mutable std::mutex mu_;

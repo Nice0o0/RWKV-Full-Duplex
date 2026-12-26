@@ -95,18 +95,20 @@ std::pair<double, double> WebRtcAudioOutputSink::enqueue_audio(
     const float* pcm_f32, size_t n, int sample_rate, int turn_id, int snapshot_id) {
   if (!pcm_f32 || n == 0) {
     std::lock_guard<std::mutex> lk(mu_);
-    return {queued_audio_pts_ms_, queued_audio_pts_ms_};
+    const double cur = exact_queued_pts_ms_locked();
+    return {cur, cur};
   }
 
   auto pcm_48k = resample_mono_f32(pcm_f32, n, sample_rate, kSampleRate);
   std::lock_guard<std::mutex> lk(mu_);
-  const double start_pts = queued_audio_pts_ms_;
+  const double start_pts = exact_queued_pts_ms_locked();
 
   const auto now_tp = std::chrono::steady_clock::now();
   if (!playback_active_ && queue_.empty() && pending_pcm_.empty()) {
     first_queued_at_ = now_tp;
   }
   last_enqueued_at_ = now_tp;
+  turn_audio_complete_ = false;
 
   // Append into continuous carry-over buffer so arbitrary chunk lengths (e.g. MP3 576-sample frames)
   // NEVER inject zero-padded silence gaps in the middle of words!
@@ -133,7 +135,7 @@ std::pair<double, double> WebRtcAudioOutputSink::enqueue_audio(
     pending_pcm_.erase(pending_pcm_.begin(), pending_pcm_.begin() + static_cast<std::ptrdiff_t>(consumed));
   }
 
-  return {start_pts, queued_audio_pts_ms_};
+  return {start_pts, exact_queued_pts_ms_locked()};
 }
 
 void WebRtcAudioOutputSink::flush(int /*turn_id*/, const std::string& /*reason*/) {
@@ -141,12 +143,28 @@ void WebRtcAudioOutputSink::flush(int /*turn_id*/, const std::string& /*reason*/
   queue_.clear();
   pending_pcm_.clear();
   playback_active_ = false;
+  turn_audio_complete_ = false;
   queued_audio_pts_ms_ = sent_audio_pts_ms_;
 }
 
 double WebRtcAudioOutputSink::get_sent_pts_ms() const {
   std::lock_guard<std::mutex> lk(mu_);
   return sent_audio_pts_ms_;
+}
+
+double WebRtcAudioOutputSink::get_idle_since_last_audio_ms() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  if (!has_sent_audio_ || !queue_.empty() || !pending_pcm_.empty()) {
+    return 0.0;
+  }
+  return std::chrono::duration<double, std::milli>(
+             std::chrono::steady_clock::now() - last_audio_sent_at_)
+      .count();
+}
+
+void WebRtcAudioOutputSink::mark_turn_audio_complete() {
+  std::lock_guard<std::mutex> lk(mu_);
+  turn_audio_complete_ = true;
 }
 
 bool WebRtcAudioOutputSink::is_playing() const {
@@ -184,27 +202,35 @@ void WebRtcAudioOutputSink::pacing_loop() {
         auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                               std::chrono::steady_clock::now() - first_queued_at_)
                               .count();
-        if (playback_active_ || queue_.size() >= 4 || elapsed_ms >= 80) {
+        if (playback_active_ || queue_.size() >= 4 || turn_audio_complete_ || elapsed_ms >= 80) {
           playback_active_ = true;
           const auto& item = queue_.front();
           pcm = item.pcm;
           sent_audio_pts_ms_ = item.end_pts_ms;
+          last_audio_sent_at_ = std::chrono::steady_clock::now();
+          has_sent_audio_ = true;
           queue_.pop_front();
         }
       } else if (!pending_pcm_.empty()) {
-        // Flush final <20ms tail ONLY after no new chunks arrived for >= 80ms (genuine end of speech)
+        // Flush final <20ms tail immediately on end-of-turn or after >= 80ms idle
         auto idle_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                            std::chrono::steady_clock::now() - last_enqueued_at_)
                            .count();
-        if (idle_ms >= 80) {
+        if (turn_audio_complete_ || idle_ms >= 80) {
+          const double tail_ms =
+              (static_cast<double>(pending_pcm_.size()) * 1000.0) / static_cast<double>(kSampleRate);
           std::memcpy(pcm.data(), pending_pcm_.data(), pending_pcm_.size() * sizeof(int16_t));
           pending_pcm_.clear();
-          queued_audio_pts_ms_ += static_cast<double>(kFrameMs);
+          queued_audio_pts_ms_ += tail_ms;
           sent_audio_pts_ms_ = queued_audio_pts_ms_;
+          last_audio_sent_at_ = std::chrono::steady_clock::now();
+          has_sent_audio_ = true;
           playback_active_ = false;
+          turn_audio_complete_ = false;
         }
       } else {
         playback_active_ = false;
+        turn_audio_complete_ = false;
       }
     }
 

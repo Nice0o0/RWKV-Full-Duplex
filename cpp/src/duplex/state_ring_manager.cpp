@@ -66,9 +66,8 @@ bool StateRingManager::bind_audio_pts(int snapshot_id, double start_pts_ms, doub
   return true;
 }
 
-std::optional<StateSnapshotMeta> StateRingManager::find_snapshot_for_pts(
+std::optional<StateSnapshotMeta> StateRingManager::find_snapshot_for_pts_locked(
     double played_ms, std::optional<int> turn_id) const {
-  std::lock_guard<std::mutex> lock(mu_);
   std::vector<StateSnapshotMeta> candidates;
   for (const auto& s : slots_) {
     if (s.has_value() && (!turn_id.has_value() || s->turn_id == *turn_id)) {
@@ -98,20 +97,36 @@ std::optional<StateSnapshotMeta> StateRingManager::find_snapshot_for_pts(
   return candidates.front();
 }
 
+void StateRingManager::invalidate_future_locked(int turn_id, int after_snapshot_id) {
+  for (auto& s : slots_) {
+    if (s.has_value() && s->turn_id == turn_id && s->snapshot_id > after_snapshot_id) {
+      id_to_slot_.erase(s->snapshot_id);
+      s.reset();
+    }
+  }
+}
+
+std::optional<StateSnapshotMeta> StateRingManager::find_snapshot_for_pts(
+    double played_ms, std::optional<int> turn_id) const {
+  std::lock_guard<std::mutex> lock(mu_);
+  return find_snapshot_for_pts_locked(played_ms, turn_id);
+}
+
 std::optional<RollbackResult> StateRingManager::rollback_to_pts(
     double played_ms,
     RwkvState& dst_state,
     std::optional<int> turn_id,
     const std::string& full_generated_text,
     bool restore_sampler_penalties) {
-  auto meta_opt = find_snapshot_for_pts(played_ms, turn_id);
-  if (!meta_opt.has_value()) return std::nullopt;
-
-  StateSnapshotMeta meta = *meta_opt;
+  StateSnapshotMeta meta;
   double dma_ms = 0.0;
   {
     std::lock_guard<std::mutex> lock(mu_);
+    auto meta_opt = find_snapshot_for_pts_locked(played_ms, turn_id);
+    if (!meta_opt.has_value()) return std::nullopt;
+    meta = *meta_opt;
     dma_ms = pool_->restore(meta.slot_index, dst_state, restore_sampler_penalties);
+    invalidate_future_locked(meta.turn_id, meta.snapshot_id);
     last_restore_ms_ = dma_ms;
     restore_ms_sum_ += dma_ms;
     restore_count_ += 1;
@@ -133,7 +148,10 @@ std::optional<RollbackResult> StateRingManager::rollback_to_pts(
   std::string kept = rtrim_ws(meta.committed_text);
   std::string full = rtrim_ws(full_generated_text);
   std::string discarded;
-  if (full.size() >= kept.size() && full.compare(0, kept.size(), kept) == 0) {
+  if (full.empty()) {
+    // Preserve snapshot's committed_text when caller has no full_generated_text
+    discarded.clear();
+  } else if (full.size() >= kept.size() && full.compare(0, kept.size(), kept) == 0) {
     discarded = ltrim_nl(full.substr(kept.size()));
   } else if (kept.size() >= full.size() && kept.compare(0, full.size(), full) == 0) {
     // Entire generated reply was already spoken & kept -> nothing discarded
@@ -149,6 +167,40 @@ std::optional<RollbackResult> StateRingManager::rollback_to_pts(
   }
 
   return RollbackResult{std::move(meta), dma_ms, played_ms, std::move(kept), std::move(discarded)};
+}
+
+bool StateRingManager::restore_snapshot(
+    int snapshot_id,
+    RwkvState& dst_state,
+    bool restore_sampler_penalties,
+    bool invalidate_after) {
+  std::lock_guard<std::mutex> lock(mu_);
+  auto it = id_to_slot_.find(snapshot_id);
+  if (it == id_to_slot_.end()) return false;
+  auto& slot = slots_[it->second];
+  if (!slot.has_value() || slot->snapshot_id != snapshot_id) return false;
+  const int slot_idx = slot->slot_index;
+  const double dma_ms = pool_->restore(slot_idx, dst_state, restore_sampler_penalties);
+  last_restore_ms_ = dma_ms;
+  restore_ms_sum_ += dma_ms;
+  restore_count_ += 1;
+  if (invalidate_after) {
+    id_to_slot_.erase(it);
+    slot.reset();
+  }
+  return true;
+}
+
+bool StateRingManager::invalidate_snapshot(int snapshot_id) {
+  std::lock_guard<std::mutex> lock(mu_);
+  auto it = id_to_slot_.find(snapshot_id);
+  if (it == id_to_slot_.end()) return false;
+  auto& slot = slots_[it->second];
+  if (slot.has_value() && slot->snapshot_id == snapshot_id) {
+    slot.reset();
+  }
+  id_to_slot_.erase(it);
+  return true;
 }
 
 void StateRingManager::clear() {

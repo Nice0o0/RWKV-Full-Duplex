@@ -20,6 +20,7 @@ constexpr int kTokNewline = 11;          // RWKV World vocab "\n"
 constexpr int kTokSpace = 33;            // RWKV World vocab " "
 constexpr int kTokDoubleNewline = 261;   // RWKV World vocab "\n\n"
 constexpr int kTokRwkvUser = 24281;      // RWKV World vocab "User"
+constexpr int kTokRwkvSystem = 40812;    // RWKV World vocab "System"
 
 // Official BlinkDL RWKV-7 G1/World multi-turn QA format (RWKV7-G1x-templates.txt):
 //   "System: xxx\n\nUser: xxx\n\nAssistant: xxx\n\nUser: xxx\n\nAssistant:"
@@ -40,6 +41,32 @@ std::string ltrim_ws(const std::string& s) {
   size_t a = 0;
   while (a < s.size() && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
   return s.substr(a);
+}
+
+// Strip complete `<think>...</think>` blocks and any in-progress `<think>...` tail
+// so spontaneous G1 thinking never leaks into UI subtitles or triggers premature EOT.
+std::string strip_think_blocks_for_display(const std::string& raw) {
+  std::string out;
+  out.reserve(raw.size());
+  size_t pos = 0;
+  while (pos < raw.size()) {
+    const size_t open = raw.find("<think>", pos);
+    if (open == std::string::npos) {
+      out.append(raw, pos, raw.size() - pos);
+      break;
+    }
+    out.append(raw, pos, open - pos);
+    const size_t close = raw.find("</think>", open + 7);
+    if (close == std::string::npos) {
+      break;  // Still inside an unclosed <think> block
+    }
+    pos = close + 8;
+  }
+  size_t stray = 0;
+  while ((stray = out.find("</think>", stray)) != std::string::npos) {
+    out.erase(stray, 8);
+  }
+  return out;
 }
 
 // Official BlinkDL clean_txt(): normalize CRLF -> LF, collapse >=2 newlines to single '\n', strip edges.
@@ -243,6 +270,7 @@ void DuplexOrchestrator::initialize() {
 
 void DuplexOrchestrator::set_tts_backend(std::shared_ptr<TtsBackend> new_tts) {
   if (!new_tts) return;
+  std::lock_guard<std::recursive_mutex> op_lk(turn_op_mu_);
   cancel_active_turn("switch_tts_backend");
   {
     std::lock_guard<std::mutex> lk(tts_mu_);
@@ -382,7 +410,9 @@ double DuplexOrchestrator::get_effective_played_ms() const {
   if (client_buffer_ms_.has_value() && (now - client_buffer_updated_ms_) < 500.0) {
     jitter = *client_buffer_ms_;
   }
-  return std::max(0.0, sent_pts - jitter);
+  const double idle_ms = std::max(0.0, sink_.get_idle_since_last_audio_ms());
+  const double effective_jitter = std::max(0.0, jitter - idle_ms);
+  return std::max(0.0, sent_pts - effective_jitter);
 }
 
 void DuplexOrchestrator::set_pid_gate_enabled(bool enabled) {
@@ -413,6 +443,7 @@ bool DuplexOrchestrator::has_recent_nearfield_speech(double now_ms, double windo
 }
 
 void DuplexOrchestrator::reset_session() {
+  std::lock_guard<std::recursive_mutex> op_lk(turn_op_mu_);
   cancel_active_turn("session_reset");
   {
     std::lock_guard<std::mutex> lk(ctrl_mu_);
@@ -592,6 +623,7 @@ void DuplexOrchestrator::process_audio_frame(const float* pcm_16k_f32, size_t n,
     std::lock_guard<std::mutex> lk(ctrl_mu_);
     if (fsm_.state() == DuplexState::SPEAKING && active_turn_ != nullptr &&
         active_turn_->gen_done.load() && active_turn_->tts_done.load() && !sink_.is_playing()) {
+      active_turn_->completed.store(true);
       finished_turn = std::move(active_turn_);
       fsm_.transition(DuplexState::IDLE, "playback_completed");
     } else if (fsm_.state() == DuplexState::LISTENING) {
@@ -819,10 +851,12 @@ void DuplexOrchestrator::process_phase2_hybrid_audio_frame(
     if (evaluate_short_burst && ready_slices.empty()) {
       std::vector<float> ov_copy;
       double ov_sil = 0.0;
+      int overlap_turn_id = 0;
       {
         std::lock_guard<std::mutex> lk(ctrl_mu_);
         ov_copy = l2_overlap_pcm_;
         ov_sil = l2_overlap_silence_ms_;
+        overlap_turn_id = turn_counter_;
       }
       SenseVoiceRichResult rich_ov;
       std::vector<uint16_t> native_ov_embeds;
@@ -842,16 +876,29 @@ void DuplexOrchestrator::process_phase2_hybrid_audio_frame(
         auto res = arbitrator_.evaluate_overlap(
             static_cast<double>(ov_copy.size()) / 16.0, ov_sil, overlap_text);
         if (res.verdict == ArbitrationVerdict::BARGE_IN) {
-          std::vector<float> carried;
+          std::lock_guard<std::recursive_mutex> op_lk(turn_op_mu_);
+          bool still_same_speaking_turn = false;
+          bool already_idle = false;
           {
             std::lock_guard<std::mutex> lk(ctrl_mu_);
-            carried = std::move(l2_overlap_pcm_);
+            const DuplexState cur_st = fsm_.state();
+            still_same_speaking_turn =
+                (turn_counter_ == overlap_turn_id &&
+                 (cur_st == DuplexState::SPEAKING || cur_st == DuplexState::ARBITRATING));
+            already_idle = (turn_counter_ == overlap_turn_id && cur_st == DuplexState::IDLE);
             l2_overlap_pcm_.clear();
             l2_pcm_buf_.clear();
             l2_overlap_inc_slices_ = 0;
+            l2_overlap_silence_ms_ = 0.0;
           }
-          execute_barge_in_rollback("l2_barge_in:" + res.reason);
-          run_gpu([this]() { reset_l2_ctrl_state_gpu(); });
+          if (!still_same_speaking_turn && !already_idle) {
+            return;
+          }
+          if (still_same_speaking_turn) {
+            execute_barge_in_rollback("l2_barge_in:" + res.reason);
+          } else {
+            run_gpu([this]() { reset_l2_ctrl_state_gpu(); });
+          }
           std::string llm_text = rich_ov.format_llm_prompt_text(cfg_.duplex.phase2_use_rich_tags);
           std::string tts_lang = (cfg_.duplex.phase2_use_rich_tags &&
                                   StreamingTextChunker::utf8_char_count(overlap_text) >= 4)
@@ -865,6 +912,7 @@ void DuplexOrchestrator::process_phase2_hybrid_audio_frame(
       std::lock_guard<std::mutex> lk(ctrl_mu_);
       l2_overlap_pcm_.clear();
       l2_pcm_buf_.clear();
+      l2_overlap_silence_ms_ = 0.0;
       return;
     }
 
@@ -874,12 +922,14 @@ void DuplexOrchestrator::process_phase2_hybrid_audio_frame(
         std::vector<float> ov_copy;
         double ov_sil = 0.0;
         int inc_slices = 0;
+        int overlap_turn_id = 0;
         {
           std::lock_guard<std::mutex> lk(ctrl_mu_);
           l2_overlap_inc_slices_ += 1;
           inc_slices = l2_overlap_inc_slices_;
           ov_copy = l2_overlap_pcm_;
           ov_sil = l2_overlap_silence_ms_;
+          overlap_turn_id = turn_counter_;
         }
 
         SenseVoiceRichResult rich_ov;
@@ -919,17 +969,25 @@ void DuplexOrchestrator::process_phase2_hybrid_audio_frame(
 
         if (res.verdict == ArbitrationVerdict::BARGE_IN ||
             (inc_slices >= 2 && StreamingTextChunker::utf8_char_count(clean_norm) >= 2)) {
+          std::lock_guard<std::recursive_mutex> op_lk(turn_op_mu_);
           std::vector<float> carried;
+          bool still_same_speaking_turn = false;
           {
             std::lock_guard<std::mutex> lk(ctrl_mu_);
+            const DuplexState cur_st = fsm_.state();
+            still_same_speaking_turn =
+                (turn_counter_ == overlap_turn_id &&
+                 (cur_st == DuplexState::SPEAKING || cur_st == DuplexState::ARBITRATING));
             carried = std::move(l2_overlap_pcm_);
             l2_overlap_pcm_.clear();
             l2_pcm_buf_.clear();
             l2_overlap_inc_slices_ = 0;
+            l2_overlap_silence_ms_ = 0.0;
+          }
+          if (!still_same_speaking_turn) {
+            break;
           }
           execute_barge_in_rollback("l2_barge_in:" + res.reason);
-          // Reset L2 control state back to fresh ctrl_init_state so post-barge-in LISTENING never drifts
-          run_gpu([this]() { reset_l2_ctrl_state_gpu(); });
           int next_tid = 0;
           {
             std::lock_guard<std::mutex> lk(ctrl_mu_);
@@ -1052,15 +1110,23 @@ void DuplexOrchestrator::handle_browser_asr_transcript(
       return;
     }
     if (res.verdict == ArbitrationVerdict::BARGE_IN || is_final) {
+      std::lock_guard<std::recursive_mutex> op_lk(turn_op_mu_);
+      bool still_speaking = false;
       {
         std::lock_guard<std::mutex> lk(ctrl_mu_);
-        arbitrate_start_wall_ms_ = now;
-        clear_browser_partial_state();
+        still_speaking = (fsm_.state() == DuplexState::SPEAKING ||
+                          fsm_.state() == DuplexState::ARBITRATING);
+        if (still_speaking) {
+          arbitrate_start_wall_ms_ = now;
+          clear_browser_partial_state();
+        }
       }
-      execute_barge_in_rollback("browser_barge_in:" + res.reason);
+      if (still_speaking) {
+        execute_barge_in_rollback("browser_barge_in:" + res.reason);
+      }
       if (is_final) {
         trigger_assistant_turn(clean);
-      } else {
+      } else if (still_speaking) {
         std::lock_guard<std::mutex> lk(ctrl_mu_);
         browser_partial_text_ = clean;
         browser_partial_updated_ms_ = now;
@@ -1097,6 +1163,7 @@ void DuplexOrchestrator::handle_browser_asr_transcript(
 }
 
 std::optional<RollbackResult> DuplexOrchestrator::force_barge_in(const std::string& new_user_text) {
+  std::lock_guard<std::recursive_mutex> op_lk(turn_op_mu_);
   {
     std::lock_guard<std::mutex> lk(ctrl_mu_);
     arbitrate_start_wall_ms_ = steady_now_ms();
@@ -1107,7 +1174,9 @@ std::optional<RollbackResult> DuplexOrchestrator::force_barge_in(const std::stri
     trigger_assistant_turn(clean);
   } else {
     std::lock_guard<std::mutex> lk(ctrl_mu_);
-    fsm_.transition(DuplexState::IDLE, "manual_barge_in_stopped");
+    if (fsm_.state() != DuplexState::IDLE) {
+      fsm_.transition(DuplexState::IDLE, "manual_barge_in_stopped");
+    }
   }
   return rb;
 }
@@ -1156,8 +1225,21 @@ std::shared_ptr<DuplexOrchestrator::TurnContext> DuplexOrchestrator::cancel_acti
 }
 
 std::optional<RollbackResult> DuplexOrchestrator::execute_barge_in_rollback(const std::string& reason) {
+  std::lock_guard<std::recursive_mutex> op_lk(turn_op_mu_);
   {
     std::lock_guard<std::mutex> lk(ctrl_mu_);
+    const DuplexState cur_st = fsm_.state();
+    const bool turn_active = (active_turn_ != nullptr && !active_turn_->completed.load());
+    const bool has_interruptible_turn =
+        turn_active || cur_st == DuplexState::SPEAKING || cur_st == DuplexState::ARBITRATING;
+    // Always clear any pending L2 overlap buffers (covers manual/browser barge-in too)
+    l2_overlap_pcm_.clear();
+    l2_pcm_buf_.clear();
+    l2_overlap_inc_slices_ = 0;
+    l2_overlap_silence_ms_ = 0.0;
+    if (!has_interruptible_turn) {
+      return std::nullopt;
+    }
     fsm_.transition(DuplexState::ROLLING_BACK, reason);
   }
   const double played_ms = get_effective_played_ms();
@@ -1175,7 +1257,11 @@ std::optional<RollbackResult> DuplexOrchestrator::execute_barge_in_rollback(cons
   }
 
   auto rb = run_gpu([&]() {
-    return ring_.rollback_to_pts(played_ms, *state_, turn_id, full_gen, true);
+    auto res = ring_.rollback_to_pts(played_ms, *state_, turn_id, full_gen, true);
+    if (l2_hybrid_) {
+      reset_l2_ctrl_state_gpu();
+    }
+    return res;
   });
   if (auto t = get_tts()) t->warmup_async();
 
@@ -1214,6 +1300,8 @@ void DuplexOrchestrator::trigger_assistant_turn(
     const std::string& preferred_tts_lang,
     std::vector<uint16_t> native_audio_embeds_f16,
     int native_audio_tokens) {
+  std::lock_guard<std::recursive_mutex> op_lk(turn_op_mu_);
+  if (closed_.load()) return;
   cancel_active_turn("superseded_by_new_turn");
 
   int turn_id = 0;
@@ -1410,7 +1498,18 @@ void DuplexOrchestrator::generate_turn_worker(
     std::vector<int> cur_opening_toks;
     cur_opening_toks.reserve(20);
     std::string raw_text;   // Exact verbatim decoded token stream inside RWKV-7 state (starts with ' ')
-    std::string full_text;  // Leading-whitespace-trimmed text for UI bubble & karaoke alignment
+    std::string full_text;  // Think-stripped & leading-whitespace-trimmed text for UI bubble & karaoke
+    size_t emitted_full_pos = 0;
+    int pre_nl_snap_id = -1;
+    size_t pre_nl_raw_len = 0;
+
+    auto release_pre_nl_snap = [&]() {
+      if (pre_nl_snap_id >= 0) {
+        ring_.invalidate_snapshot(pre_nl_snap_id);
+        pre_nl_snap_id = -1;
+        pre_nl_raw_len = 0;
+      }
+    };
 
     auto is_stop_tok = [&](int tok) {
       return std::find(sampling.stop_tokens.begin(), sampling.stop_tokens.end(), tok) !=
@@ -1485,31 +1584,55 @@ void DuplexOrchestrator::generate_turn_worker(
 
     for (int step = 0; step < sampling.max_tokens_per_turn; ++step) {
       if (turn->cancel.load() || closed_.load()) break;
-      const bool has_spoken = !full_text.empty();
+      const bool in_think = chunker.in_think();
+      const bool has_spoken =
+          !in_think && !full_text.empty() && StreamingTextChunker::has_speakable_content(full_text);
       const bool prev_ends_nl = (!raw_text.empty() && raw_text.back() == '\n');
 
       struct StepOut {
         int tok = 0;
         bool stop = false;
+        bool rolled_back_pre_nl = false;
         double ms = 0.0;
       };
       auto out = run_gpu([&]() -> StepOut {
         const double t0 = steady_now_ms();
         int tok = engine_.sample(*state_, sampling);
-        // Stop cleanly BEFORE feeding "\n\n" (tok 261), second "\n", or "\nUser" into RNN state!
-        // This guarantees the state ends right after the assistant's final sentence with zero
-        // stray trailing newlines polluting the next turn's "\n\nUser: " separator.
+        // Stop cleanly BEFORE feeding "\n\n" (tok 261), second "\n", or "\nUser"/"\nSystem" into RNN state!
+        // Only treat "\n\n" / second "\n" as EOT after visible speakable content (never after <think> alone).
         if (is_stop_tok(tok) ||
             (has_spoken && tok == kTokDoubleNewline) ||
-            (prev_ends_nl && (tok == kTokNewline || tok == kTokRwkvUser))) {
-          return {tok, true, steady_now_ms() - t0};
+            (prev_ends_nl && has_spoken && tok == kTokNewline) ||
+            (prev_ends_nl && !in_think && (tok == kTokRwkvUser || tok == kTokRwkvSystem))) {
+          bool rolled = false;
+          if (prev_ends_nl && pre_nl_snap_id >= 0) {
+            rolled = ring_.restore_snapshot(pre_nl_snap_id, *state_, true, true);
+            pre_nl_snap_id = -1;
+          }
+          return {tok, true, rolled, steady_now_ms() - t0};
+        }
+        // Snapshot right before feeding a single '\n' outside <think> so any subsequent
+        // role marker ("\nAssistant:", "\nUser:", "\nSystem:") can roll back GPU state cleanly.
+        if (tok == kTokNewline && !in_think && !prev_ends_nl) {
+          if (pre_nl_snap_id >= 0) {
+            ring_.invalidate_snapshot(pre_nl_snap_id);
+          }
+          auto anchor = ring_.capture(
+              *state_, -1, engine_.get_elapsed(*state_), "", false, false, ctx_after_open + raw_text);
+          pre_nl_snap_id = anchor.snapshot_id;
+          pre_nl_raw_len = raw_text.size();
         }
         engine_.forward_decode(*state_, tok);
-        return {tok, false, steady_now_ms() - t0};
+        return {tok, false, false, steady_now_ms() - t0};
       });
 
       if (turn->cancel.load() || closed_.load()) break;
       if (out.stop) {
+        if (out.rolled_back_pre_nl && pre_nl_raw_len <= raw_text.size()) {
+          raw_text.resize(pre_nl_raw_len);
+          pre_nl_raw_len = 0;
+          full_text = ltrim_ws(strip_think_blocks_for_display(raw_text));
+        }
         while (!full_text.empty() && full_text.back() == '\n') full_text.pop_back();
         chunker.strip_role_markers();
         {
@@ -1533,22 +1656,55 @@ void DuplexOrchestrator::generate_turn_worker(
       }
       pending_ids.clear();
       raw_text += piece;
-      full_text = ltrim_ws(raw_text);
+      full_text = ltrim_ws(strip_think_blocks_for_display(raw_text));
 
-      // Guard against explicit role-turn markers
+      // Guard against explicit role-turn markers (outside <think> blocks)
+      const size_t last_open_think = raw_text.rfind("<think>");
+      const size_t last_close_think = raw_text.rfind("</think>");
+      const bool inside_think_now =
+          (last_open_think != std::string::npos &&
+           (last_close_think == std::string::npos || last_close_think < last_open_think));
       bool role_stop = false;
-      static constexpr std::array<const char*, 5> kRoleMarkers = {
-          "\nUser:", "\nAssistant:", "\nSystem:", "\nUser", "\nAssistant",
-      };
-      for (const char* marker : kRoleMarkers) {
-        auto pos = full_text.find(marker);
-        if (pos != std::string::npos) {
-          full_text.resize(pos);
-          while (!full_text.empty() && full_text.back() == '\n') full_text.pop_back();
-          chunker.strip_role_markers();
-          role_stop = true;
-          break;
+      if (!inside_think_now) {
+        static constexpr std::array<const char*, 6> kRoleMarkers = {
+            "\nUser:", "\nAssistant:", "\nSystem:", "\nUser", "\nAssistant", "\nSystem",
+        };
+        for (const char* marker : kRoleMarkers) {
+          auto pos = full_text.find(marker);
+          if (pos != std::string::npos) {
+            if (pre_nl_snap_id >= 0) {
+              const int snap_to_restore = pre_nl_snap_id;
+              pre_nl_snap_id = -1;
+              run_gpu([&]() { ring_.restore_snapshot(snap_to_restore, *state_, true, true); });
+              if (pre_nl_raw_len <= raw_text.size()) {
+                raw_text.resize(pre_nl_raw_len);
+              }
+              pre_nl_raw_len = 0;
+              full_text = ltrim_ws(strip_think_blocks_for_display(raw_text));
+            } else {
+              full_text.resize(pos);
+              auto raw_pos = raw_text.find(marker);
+              if (raw_pos != std::string::npos) raw_text.resize(raw_pos);
+            }
+            while (!full_text.empty() && full_text.back() == '\n') full_text.pop_back();
+            while (!raw_text.empty() && raw_text.back() == '\n') raw_text.pop_back();
+            // Rebuild chunker cleanly so partial role tokens (e.g. "Ass" after a flushed '\n')
+            // are never leaked to TTS via chunker.flush().
+            chunker.reset();
+            if (emitted_full_pos < full_text.size()) {
+              std::string rem = trim_copy(full_text.substr(emitted_full_pos));
+              if (!rem.empty() && StreamingTextChunker::has_speakable_content(rem)) {
+                chunker.feed(rem);
+              }
+            }
+            role_stop = true;
+            break;
+          }
         }
+      }
+      // Release unused pre-newline anchor once text moves safely past any role marker length
+      if (!role_stop && pre_nl_snap_id >= 0 && raw_text.size() > pre_nl_raw_len + 14) {
+        release_pre_nl_snap();
       }
 
       std::string committed_now;
@@ -1559,15 +1715,32 @@ void DuplexOrchestrator::generate_turn_worker(
       }
       if (role_stop) break;
 
-      std::string spec = (full_text.size() >= committed_now.size())
-                             ? full_text.substr(committed_now.size())
-                             : std::string{};
-      emit_json(make_transcript_json("assistant", turn->turn_id, false, committed_now, spec));
+      if (!full_text.empty()) {
+        std::string spec = (full_text.size() >= committed_now.size())
+                               ? full_text.substr(committed_now.size())
+                               : std::string{};
+        emit_json(make_transcript_json("assistant", turn->turn_id, false, committed_now, spec));
+      }
 
       auto clauses = chunker.feed(piece);
       for (auto& clause : clauses) {
         if (turn->cancel.load()) break;
-        std::string snap_text = trim_copy(full_text);
+        // Align snap_text strictly to the emitted clause boundary (never leaking chunker.pending_text())
+        std::string snap_text;
+        const size_t found = full_text.find(clause, emitted_full_pos);
+        if (found != std::string::npos) {
+          emitted_full_pos = found + clause.size();
+          snap_text = trim_copy(full_text.substr(0, emitted_full_pos));
+        } else {
+          const std::string& pending = chunker.pending_text();
+          if (!pending.empty() && full_text.size() >= pending.size() &&
+              full_text.compare(full_text.size() - pending.size(), pending.size(), pending) == 0) {
+            snap_text = trim_copy(full_text.substr(0, full_text.size() - pending.size()));
+          } else {
+            snap_text = trim_copy(full_text);
+          }
+          emitted_full_pos = std::max(emitted_full_pos, snap_text.size());
+        }
         std::string snap_ctx = ctx_after_open + raw_text;
         auto snap = run_gpu([&]() {
           return ring_.capture(*state_, turn->turn_id, engine_.get_elapsed(*state_), snap_text,
@@ -1582,6 +1755,8 @@ void DuplexOrchestrator::generate_turn_worker(
         enqueue_prefetch_clause(std::move(clause), snap.snapshot_id, std::move(snap_text));
       }
     }
+
+    release_pre_nl_snap();
 
     if (!turn->cancel.load() && !closed_.load()) {
       std::string tail = chunker.flush();
@@ -1613,7 +1788,7 @@ void DuplexOrchestrator::generate_turn_worker(
         emit_latency_metrics(turn->turn_id, std::nullopt, std::nullopt, decode_ms_total / gen_tokens);
       }
     }
-    if (!cur_opening_toks.empty()) {
+    if (!turn->cancel.load() && !closed_.load() && !cur_opening_toks.empty()) {
       std::lock_guard<std::mutex> lk(ctrl_mu_);
       last_assistant_opening_tokens_ = std::move(cur_opening_toks);
     }
@@ -1715,6 +1890,10 @@ void DuplexOrchestrator::tts_turn_worker(std::shared_ptr<TurnContext> turn) {
   }
   drain_and_join_remaining();
 
+  if (!turn->cancel.load() && !closed_.load()) {
+    // Flush any sub-20ms trailing PCM buffered in the WebRTC sink so the final word is never clipped
+    sink_.mark_turn_audio_complete();
+  }
   turn->tts_done.store(true);
 
   if (!turn->cancel.load() && !closed_.load()) {
@@ -1733,6 +1912,7 @@ void DuplexOrchestrator::tts_turn_worker(std::shared_ptr<TurnContext> turn) {
       {
         std::lock_guard<std::mutex> lk(ctrl_mu_);
         if (active_turn_.get() == turn.get()) {
+          turn->completed.store(true);
           fsm_.transition(DuplexState::IDLE, "playback_completed");
         }
       }
@@ -1770,7 +1950,8 @@ void DuplexOrchestrator::wait_active_turn_done(int timeout_ms) {
       std::lock_guard<std::mutex> lk(ctrl_mu_);
       t = active_turn_;
     }
-    if (!t || (t->gen_done.load() && t->tts_done.load() && !sink_.is_playing())) {
+    if (closed_.load() || !t || t->completed.load() ||
+        (t->cancel.load() && t->gen_done.load() && t->tts_done.load())) {
       return;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -1779,7 +1960,10 @@ void DuplexOrchestrator::wait_active_turn_done(int timeout_ms) {
 
 void DuplexOrchestrator::close() {
   if (closed_.exchange(true)) return;
-  cancel_active_turn("session_closed");
+  {
+    std::lock_guard<std::recursive_mutex> op_lk(turn_op_mu_);
+    cancel_active_turn("session_closed");
+  }
 
   // Clean up GPU states on GPU worker thread before stopping it
   if (gpu_thread_.joinable()) {
