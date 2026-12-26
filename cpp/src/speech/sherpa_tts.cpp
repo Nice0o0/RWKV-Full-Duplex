@@ -69,17 +69,34 @@ bool has_speakable_tts_chars(const std::string& s) {
   const auto* p = reinterpret_cast<const unsigned char*>(s.data());
   const size_t n = s.size();
   for (size_t i = 0; i < n;) {
+    uint32_t cp = 0;
     if ((p[i] & 0x80) == 0) {
-      if (std::isalnum(p[i])) return true;
+      cp = p[i];
       i += 1;
+      if (std::isalnum(static_cast<unsigned char>(cp))) return true;
     } else if ((p[i] & 0xE0) == 0xC0 && i + 1 < n) {
+      cp = ((p[i] & 0x1F) << 6) | (p[i + 1] & 0x3F);
       i += 2;
+      // Latin-1 Supplement / Latin Extended / Greek / Cyrillic / Hebrew / Arabic letters
+      if ((cp >= 0x00C0 && cp <= 0x024F && cp != 0x00D7 && cp != 0x00F7) ||
+          (cp >= 0x0370 && cp <= 0x052F)) {
+        return true;
+      }
     } else if ((p[i] & 0xF0) == 0xE0 && i + 2 < n) {
-      uint32_t cp = ((p[i] & 0x0F) << 12) | ((p[i + 1] & 0x3F) << 6) | (p[i + 2] & 0x3F);
-      if ((cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3400 && cp <= 0x4DBF)) return true;
+      cp = ((p[i] & 0x0F) << 12) | ((p[i + 1] & 0x3F) << 6) | (p[i + 2] & 0x3F);
       i += 3;
+      // CJK Unified/Ext-A, Japanese Hiragana/Katakana, Korean Hangul, Fullwidth ASCII digits/letters
+      if ((cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3400 && cp <= 0x4DBF) ||
+          (cp >= 0x3041 && cp <= 0x30FF) || (cp >= 0xAC00 && cp <= 0xD7AF) ||
+          (cp >= 0xFF10 && cp <= 0xFF19) || (cp >= 0xFF21 && cp <= 0xFF3A) ||
+          (cp >= 0xFF41 && cp <= 0xFF5A)) {
+        return true;
+      }
     } else if ((p[i] & 0xF8) == 0xF0 && i + 3 < n) {
+      cp = ((p[i] & 0x07) << 18) | ((p[i + 1] & 0x3F) << 12) | ((p[i + 2] & 0x3F) << 6) |
+           (p[i + 3] & 0x3F);
       i += 4;
+      if (cp >= 0x20000 && cp <= 0x2FA1F) return true;  // CJK Ext B+
     } else {
       i += 1;
     }
@@ -113,15 +130,72 @@ std::string normalize_local_tts_text(const std::string& raw, bool is_zh) {
     }
   };
 
-  // Strip OOV quotes/markdown/brackets that sherpa-onnx Matcha skips and logs as OOV
+  // Convert curly right apostrophe inside English contractions (e.g. don’t -> don't) before stripping quotes
+  {
+    const std::string curly = "\xE2\x80\x99";  // ’ (U+2019)
+    size_t pos = 0;
+    while ((pos = out.find(curly, pos)) != std::string::npos) {
+      const bool left_alpha = (pos > 0 && std::isalpha(static_cast<unsigned char>(out[pos - 1])));
+      const bool right_alpha =
+          (pos + curly.size() < out.size() &&
+           std::isalpha(static_cast<unsigned char>(out[pos + curly.size()])));
+      if (left_alpha && right_alpha) {
+        out.replace(pos, curly.size(), "'");
+        pos += 1;
+      } else {
+        pos += curly.size();
+      }
+    }
+  }
+
+  // Strip OOV quotes/markdown/brackets that sherpa-onnx Matcha skips and logs as OOV,
+  // while preserving inner ASCII apostrophes inside English contractions (don't, I'm, it's)
   for (const char* sym : {"“", "”", "‘", "’", "《", "》", "【", "】", "（", "）", "—", "–",
-                          "\"", "'", "`", "*", "#", "_", "<", ">", "[", "]", "{", "}", "(", ")"}) {
+                          "\"", "`", "*", "#", "_", "<", ">", "[", "]", "{", "}", "(", ")"}) {
     replace_all(sym, " ");
+  }
+  for (size_t i = 0; i < out.size(); ++i) {
+    if (out[i] == '\'') {
+      const bool left_alpha = (i > 0 && std::isalpha(static_cast<unsigned char>(out[i - 1])));
+      const bool right_alpha = (i + 1 < out.size() && std::isalpha(static_cast<unsigned char>(out[i + 1])));
+      if (!(left_alpha && right_alpha)) {
+        out[i] = ' ';
+      }
+    }
   }
 
   // Handle C++ before replacing '+' so "C++" reads cleanly instead of "C加加" confusion
   replace_all("C++", is_zh ? " c 加加 " : " c plus plus ");
   replace_all("c++", is_zh ? " c 加加 " : " c plus plus ");
+
+  // Context-aware '-' handling: preserve minus/negative sign for numbers while spacing word hyphens
+  {
+    std::string rebuilt;
+    rebuilt.reserve(out.size() + 16);
+    for (size_t i = 0; i < out.size(); ++i) {
+      if (out[i] != '-') {
+        rebuilt.push_back(out[i]);
+        continue;
+      }
+      // Look at nearest non-space character on each side
+      size_t l = i;
+      while (l > 0 && (out[l - 1] == ' ' || out[l - 1] == '\t')) --l;
+      size_t r = i + 1;
+      while (r < out.size() && (out[r] == ' ' || out[r] == '\t')) ++r;
+      const bool prev_digit = (l > 0 && std::isdigit(static_cast<unsigned char>(out[l - 1])));
+      const bool next_digit = (r < out.size() && std::isdigit(static_cast<unsigned char>(out[r])));
+      const bool next_digit_adj = (i + 1 < out.size() && std::isdigit(static_cast<unsigned char>(out[i + 1])));
+      const bool prev_alpha = (i > 0 && std::isalpha(static_cast<unsigned char>(out[i - 1])));
+      if (prev_digit && next_digit) {
+        rebuilt += is_zh ? "减" : " minus ";
+      } else if (next_digit_adj && !prev_alpha && !prev_digit) {
+        rebuilt += is_zh ? "负" : " minus ";
+      } else {
+        rebuilt.push_back(' ');
+      }
+    }
+    out = std::move(rebuilt);
+  }
 
   if (is_zh) {
     replace_all("℃", "摄氏度");
@@ -133,7 +207,6 @@ std::string normalize_local_tts_text(const std::string& raw, bool is_zh) {
     replace_all("÷", "除以");
     replace_all("=", "等于");
     replace_all("+", "加");
-    replace_all("-", " ");
   } else {
     replace_all("℃", " degrees celsius");
     replace_all("°C", " degrees celsius");
@@ -141,7 +214,7 @@ std::string normalize_local_tts_text(const std::string& raw, bool is_zh) {
     replace_all("×", " times ");
     replace_all("÷", " divided by ");
     replace_all("=", " equals ");
-    replace_all("-", " ");
+    replace_all("+", " plus ");
   }
 
   // Expand common tech acronyms / compound names into lowercase lexicon-valid words/letters
@@ -428,6 +501,14 @@ void SherpaLocalTtsBackend::clear_cache() {
     old.swap(SharedEngine::cache());
   }
 #endif
+}
+
+std::string SherpaLocalTtsBackend::normalize_text_for_tts(const std::string& raw, bool is_zh) {
+  return normalize_local_tts_text(raw, is_zh);
+}
+
+bool SherpaLocalTtsBackend::has_speakable_text(const std::string& s) {
+  return has_speakable_tts_chars(s);
 }
 
 SherpaLocalTtsBackend::SherpaLocalTtsBackend(

@@ -184,3 +184,21 @@ def test_fsm_transitions_and_prompt_formatter() -> None:
     # Triple-newline guard when prior_context already ends with '\n' or '\n\n'
     assert fmt.format_user_only("继续", has_prior_context=True, prior_context="Assistant: 好\n") == "\nUser: 继续"
     assert fmt.format_user_only("继续", has_prior_context=True, prior_context="Assistant: 好\n\n") == "User: 继续"
+
+
+def test_bilingual_arbitrator_backchannel_and_word_bounded_keywords() -> None:
+    from rwkv_duplex.config import TurnTakingConfig
+    from rwkv_duplex.core.arbitrator import ArbitrationVerdict, Phase1Arbitrator
+
+    arb = Phase1Arbitrator(TurnTakingConfig())
+    # English multi-word backchannels (including UI "uh-huh, yeah") must NOT falsely barge-in
+    for phrase in ("uh-huh, yeah", "okay, right", "yeah, sure", "got it, ok", "i see, okay"):
+        res = arb.evaluate_overlap(220.0, 200.0, phrase)
+        assert res.verdict == ArbitrationVerdict.BACKCHANNEL, f"{phrase} -> {res}"
+
+    # "no" keyword must be word-bounded so "know" / "nothing" / "not bad" never false-trigger!
+    res_know = arb.evaluate_overlap(120.0, 0.0, "I know")
+    assert not res_know.reason.startswith("explicit_barge_in_keyword")
+    res_no = arb.evaluate_overlap(120.0, 0.0, "no, wait a minute")
+    assert res_no.verdict == ArbitrationVerdict.BARGE_IN
+    assert res_no.reason.startswith("explicit_barge_in_keyword")

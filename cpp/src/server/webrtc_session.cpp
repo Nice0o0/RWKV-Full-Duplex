@@ -308,7 +308,15 @@ WebRtcSession::WebRtcSession(
       cfg_.speech.vad_backend,
       cfg_.duplex.turn_taking.vad_speech_threshold,
       cfg_.duplex.turn_taking.rms_speech_threshold);
-  auto tts = create_tts_backend(cfg_.speech, cfg_.root_dir);
+  std::unique_ptr<TtsBackend> tts;
+  try {
+    tts = create_tts_backend(cfg_.speech, cfg_.root_dir);
+  } catch (const std::exception& tts_exc) {
+    std::cerr << "[" << session_id_ << "] Requested TTS '" << cfg_.speech.tts_backend
+              << "' unavailable (" << tts_exc.what() << "); falling back to Edge-TTS.\n";
+    cfg_.speech.tts_backend = "edge";
+    tts = create_tts_backend(cfg_.speech, cfg_.root_dir);
+  }
 
   std::shared_ptr<SenseVoiceFrontend> fe;
   std::shared_ptr<ControlHead> head;
@@ -365,7 +373,11 @@ WebRtcSession::~WebRtcSession() {
 }
 
 void WebRtcSession::setup_track(const std::shared_ptr<rtc::Track>& track, uint8_t opus_pt) {
-  audio_track_ = track;
+  {
+    std::lock_guard<std::mutex> lk(dc_mu_);
+    if (closed_.load()) return;
+    audio_track_ = track;
+  }
 
   auto desc = track->description();
   desc.clearSSRCs();
@@ -386,21 +398,25 @@ void WebRtcSession::setup_track(const std::shared_ptr<rtc::Track>& track, uint8_
   packetizer->addToChain(depacketizer);
   track->setMediaHandler(packetizer);
 
-  track->onOpen([this, track, opus_pt]() {
-    std::cout << "[" << session_id_ << "] Audio track OPEN (mid=" << track->mid()
+  auto weak_self = weak_from_this();
+  track->onOpen([weak_self, track, opus_pt]() {
+    auto self = weak_self.lock();
+    if (!self || self->closed_.load()) return;
+    std::cout << "[" << self->session_id_ << "] Audio track OPEN (mid=" << track->mid()
               << ", pt=" << static_cast<int>(opus_pt) << ")\n";
-    out_sink_.attach_track(track, opus_pt);
+    self->out_sink_.attach_track(track, opus_pt);
   });
 
-  track->onFrame([this](rtc::binary data, rtc::FrameInfo /*info*/) {
-    if (closed_.load() || data.empty()) return;
+  track->onFrame([weak_self](rtc::binary data, rtc::FrameInfo /*info*/) {
+    auto self = weak_self.lock();
+    if (!self || self->closed_.load() || data.empty()) return;
     {
-      std::lock_guard<std::mutex> lk(in_mu_);
-      if (in_packets_.size() < 200) {  // Cap queue at ~4s to prevent unbounded lag
-        in_packets_.push_back(std::move(data));
+      std::lock_guard<std::mutex> lk(self->in_mu_);
+      if (self->in_packets_.size() < 200) {  // Cap queue at ~4s to prevent unbounded lag
+        self->in_packets_.push_back(std::move(data));
       }
     }
-    in_cv_.notify_one();
+    self->in_cv_.notify_one();
   });
 }
 
@@ -431,30 +447,47 @@ WebRtcSession::AnswerResult WebRtcSession::accept_offer(
     }
   });
 
-  pc_->onStateChange([this](rtc::PeerConnection::State state) {
-    std::cout << "[" << session_id_ << "] WebRTC state: " << state << std::endl;
+  auto weak_self = weak_from_this();
+  pc_->onStateChange([weak_self](rtc::PeerConnection::State state) {
+    auto self = weak_self.lock();
+    if (!self) return;
+    std::cout << "[" << self->session_id_ << "] WebRTC state: " << state << std::endl;
+    if (state == rtc::PeerConnection::State::Failed ||
+        state == rtc::PeerConnection::State::Closed) {
+      if (!self->closed_.load()) {
+        // Close asynchronously off libdatachannel's callback thread to prevent self-join deadlock
+        std::thread([self]() { self->close(); }).detach();
+      }
+    }
   });
 
-  pc_->onIceStateChange([this](rtc::PeerConnection::IceState state) {
-    std::cout << "[" << session_id_ << "] ICE state: " << state << std::endl;
+  pc_->onIceStateChange([weak_self](rtc::PeerConnection::IceState state) {
+    auto self = weak_self.lock();
+    if (!self) return;
+    std::cout << "[" << self->session_id_ << "] ICE state: " << state << std::endl;
   });
 
-  pc_->onDataChannel([this](std::shared_ptr<rtc::DataChannel> dc) {
-    std::cout << "[" << session_id_ << "] DataChannel connected: " << dc->label() << std::endl;
+  pc_->onDataChannel([weak_self](std::shared_ptr<rtc::DataChannel> dc) {
+    auto self = weak_self.lock();
+    if (!self || self->closed_.load()) return;
+    std::cout << "[" << self->session_id_ << "] DataChannel connected: " << dc->label() << std::endl;
     {
-      std::lock_guard<std::mutex> lk(dc_mu_);
-      dc_ = dc;
+      std::lock_guard<std::mutex> lk(self->dc_mu_);
+      self->dc_ = dc;
     }
     auto info_sent = std::make_shared<std::atomic<bool>>(false);
-    auto send_once = [this, info_sent]() {
-      if (!info_sent->exchange(true) && !closed_.load() && orchestrator_) {
-        orchestrator_->emit_session_info();
+    auto send_once = [weak_self, info_sent]() {
+      auto s = weak_self.lock();
+      if (s && !info_sent->exchange(true) && !s->closed_.load() && s->orchestrator_) {
+        s->orchestrator_->emit_session_info();
       }
     };
     dc->onOpen(send_once);
-    dc->onMessage([this](rtc::message_variant msg) {
-      if (auto* s = std::get_if<std::string>(&msg)) {
-        enqueue_dc_message(*s);
+    dc->onMessage([weak_self](rtc::message_variant msg) {
+      auto s = weak_self.lock();
+      if (!s || s->closed_.load()) return;
+      if (auto* str = std::get_if<std::string>(&msg)) {
+        s->enqueue_dc_message(*str);
       }
     });
     if (dc->isOpen()) {
@@ -462,10 +495,12 @@ WebRtcSession::AnswerResult WebRtcSession::accept_offer(
     }
   });
 
-  pc_->onTrack([this, negotiated_opus_pt](std::shared_ptr<rtc::Track> track) {
+  pc_->onTrack([weak_self, negotiated_opus_pt](std::shared_ptr<rtc::Track> track) {
+    auto self = weak_self.lock();
+    if (!self || self->closed_.load()) return;
     if (track && track->description().type() == "audio") {
-      std::cout << "[" << session_id_ << "] Negotiated audio track (mid=" << track->mid() << ")\n";
-      setup_track(track, negotiated_opus_pt);
+      std::cout << "[" << self->session_id_ << "] Negotiated audio track (mid=" << track->mid() << ")\n";
+      self->setup_track(track, negotiated_opus_pt);
     }
   });
 
@@ -639,6 +674,27 @@ void WebRtcSession::close() {
   cmd_cv_.notify_all();
   out_sink_.stop();
 
+  std::shared_ptr<rtc::DataChannel> old_dc;
+  std::shared_ptr<rtc::Track> old_track;
+  {
+    std::lock_guard<std::mutex> lk(dc_mu_);
+    old_dc = std::move(dc_);
+    old_track = std::move(audio_track_);
+  }
+  if (old_dc) {
+    try {
+      old_dc->resetCallbacks();
+      old_dc->close();
+    } catch (...) {
+    }
+  }
+  if (old_track) {
+    try {
+      old_track->resetCallbacks();
+      old_track->close();
+    } catch (...) {
+    }
+  }
   if (pc_) {
     try {
       pc_->resetCallbacks();
@@ -646,11 +702,6 @@ void WebRtcSession::close() {
     } catch (...) {
     }
   }
-  {
-    std::lock_guard<std::mutex> lk(dc_mu_);
-    dc_.reset();
-  }
-  audio_track_.reset();
 
   if (in_thread_.joinable()) in_thread_.join();
   if (cmd_thread_.joinable()) cmd_thread_.join();

@@ -319,6 +319,9 @@ NpzArchive NpzArchive::load(const std::filesystem::path& path) {
     throw std::runtime_error("Failed to open .npz file: " + path.string());
   }
   const auto fsize = static_cast<size_t>(ifs.tellg());
+  if (fsize < 22) {
+    throw std::runtime_error("Truncated ZIP/NPZ archive (< 22 bytes): " + path.string());
+  }
   ifs.seekg(0, std::ios::beg);
   std::vector<uint8_t> buf(fsize);
   if (!ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(fsize))) {

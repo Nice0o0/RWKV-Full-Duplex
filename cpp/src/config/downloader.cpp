@@ -159,7 +159,10 @@ bool PluginDownloader::download_file(
           if (resp.has_header("Location")) {
             redirect_loc = resp.get_header_value("Location");
             if (!redirect_loc.empty() && redirect_loc[0] == '/') {
-              redirect_loc = u.scheme + "://" + u.host + redirect_loc;
+              const bool non_default_port =
+                  (u.scheme == "https" && u.port != 443) || (u.scheme == "http" && u.port != 80);
+              redirect_loc = u.scheme + "://" + u.host +
+                             (non_default_port ? (":" + std::to_string(u.port)) : "") + redirect_loc;
             }
           }
           return false;  // Stop body read, follow redirect
@@ -233,6 +236,15 @@ bool PluginDownloader::download_file(
       }
 
       if (status_code == 200 || status_code == 206) {
+        const bool transport_ok = (res.error() == httplib::Error::Success);
+        const bool size_ok = (total_bytes == 0) ? (downloaded > 0) : (downloaded >= total_bytes);
+        if (!transport_ok || !size_ok) {
+          std::cerr << "\n  [warn] Truncated download for " << label << " (" << downloaded << "/"
+                    << total_bytes << " bytes, err=" << static_cast<int>(res.error())
+                    << "); keeping .part for Range resume.\n";
+          retryable = true;
+          break;
+        }
         std::cout << "\n";
         std::error_code ec;
         std::filesystem::rename(part, dst, ec);
@@ -258,7 +270,7 @@ bool PluginDownloader::download_file(
     }
   }
 
-  std::cerr << "  [fail] All 3 attempts failed downloading " << label << "\n";
+  std::cerr << "  [fail] All 5 attempts failed downloading " << label << "\n";
   return false;
 }
 
@@ -304,10 +316,12 @@ bool PluginDownloader::download_l2_plugin(
     auto vad_dst = root_dir / "models" / "silero_vad.onnx";
     if (!std::filesystem::exists(vad_dst)) {
       std::cout << "[download] Fetching Silero VAD ONNX (2.2 MB)...\n";
-      download_file(
-          "https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/silero_vad.onnx",
-          vad_dst,
-          "models/silero_vad.onnx");
+      if (!download_file(
+              "https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/silero_vad.onnx",
+              vad_dst,
+              "models/silero_vad.onnx")) {
+        all_ok = false;
+      }
     }
   }
 

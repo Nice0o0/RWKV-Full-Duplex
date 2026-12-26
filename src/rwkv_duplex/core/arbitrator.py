@@ -35,14 +35,17 @@ _BACKCHANNEL_SET = {
     "嗯", "嗯嗯", "嗯哼", "哦", "哦哦", "喔", "啊", "对", "对对", "对的",
     "是", "是的", "好", "好的", "行", "明白", "了解", "知道了", "没错",
     "可以", "原来如此", "这样啊", "有道理",
-    "uh", "uh-huh", "uh huh", "mm", "mhm", "hmm", "yeah", "yep", "yes",
-    "ok", "okay", "right", "sure", "got it", "i see",
+    "uh", "uh-huh", "uhhuh", "mm", "mhm", "hmm", "yeah", "yep", "yes",
+    "ok", "okay", "right", "sure", "gotit", "isee",
 }
 
-_BARGE_IN_KEYWORDS = (
+_BARGE_IN_KEYWORDS_CJK = (
     "等等", "等一下", "停", "停一下", "别说了", "先别", "不对", "不是",
     "换个", "不用", "打住", "暂停", "我问", "我想", "你等等", "其实",
-    "wait", "stop", "hold on", "no", "actually", "pause", "excuse me",
+)
+
+_BARGE_IN_KEYWORDS_EN = (
+    "wait", "stop", "hold on", "holdon", "no", "actually", "pause", "excuse me", "excuseme",
 )
 
 _PUNCT_RE = re.compile(r"[\s，。！？、,.!?;；:~～]+")
@@ -53,6 +56,19 @@ def _normalize_text(text: str) -> str:
     return _PUNCT_RE.sub("", text.strip().lower())
 
 
+def _match_barge_in_keyword(text: str, norm: str) -> bool:
+    if any(kw in norm for kw in _BARGE_IN_KEYWORDS_CJK):
+        return True
+    parts = [p for p in _SPLIT_RE.split(text.strip().lower()) if p]
+    if not parts:
+        return False
+    joined = " ".join(parts)
+    for kw in _BARGE_IN_KEYWORDS_EN:
+        if re.search(rf"(?:^|\s){re.escape(kw)}(?:\s|$)", joined):
+            return True
+    return False
+
+
 def _is_backchannel(text: str) -> bool:
     norm = _normalize_text(text)
     if not norm:
@@ -60,7 +76,20 @@ def _is_backchannel(text: str) -> bool:
     if norm in _BACKCHANNEL_SET:
         return True
     parts = [p for p in _SPLIT_RE.split(text.strip().lower()) if p]
-    return bool(parts) and len(norm) <= 6 and all(p in _BACKCHANNEL_SET for p in parts)
+    has_non_ascii = any(ord(ch) >= 128 for ch in norm)
+    max_chars = 6 if has_non_ascii else 20
+    if not parts or len(parts) > 4 or len(norm) > max_chars:
+        return False
+    i = 0
+    while i < len(parts):
+        if i + 1 < len(parts) and (parts[i] + parts[i + 1]) in _BACKCHANNEL_SET:
+            i += 2
+            continue
+        if parts[i] in _BACKCHANNEL_SET:
+            i += 1
+            continue
+        return False
+    return True
 
 
 class Phase1Arbitrator:
@@ -78,8 +107,8 @@ class Phase1Arbitrator:
         """Decide whether overlapping user audio is Barge-in, Backchannel, or Noise."""
         norm = _normalize_text(partial_asr_text)
 
-        # 1. Explicit interruption keywords trigger immediate barge-in
-        if norm and any(kw in norm for kw in _BARGE_IN_KEYWORDS):
+        # 1. Explicit interruption keywords trigger immediate barge-in (word-bounded for English)
+        if norm and _match_barge_in_keyword(partial_asr_text, norm):
             return ArbitrationResult(
                 verdict=ArbitrationVerdict.BARGE_IN,
                 reason=f"explicit_barge_in_keyword:{norm}",

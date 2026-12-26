@@ -132,6 +132,7 @@ std::string AppConfig::expand_env_vars(const std::string& raw) {
 
 std::filesystem::path AppConfig::resolve_path(const std::string& raw, const std::filesystem::path& root) {
   const std::string cleaned = expand_env_vars(raw);
+  if (cleaned.empty()) return {};
   std::filesystem::path p(cleaned);
   if (p.is_absolute()) return p;
   return root / p;

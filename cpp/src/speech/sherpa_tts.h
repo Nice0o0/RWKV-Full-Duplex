@@ -46,6 +46,8 @@ class SherpaLocalTtsBackend final : public TtsBackend {
       const std::filesystem::path& model_dir,
       const std::filesystem::path& root_dir);
   static void clear_cache();
+  static std::string normalize_text_for_tts(const std::string& raw, bool is_zh);
+  static bool has_speakable_text(const std::string& s);
 
  private:
   struct SharedEngine;

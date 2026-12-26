@@ -29,6 +29,11 @@ logger = logging.getLogger("rwkv_duplex.server")
 class OfferRequest(BaseModel):
     sdp: str
     type: str = "offer"
+    tts_backend: str | None = None
+
+
+class TtsSwitchRequest(BaseModel):
+    tts_backend: str
 
 
 def create_app(config: AppConfig | None = None) -> FastAPI:
@@ -71,16 +76,45 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="web/index.html not found")
         return FileResponse(str(index_html))
 
+    def _cleanup_closed_sessions() -> None:
+        for sid, sess in list(sessions.items()):
+            if getattr(sess, "_closed", False):
+                sessions.pop(sid, None)
+
+    def _build_tts_options() -> list[dict[str, object]]:
+        from rwkv_duplex.config import resolve_path
+
+        kokoro_dir = resolve_path(cfg.speech.kokoro_model_dir)
+        has_kokoro = False
+        if kokoro_dir.exists():
+            try:
+                import sherpa_onnx  # noqa: F401
+                has_kokoro = True
+            except Exception:
+                has_kokoro = False
+        return [
+            {"id": "matcha", "label": "Matcha-zh-en (本地 · 极速 ~50ms)", "available": False},
+            {"id": "kokoro", "label": "Kokoro-v1.1-zh (本地 · 24kHz)", "available": has_kokoro},
+            {"id": "edge", "label": "Edge-TTS (云端 · 音质佳)", "available": True},
+        ]
+
     @app.get("/api/health")
     async def health() -> dict[str, object]:
+        _cleanup_closed_sessions()
         backend = state_holder.get("backend")
         if backend is None:
             return {"status": "initializing"}
         info = backend.info
         vram = backend.vram_info_mb()
+        cur_mode = cfg.speech.tts_backend
+        if cur_mode not in ("kokoro", "edge", "tone"):
+            cur_mode = "edge"
         return {
             "status": "ok",
             "backend": backend.name,
+            "tts_backend": cur_mode,
+            "tts_name": cur_mode,
+            "tts_options": _build_tts_options(),
             "num_layers": info.num_layers,
             "hidden_size": info.hidden_size,
             "vocab_size": info.vocab_size,
@@ -90,13 +124,37 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             "vram_total_mb": round(vram[1], 1) if vram else None,
         }
 
+    @app.post("/api/tts")
+    async def switch_tts(req: TtsSwitchRequest) -> dict[str, object]:
+        from rwkv_duplex.speech.tts import create_tts
+
+        mode = req.tts_backend.strip().lower()
+        if mode == "matcha":
+            raise HTTPException(status_code=400, detail="Matcha TTS is only available in the C++20 runtime")
+        test_cfg = cfg.speech.model_copy(update={"tts_backend": mode})
+        try:
+            tts_obj = create_tts(test_cfg)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        cfg.speech.tts_backend = mode
+        return {
+            "ok": True,
+            "tts_backend": mode,
+            "tts_name": tts_obj.name,
+            "tts_options": _build_tts_options(),
+        }
+
     @app.post("/api/offer")
     async def webrtc_offer(req: OfferRequest) -> dict[str, str]:
+        _cleanup_closed_sessions()
         backend = state_holder.get("backend")
         if backend is None:
             raise HTTPException(status_code=503, detail="RWKV backend not ready")
         sid = uuid.uuid4().hex[:12]
-        session = WebRTCSession(sid, cfg, backend)
+        session_cfg = cfg.model_copy(deep=True)
+        if req.tts_backend and req.tts_backend.strip().lower() in ("kokoro", "edge", "tone", "auto"):
+            session_cfg.speech.tts_backend = req.tts_backend.strip().lower()
+        session = WebRTCSession(sid, session_cfg, backend)
         sessions[sid] = session
         try:
             return await session.accept_offer(req.sdp, req.type)

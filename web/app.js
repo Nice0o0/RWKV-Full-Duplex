@@ -280,11 +280,14 @@
   let healthSpecIsReadyPlaceholder = false;
   let healthTtsOptions = null;
   let healthTtsName = "";
+  let activeTtsMode = "";
   let hasSessionStackMeta = false;
+  let disconnecting = false;
   let lastContextEv = null;
   let latestRawContext = "";
 
   const bubbleMap = new Map(); // key: `${role}-${turnId}` -> { el, role, turnId, isFinal }
+  const pendingRollbackTags = new Map(); // key: turnId -> rollback event arriving before bubble creation
 
   const btnConnect = $("btnConnect");
   const btnMuteMic = $("btnMuteMic");
@@ -702,6 +705,18 @@
     clearEmptyHint();
     const key = `${ev.role}-${ev.turn_id}`;
     let item = bubbleMap.get(key);
+    // Avoid creating an empty finalized assistant ghost bubble when barged in before first token
+    if (
+      !item &&
+      ev.role === "assistant" &&
+      ev.is_final &&
+      !ev.committed_text &&
+      !ev.speculative_text &&
+      !ev.discarded_text
+    ) {
+      pendingRollbackTags.delete(ev.turn_id);
+      return;
+    }
     if (!item) {
       const el = document.createElement("div");
       el.className = `bubble ${ev.role}`;
@@ -711,6 +726,11 @@
       $("transcriptList").appendChild(el);
       item = { el, role: ev.role, turnId: ev.turn_id, isFinal: Boolean(ev.is_final) };
       bubbleMap.set(key, item);
+      if (ev.role === "assistant" && pendingRollbackTags.has(ev.turn_id)) {
+        const pend = pendingRollbackTags.get(ev.turn_id);
+        pendingRollbackTags.delete(ev.turn_id);
+        renderRollbackTagOnItem(item, pend);
+      }
     }
     item.isFinal = Boolean(ev.is_final);
     const body = item.el.querySelector(".b-body");
@@ -739,13 +759,22 @@
     list.scrollTop = list.scrollHeight;
   }
 
+  function renderRollbackTagOnItem(item, ev) {
+    if (!item || (!ev.discarded_text && ev.kept_text)) return;
+    const extra = item.el.querySelector(".b-extra");
+    if (extra) {
+      extra.innerHTML = `<span class="rb-tag">ROLLBACK snap=#${ev.target_snapshot_id} · played=${ev.played_ms}ms · DMA=${ev.restore_dma_ms}ms</span>`;
+    }
+  }
+
   function attachRollbackTag(ev) {
     if (!ev.discarded_text && ev.kept_text) return;
     const key = `assistant-${ev.turn_id}`;
     const item = bubbleMap.get(key);
     if (item) {
-      const extra = item.el.querySelector(".b-extra");
-      extra.innerHTML = `<span class="rb-tag">ROLLBACK snap=#${ev.target_snapshot_id} · played=${ev.played_ms}ms · DMA=${ev.restore_dma_ms}ms</span>`;
+      renderRollbackTagOnItem(item, ev);
+    } else {
+      pendingRollbackTags.set(ev.turn_id, ev);
     }
   }
 
@@ -829,14 +858,24 @@
         }
         if (selTts && ev.tts_backend) {
           const lower = String(ev.tts_backend).toLowerCase();
-          if (lower.includes("matcha")) selTts.value = "matcha";
-          else if (lower.includes("kokoro")) selTts.value = "kokoro";
-          else if (lower.includes("edge")) selTts.value = "edge";
+          if (lower.includes("matcha")) {
+            selTts.value = "matcha";
+            activeTtsMode = "matcha";
+          } else if (lower.includes("kokoro")) {
+            selTts.value = "kokoro";
+            activeTtsMode = "kokoro";
+          } else if (lower.includes("edge")) {
+            selTts.value = "edge";
+            activeTtsMode = "edge";
+          }
         }
         addLog(t("log_loaded", { backend: ev.backend, tts: ev.tts_backend }), "info");
         break;
 
       case "tts_error":
+        if (selTts && activeTtsMode) {
+          selTts.value = activeTtsMode;
+        }
         addLog(t("log_tts_fail", { msg: ev.message || t("log_unknown_err") }), "rb");
         break;
 
@@ -1025,8 +1064,11 @@
   }
 
   async function connect() {
+    if (connState !== "idle") return;
     btnConnect.disabled = true;
     connState = "connecting";
+    micMuted = false;
+    refreshMuteButton();
     refreshConnectButton();
     try {
       const micConstraints = getMicAudioConstraints();
@@ -1063,12 +1105,11 @@
       }
     };
     pc.onconnectionstatechange = () => {
-      addLog(t("log_pc_state", { state: pc.connectionState }), "fsm");
-      if (pc.connectionState === "failed" || pc.connectionState === "closed") {
-        stopPlaybackTelemetry();
-        connState = "idle";
-        setConnectedUi(false);
-        refreshConnectButton();
+      if (!pc) return;
+      const st = pc.connectionState;
+      addLog(t("log_pc_state", { state: st }), "fsm");
+      if (st === "failed" || st === "closed") {
+        disconnect();
       }
     };
 
@@ -1124,14 +1165,17 @@
       setTimeout(resolve, 1500);
     });
 
+    const offerPayload = {
+      sdp: pc.localDescription.sdp,
+      type: pc.localDescription.type,
+    };
+    if (selTts && (Array.isArray(healthTtsOptions) || activeTtsMode)) {
+      offerPayload.tts_backend = selTts.value;
+    }
     const resp = await fetch("/api/offer", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        sdp: pc.localDescription.sdp,
-        type: pc.localDescription.type,
-        tts_backend: selTts ? selTts.value : "matcha",
-      }),
+      body: JSON.stringify(offerPayload),
     });
     if (!resp.ok) {
       throw new Error(`Offer failed: ${resp.status} ${await resp.text()}`);
@@ -1142,29 +1186,63 @@
     addLog(t("log_session_open", { id: sessionId }), "info");
   }
 
-  async function disconnect() {
-    stopBrowserAsr();
-    stopPlaybackTelemetry();
-    clearFlushMute();
-    lastFlushedTurnId = -1;
-    if (dc) { try { dc.close(); } catch (_) {} dc = null; }
-    if (pc) { try { pc.close(); } catch (_) {} pc = null; }
-    if (localStream) {
-      localStream.getTracks().forEach((tr) => tr.stop());
-      localStream = null;
-    }
-    if (sessionId) {
-      fetch(`/api/sessions/${sessionId}`, { method: "DELETE" }).catch(() => {});
-      sessionId = null;
-    }
-    connState = "idle";
-    setConnectedUi(false);
-    refreshConnectButton();
-    setFsmState("IDLE");
-    fsmReasonMode = "disconnected";
-    refreshFsmReason();
-    addLog(t("log_disconnected"));
+  function resetMetricCards() {
+    $("mTtfa").textContent = "-- ms";
+    $("mBargeIn").textContent = "-- ms";
+    $("mDecode").textContent = "-- ms/tok";
+    $("mCapture").textContent = "-- ms";
+    $("mRestore").textContent = "-- ms";
+    $("mRingSlots").textContent = "0 / 64";
   }
+
+  async function disconnect(silent = false) {
+    if (disconnecting) return;
+    disconnecting = true;
+    try {
+      stopBrowserAsr();
+      stopPlaybackTelemetry();
+      clearFlushMute();
+      lastFlushedTurnId = -1;
+      pendingRollbackTags.clear();
+      micMuted = false;
+      refreshMuteButton();
+      if (dc) { try { dc.close(); } catch (_) {} dc = null; }
+      if (pc) {
+        try {
+          pc.onconnectionstatechange = null;
+          pc.oniceconnectionstatechange = null;
+          pc.close();
+        } catch (_) {}
+        pc = null;
+      }
+      if (localStream) {
+        localStream.getTracks().forEach((tr) => tr.stop());
+        localStream = null;
+      }
+      if (sessionId) {
+        const sidToDelete = sessionId;
+        sessionId = null;
+        fetch(`/api/sessions/${sidToDelete}`, { method: "DELETE", keepalive: true }).catch(() => {});
+      }
+      connState = "idle";
+      setConnectedUi(false);
+      refreshConnectButton();
+      setFsmState("IDLE");
+      fsmReasonMode = "disconnected";
+      refreshFsmReason();
+      if (!silent) addLog(t("log_disconnected"));
+    } finally {
+      disconnecting = false;
+    }
+  }
+
+  window.addEventListener("pagehide", () => {
+    if (sessionId) {
+      const sidToDelete = sessionId;
+      sessionId = null;
+      fetch(`/api/sessions/${sidToDelete}`, { method: "DELETE", keepalive: true }).catch(() => {});
+    }
+  });
 
   btnConnect.addEventListener("click", () => {
     connect().catch((err) => {
@@ -1183,8 +1261,10 @@
   btnReset.addEventListener("click", () => {
     clearFlushMute();
     lastFlushedTurnId = -1;
+    pendingRollbackTags.clear();
     bubbleMap.clear();
     $("transcriptList").innerHTML = "";
+    resetMetricCards();
     sendDc({ type: "reset_session" });
     addLog(t("log_reset_req"), "info");
   });
@@ -1272,11 +1352,14 @@
           });
           const d = await r.json();
           if (!r.ok || !d.ok) {
+            if (activeTtsMode) selTts.value = activeTtsMode;
             addLog(t("log_tts_fail", { msg: d.detail || r.status }), "rb");
           } else {
+            activeTtsMode = d.tts_backend || mode;
             addLog(t("log_tts_selected", { name: d.tts_name }), "info");
           }
         } catch (err) {
+          if (activeTtsMode) selTts.value = activeTtsMode;
           addLog(t("log_tts_req_fail", { err: err.message }), "rb");
         }
       }
@@ -1300,6 +1383,7 @@
         renderTtsOptions(false);
         if (selTts && d.tts_backend) {
           selTts.value = d.tts_backend;
+          activeTtsMode = d.tts_backend;
         }
       }
       if (d.tts_name) {

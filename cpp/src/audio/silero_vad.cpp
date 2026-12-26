@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
 #include <unordered_set>
 
@@ -33,12 +34,14 @@ class RmsVadImpl final : public VadEngine {
   std::string name() const override { return "RMS-Adaptive-VAD"; }
 
   void reset() override {
+    std::lock_guard<std::mutex> lk(mu_);
     noise_floor_ = base_threshold_ * 0.4f;
     hangover_frames_ = 0;
   }
 
   VadResult process_frame(const float* pcm_f32, size_t num_samples, int /*sample_rate*/) override {
     if (num_samples == 0) return {};
+    std::lock_guard<std::mutex> lk(mu_);
     const float rms = compute_rms(pcm_f32, num_samples);
     const float thresh = std::max(base_threshold_, noise_floor_ * 2.5f);
     const float prob = std::min(1.0f, rms / std::max(thresh * 1.5f, 1e-6f));
@@ -57,6 +60,7 @@ class RmsVadImpl final : public VadEngine {
   }
 
  private:
+  std::mutex mu_;
   float base_threshold_;
   float noise_floor_;
   int hangover_frames_ = 0;
@@ -91,6 +95,7 @@ class SileroOnnxVadImpl final : public VadEngine {
   std::string name() const override { return "Silero-VAD-ONNX (CPU)"; }
 
   void reset() override {
+    std::lock_guard<std::mutex> lk(mu_);
     buf_.clear();
     context_.fill(0.0f);
     state_.fill(0.0f);
@@ -100,6 +105,7 @@ class SileroOnnxVadImpl final : public VadEngine {
   }
 
   VadResult process_frame(const float* pcm_f32, size_t num_samples, int sample_rate) override {
+    std::lock_guard<std::mutex> lk(mu_);
     if (num_samples == 0) return {false, last_prob_, 0.0f};
     const float rms = compute_rms(pcm_f32, num_samples);
     buf_.insert(buf_.end(), pcm_f32, pcm_f32 + num_samples);
@@ -154,6 +160,7 @@ class SileroOnnxVadImpl final : public VadEngine {
     return prob;
   }
 
+  std::mutex mu_;
   std::unique_ptr<Ort::Session> session_;
   bool is_v5_ = false;
   float threshold_ = 0.55f;

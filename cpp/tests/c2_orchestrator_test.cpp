@@ -1,3 +1,4 @@
+#include "audio/npz_reader.h"
 #include "audio/resampler.h"
 #include "audio/sensevoice_frontend.h"
 #include "audio/silero_vad.h"
@@ -301,11 +302,86 @@ int main(int argc, char** argv) {
       Phase1Arbitrator arb(tt);
       auto r_bc = arb.evaluate_overlap(200.0, 180.0, "嗯，好的");
       auto r_bi = arb.evaluate_overlap(200.0, 0.0, "等一下，换个话题");
-      if (r_bc.verdict != ArbitrationVerdict::BACKCHANNEL || r_bi.verdict != ArbitrationVerdict::BARGE_IN) {
-        std::cerr << "[FAIL] Phase1Arbitrator failed!\n";
+      auto r_bc_en1 = arb.evaluate_overlap(220.0, 200.0, "uh-huh, yeah");
+      auto r_bc_en2 = arb.evaluate_overlap(220.0, 200.0, "okay, right");
+      auto r_bc_en3 = arb.evaluate_overlap(220.0, 200.0, "got it, ok");
+      auto r_bi_en = arb.evaluate_overlap(220.0, 0.0, "wait a second");
+      auto r_nonstop = arb.evaluate_overlap(120.0, 0.0, "nonstop");
+      if (r_bc.verdict != ArbitrationVerdict::BACKCHANNEL ||
+          r_bi.verdict != ArbitrationVerdict::BARGE_IN ||
+          r_bc_en1.verdict != ArbitrationVerdict::BACKCHANNEL ||
+          r_bc_en2.verdict != ArbitrationVerdict::BACKCHANNEL ||
+          r_bc_en3.verdict != ArbitrationVerdict::BACKCHANNEL ||
+          r_bi_en.verdict != ArbitrationVerdict::BARGE_IN ||
+          r_nonstop.reason.find("explicit_barge_in_keyword") != std::string::npos) {
+        std::cerr << "[FAIL] Phase1Arbitrator bilingual checks failed! en1="
+                  << static_cast<int>(r_bc_en1.verdict) << " en2=" << static_cast<int>(r_bc_en2.verdict)
+                  << " en3=" << static_cast<int>(r_bc_en3.verdict)
+                  << " nonstop=" << r_nonstop.reason << "\n";
         return 1;
       }
-      std::cout << "[PASS] Phase1Arbitrator: backchannel & barge-in verified.\n";
+      std::cout << "[PASS] Phase1Arbitrator: ZH & EN backchannel ('uh-huh, yeah', 'got it, ok') & word-bounded barge-in verified.\n";
+
+      // Local TTS text normalization & Unicode speakable-char checks
+      const std::string en_norm = SherpaLocalTtsBackend::normalize_text_for_tts("Don't worry, I'm sure it's fine!", false);
+      const std::string zh_math = SherpaLocalTtsBackend::normalize_text_for_tts("-5℃，3-2=1，C++不错", true);
+      const std::string en_math = SherpaLocalTtsBackend::normalize_text_for_tts("1+1=2 and -5 real-time", false);
+      if (en_norm.find("don't") == std::string::npos || en_norm.find("i'm") == std::string::npos ||
+          en_norm.find("it's") == std::string::npos ||
+          zh_math.find("负5摄氏度") == std::string::npos || zh_math.find("3减2等于1") == std::string::npos ||
+          zh_math.find("c 加加") == std::string::npos ||
+          en_math.find("1 plus 1 equals 2") == std::string::npos ||
+          en_math.find("minus 5") == std::string::npos ||
+          en_math.find("real time") == std::string::npos ||
+          !SherpaLocalTtsBackend::has_speakable_text("ありがとう") ||
+          !SherpaLocalTtsBackend::has_speakable_text("café")) {
+        std::cerr << "[FAIL] Local TTS normalization regression! en_norm=\"" << en_norm
+                  << "\" zh_math=\"" << zh_math << "\" en_math=\"" << en_math << "\"\n";
+        return 1;
+      }
+      std::cout << "[PASS] Local TTS normalization: contractions, negative/minus, plus & Unicode scripts verified.\n";
+
+      // NPZ <22-byte truncated archive guard + empty resolve_path guard
+      {
+        const auto bad_npz = std::filesystem::temp_directory_path() / "c2_truncated_test.npz";
+        {
+          std::ofstream bf(bad_npz, std::ios::binary | std::ios::trunc);
+          bf.write("PK\x05\x06", 4);
+        }
+        bool caught_bad_npz = false;
+        try {
+          (void)NpzArchive::load(bad_npz);
+        } catch (const std::exception&) {
+          caught_bad_npz = true;
+        }
+        std::error_code ec;
+        std::filesystem::remove(bad_npz, ec);
+        if (!caught_bad_npz || !AppConfig::resolve_path("", AppConfig::find_repo_root()).empty()) {
+          std::cerr << "[FAIL] Truncated NPZ or empty resolve_path guard failed!\n";
+          return 1;
+        }
+        std::cout << "[PASS] NPZ <22B guard & AppConfig::resolve_path(\"\") verified.\n";
+      }
+
+      // Concurrent VAD process_frame + reset thread-safety stress test
+      {
+        auto root_vad = AppConfig::find_repo_root();
+        auto stress_vad = VadEngine::create(root_vad / "models" / "silero_vad.onnx", "auto", 0.55f, 0.032f);
+        std::atomic<bool> stop_stress{false};
+        std::thread resetter([&]() {
+          for (int i = 0; i < 60 && !stop_stress.load(); ++i) {
+            stress_vad->reset();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+          }
+        });
+        std::vector<float> pcm320(320, 0.01f);
+        for (int i = 0; i < 120; ++i) {
+          (void)stress_vad->process_frame(pcm320.data(), pcm320.size(), 16000);
+        }
+        stop_stress.store(true);
+        resetter.join();
+        std::cout << "[PASS] VadEngine concurrent process_frame/reset thread safety verified.\n";
+      }
 
       // Resampler 48k -> 16k -> 48k sanity
       std::vector<float> sine48(960);

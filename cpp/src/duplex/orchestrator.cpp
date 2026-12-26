@@ -452,6 +452,7 @@ void DuplexOrchestrator::reset_session() {
     pending_interrupted_prefix_ = false;
     pending_pre_assistant_continuation_ = false;
     turn_counter_ = 0;
+    session_epoch_ += 1;
     last_assistant_opening_tokens_.clear();
     clear_browser_partial_state();
     l2_pcm_buf_.clear();
@@ -619,6 +620,7 @@ void DuplexOrchestrator::process_audio_frame(const float* pcm_16k_f32, size_t n,
 
   // Phase 1 Browser ASR auto-endpointing & playback completion check
   std::shared_ptr<TurnContext> finished_turn;
+  std::optional<std::string> pending_browser_turn;
   {
     std::lock_guard<std::mutex> lk(ctrl_mu_);
     if (fsm_.state() == DuplexState::SPEAKING && active_turn_ != nullptr &&
@@ -627,13 +629,16 @@ void DuplexOrchestrator::process_audio_frame(const float* pcm_16k_f32, size_t n,
       finished_turn = std::move(active_turn_);
       fsm_.transition(DuplexState::IDLE, "playback_completed");
     } else if (fsm_.state() == DuplexState::LISTENING) {
-      check_browser_listening_endpoint(now);
+      pending_browser_turn = check_browser_listening_endpoint(now);
     }
   }
   if (finished_turn) {
     if (finished_turn->gen_thread.joinable()) finished_turn->gen_thread.join();
     if (finished_turn->tts_thread.joinable()) finished_turn->tts_thread.join();
     if (finished_turn->progress_thread.joinable()) finished_turn->progress_thread.join();
+  }
+  if (pending_browser_turn.has_value()) {
+    trigger_assistant_turn(*pending_browser_turn);
   }
 }
 
@@ -736,6 +741,7 @@ void DuplexOrchestrator::process_phase2_hybrid_audio_frame(
 
       bool should_eot = false;
       std::vector<float> utt_pcm;
+      uint64_t listen_epoch = 0;
       {
         std::lock_guard<std::mutex> lk(ctrl_mu_);
         l2_post_silence_slices_ += 1;
@@ -743,6 +749,7 @@ void DuplexOrchestrator::process_phase2_hybrid_audio_frame(
         bool silence_eot = (l2_post_silence_slices_ >= 2 && nearfield_silence_ms_ >= tt.end_of_turn_silence_ms);
         if (l2_eot || silence_eot || vad_hard_silence || hit_cap) {
           should_eot = true;
+          listen_epoch = session_epoch_;
           utt_pcm = std::move(l2_utt_pcm_);
           l2_utt_pcm_.clear();
           l2_pcm_buf_.clear();
@@ -770,10 +777,21 @@ void DuplexOrchestrator::process_phase2_hybrid_audio_frame(
           std::lock_guard<std::mutex> lk(ctrl_mu_);
           rich.text = l2_browser_caption_;
         }
+
+        // Re-verify under turn_op_mu_ that a concurrent reset_session() or text_turn did not
+        // supersede this LISTENING turn while SenseVoice/NativeAudio ONNX was running!
+        std::lock_guard<std::recursive_mutex> op_lk(turn_op_mu_);
+        bool still_valid_listening = false;
         {
           std::lock_guard<std::mutex> lk(ctrl_mu_);
           l2_browser_caption_.clear();
+          still_valid_listening =
+              (!closed_.load() && session_epoch_ == listen_epoch && fsm_.state() == DuplexState::LISTENING);
         }
+        if (!still_valid_listening) {
+          break;
+        }
+
         run_gpu([this]() { reset_l2_ctrl_state_gpu(); });
 
         const bool use_rich = cfg_.duplex.phase2_use_rich_tags;
@@ -825,7 +843,9 @@ void DuplexOrchestrator::process_phase2_hybrid_audio_frame(
         l2_overlap_pcm_.insert(l2_overlap_pcm_.end(), pcm_16k, pcm_16k + n);
         l2_pcm_buf_ = l2_overlap_pcm_;
       } else {
-        l2_overlap_pcm_.insert(l2_overlap_pcm_.end(), pcm_16k, pcm_16k + n);
+        if (l2_overlap_pcm_.size() < max_utt_samples) {
+          l2_overlap_pcm_.insert(l2_overlap_pcm_.end(), pcm_16k, pcm_16k + n);
+        }
         l2_pcm_buf_.insert(l2_pcm_buf_.end(), pcm_16k, pcm_16k + n);
         if (is_barge_cont) {
           l2_overlap_silence_ms_ = 0.0;
@@ -899,13 +919,20 @@ void DuplexOrchestrator::process_phase2_hybrid_audio_frame(
           } else {
             run_gpu([this]() { reset_l2_ctrl_state_gpu(); });
           }
-          std::string llm_text = rich_ov.format_llm_prompt_text(cfg_.duplex.phase2_use_rich_tags);
+          std::string display_text = overlap_text;
+          if (display_text.empty() && !native_ov_embeds.empty() && native_ov_toks > 4) {
+            display_text = "[语音输入 · " + std::to_string(native_ov_toks) + " tok]";
+          }
+          std::string llm_text =
+              (!native_ov_embeds.empty() && native_ov_toks > 4)
+                  ? display_text
+                  : rich_ov.format_llm_prompt_text(cfg_.duplex.phase2_use_rich_tags);
           std::string tts_lang = (cfg_.duplex.phase2_use_rich_tags &&
                                   StreamingTextChunker::utf8_char_count(overlap_text) >= 4)
                                      ? rich_ov.lang_code()
                                      : "";
           trigger_assistant_turn(
-              overlap_text, llm_text, tts_lang, std::move(native_ov_embeds), native_ov_toks);
+              display_text, llm_text, tts_lang, std::move(native_ov_embeds), native_ov_toks);
           return;
         }
       }
@@ -1021,7 +1048,7 @@ void DuplexOrchestrator::process_phase2_hybrid_audio_frame(
 // Browser ASR / Direct Text / Manual Barge-In APIs
 // ---------------------------------------------------------------------------
 
-void DuplexOrchestrator::check_browser_listening_endpoint(double now_ms) {
+std::optional<std::string> DuplexOrchestrator::check_browser_listening_endpoint(double now_ms) {
   // Caller holds ctrl_mu_
   const auto& tt = cfg_.duplex.turn_taking;
   double since_partial = (browser_partial_updated_ms_ > 0.0) ? (now_ms - browser_partial_updated_ms_) : 0.0;
@@ -1030,19 +1057,17 @@ void DuplexOrchestrator::check_browser_listening_endpoint(double now_ms) {
   bool nearfield_ended = (nearfield_silence_ms_ >= tt.browser_endpoint_silence_ms && since_partial >= 350.0);
   bool partial_stalled = (since_partial >= tt.browser_partial_timeout_ms);
   bool hit_cap = (since_start >= tt.max_listening_ms);
-  if (!(nearfield_ended || partial_stalled || hit_cap)) return;
+  if (!(nearfield_ended || partial_stalled || hit_cap)) return std::nullopt;
 
   std::string pending = trim_copy(browser_partial_text_);
   clear_browser_partial_state();
   if (!pending.empty() && has_recent_nearfield_speech(now_ms, 4000.0)) {
     last_auto_committed_text_ = pending;
     last_auto_committed_ms_ = now_ms;
-    ctrl_mu_.unlock();
-    trigger_assistant_turn(pending);
-    ctrl_mu_.lock();
-  } else {
-    fsm_.transition(DuplexState::IDLE, "browser_listening_timeout_bystander");
+    return pending;
   }
+  fsm_.transition(DuplexState::IDLE, "browser_listening_timeout_bystander");
+  return std::nullopt;
 }
 
 void DuplexOrchestrator::handle_text_turn(const std::string& text) {
@@ -1318,6 +1343,12 @@ void DuplexOrchestrator::trigger_assistant_turn(
     pre_assistant_cont = pending_pre_assistant_continuation_;
     pending_interrupted_prefix_ = false;
     pending_pre_assistant_continuation_ = false;
+    // Clear any stale overlap buffers from a previous speaking turn so the new turn starts clean
+    l2_overlap_pcm_.clear();
+    l2_pcm_buf_.clear();
+    l2_overlap_inc_slices_ = 0;
+    l2_overlap_silence_ms_ = 0.0;
+    l2_user_bubble_turn_id_.reset();
 
     turn->turn_id = turn_id;
     turn->started_at_ms = steady_now_ms();
@@ -1942,6 +1973,10 @@ void DuplexOrchestrator::tts_turn_worker(std::shared_ptr<TurnContext> turn) {
         std::lock_guard<std::mutex> lk(ctrl_mu_);
         if (active_turn_.get() == turn.get()) {
           turn->completed.store(true);
+          l2_overlap_pcm_.clear();
+          l2_pcm_buf_.clear();
+          l2_overlap_inc_slices_ = 0;
+          l2_overlap_silence_ms_ = 0.0;
           fsm_.transition(DuplexState::IDLE, "playback_completed");
         }
       }

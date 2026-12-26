@@ -147,6 +147,7 @@ bool DuplexHttpServer::run() {
   };
 
   svr.Get("/api/health", [this, build_tts_options](const httplib::Request&, httplib::Response& res) {
+    cleanup_closed_sessions();
     auto info = engine_->info();
     auto vram = engine_->vram_info_mb();
     size_t active_n = 0;
@@ -243,13 +244,22 @@ bool DuplexHttpServer::run() {
         sessions_[sid] = session;
       }
 
-      auto ans = session->accept_offer(sdp, type);
-      nlohmann::json out = {
-          {"session_id", ans.session_id},
-          {"sdp", ans.sdp},
-          {"type", ans.type},
-      };
-      res.set_content(out.dump(), "application/json");
+      try {
+        auto ans = session->accept_offer(sdp, type);
+        nlohmann::json out = {
+            {"session_id", ans.session_id},
+            {"sdp", ans.sdp},
+            {"type", ans.type},
+        };
+        res.set_content(out.dump(), "application/json");
+      } catch (...) {
+        {
+          std::lock_guard<std::mutex> lk(sessions_mu_);
+          sessions_.erase(sid);
+        }
+        session->close();
+        throw;
+      }
     } catch (const std::exception& exc) {
       std::cerr << "[server] /api/offer error: " << exc.what() << "\n";
       res.status = 500;

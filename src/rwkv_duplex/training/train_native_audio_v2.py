@@ -350,12 +350,15 @@ def _build_text_replay_batch(
     seqs: list[torch.Tensor] = []
     labs: list[torch.Tensor] = []
     sys_ids = tokenizer.encode(f"System: {VOICE_SYSTEM_PROMPT}")
-    user_open = tokenizer.encode("\n\nUser: ")
     asst_open = tokenizer.encode("\n\nAssistant:")
     for it in items:
-        q = str(it.get("question", it.get("q", it.get("clean_text", "")))).strip()
+        q = str(it.get("question", it.get("q", it.get("clean_text", "")))).replace("\r\n", "\n").replace("\r", "\n")
+        while "\n\n" in q:
+            q = q.replace("\n\n", "\n")
+        q = q.strip()
         a = str(it.get("answer", it.get("frozen_g1n_reply", ""))).strip()
-        pre_ids = sys_ids + user_open + tokenizer.encode(q) + asst_open
+        # Encode "\n\nUser: {q}" in one call so RWKV World keeps leading-space English words merged
+        pre_ids = sys_ids + tokenizer.encode(f"\n\nUser: {q}") + asst_open
         ans_ids = tokenizer.encode(f" {a}") + [261]
         if len(pre_ids) + len(ans_ids) > max_seq_len:
             ans_ids = ans_ids[: max(8, max_seq_len - len(pre_ids))]

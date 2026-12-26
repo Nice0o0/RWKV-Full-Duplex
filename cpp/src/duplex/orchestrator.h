@@ -216,7 +216,7 @@ class DuplexOrchestrator {
   double get_effective_played_ms() const;
   bool has_recent_nearfield_speech(double now_ms, double window_ms = 1500.0) const;
   void clear_browser_partial_state();
-  void check_browser_listening_endpoint(double now_ms);
+  std::optional<std::string> check_browser_listening_endpoint(double now_ms);
 
   void process_phase2_hybrid_audio_frame(
       const float* pcm_16k,
@@ -304,6 +304,7 @@ class DuplexOrchestrator {
   bool pending_interrupted_prefix_ = false;
   bool pending_pre_assistant_continuation_ = false;
   int turn_counter_ = 0;
+  uint64_t session_epoch_ = 0;
   std::string rwkv_context_;  // Exact verbatim prompt stream currently inside RWKV-7 GPU state
   int rwkv_elapsed_tokens_ = 0;
   std::vector<int> last_assistant_opening_tokens_;
