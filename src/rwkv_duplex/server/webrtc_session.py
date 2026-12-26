@@ -301,7 +301,10 @@ class WebRTCSession:
             payload = json.loads(raw_message)
             msg_type, data = parse_client_message(payload)
             if msg_type == "playback_ack":
-                self.orchestrator.update_client_played_ms(float(data.get("played_ms", 0.0)))
+                if data.get("buffer_ms") is not None:
+                    self.orchestrator.update_client_buffer_ms(float(data["buffer_ms"]))
+                if data.get("played_ms") is not None:
+                    self.orchestrator.update_client_played_ms(float(data["played_ms"]))
             elif msg_type == "browser_asr":
                 await self.orchestrator.handle_browser_asr_transcript(
                     str(data.get("text", "")),

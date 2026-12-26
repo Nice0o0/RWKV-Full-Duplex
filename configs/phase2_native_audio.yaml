@@ -1,5 +1,5 @@
 # RWKV-Full-Duplex Phase 2 Native Audio-In Configuration (Zero-ASR Continuous Audio Embeddings)
-# Feeds SenseVoiceSmall 4-prompt continuous embeddings through `NativeAudioAdapter` (`<2ms` CPU Eigen3)
+# Feeds SenseVoiceSmall 4-prompt continuous embeddings through `NativeAudioAdapter` (`14–18 ms` CPU Eigen3)
 # directly into RWKV-7 2.9B (`inputs_embeds`, pre-`ln0`) while keeping the 44MB L2-Plugin turn-taking
 # controller for real-time 360ms barge-in, backchannel filtering, and <1ms DMA state rollback.
 
@@ -31,7 +31,7 @@ duplex:
   phase: 2
   timeslice_ms: 360
   ring_buffer_capacity: 64
-  snapshot_interval_chars: 4
+  snapshot_interval_chars: 4  # Legacy/optional; runtime captures 1 snapshot per TTS clause
   phase2_bundle_dir: "checkpoints/g1n-2.9b-l2-plugin/local_bundle"
   phase2_native_adapter_path: "${RWKV_NATIVE_ADAPTER_PATH:-checkpoints/g1n-2.9b-native-audio/native_audio_adapter.npz}"
   phase2_mode: "hybrid"
@@ -46,7 +46,7 @@ duplex:
   pid_gate:
     enabled: true
     silence_freeze_ms: 300
-    pre_roll_ms: 160
+    pre_roll_ms: 240
 
   turn_taking:
     vad_speech_threshold: 0.55

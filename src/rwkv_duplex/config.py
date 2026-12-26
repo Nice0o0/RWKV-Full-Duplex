@@ -241,7 +241,7 @@ class SamplingConfig(BaseModel):
 class PIDGateConfig(BaseModel):
     enabled: bool = True
     silence_freeze_ms: int = 300
-    pre_roll_ms: int = 160
+    pre_roll_ms: int = 240
 
 
 class TurnTakingConfig(BaseModel):

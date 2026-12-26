@@ -140,13 +140,13 @@ class StateRingBuffer:
     def find_snapshot_for_pts(
         self, played_ms: float, turn_id: int | None = None
     ) -> StateSnapshotMeta | None:
-        """Select the latest snapshot whose audio had already played by `played_ms`.
+        """Select the latest snapshot whose audio had already finished playing by `played_ms`.
 
         Priority:
         1. Highest snapshot_id with `end_pts_ms <= played_ms` (fully heard by user).
-        2. Fallback to highest snapshot with `start_pts_ms <= played_ms` (partially heard).
-        3. Fallback to the turn's `is_turn_start` snapshot (interrupted before first word).
-        4. Fallback to most recent snapshot overall if none have PTS yet.
+        2. Fallback to the turn's `is_turn_start` snapshot (interrupted before Clause 1 finished,
+           preventing unplayed tail words of Clause 1 from leaking into RWKV-7 state).
+        3. Fallback to oldest snapshot overall if none have PTS yet.
         """
         candidates = [
             m for m in self._slots if m is not None and (turn_id is None or m.turn_id == turn_id)
@@ -160,14 +160,6 @@ class StateRingBuffer:
         ]
         if fully_heard:
             return fully_heard[-1]
-
-        partially_heard = [
-            m
-            for m in candidates
-            if m.start_pts_ms is not None and m.start_pts_ms <= played_ms
-        ]
-        if partially_heard:
-            return partially_heard[-1]
 
         turn_starts = [m for m in candidates if m.is_turn_start]
         if turn_starts:

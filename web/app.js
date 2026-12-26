@@ -263,6 +263,9 @@
   let localStream = null;
   let sessionId = null;
   let playbackTimer = null;
+  let playbackStatsInFlight = false;
+  let prevJbDelay = null;
+  let prevJbEmitted = null;
   let speechRec = null;
   let connState = "idle"; // idle | connecting | connected
   let micMuted = false;
@@ -930,6 +933,64 @@
     }
   }
 
+  function stopPlaybackTelemetry() {
+    if (playbackTimer) {
+      clearInterval(playbackTimer);
+      playbackTimer = null;
+    }
+    playbackStatsInFlight = false;
+    prevJbDelay = null;
+    prevJbEmitted = null;
+  }
+
+  function startPlaybackTelemetry() {
+    stopPlaybackTelemetry();
+    playbackTimer = setInterval(() => {
+      if (!pc || !dc || dc.readyState !== "open" || playbackStatsInFlight) return;
+      if (typeof pc.getStats !== "function") return;
+      playbackStatsInFlight = true;
+      pc.getStats()
+        .then((stats) => {
+          let bufferMs = null;
+          stats.forEach((report) => {
+            if (
+              report.type === "inbound-rtp" &&
+              (report.kind === "audio" || report.mediaType === "audio")
+            ) {
+              const delay = report.jitterBufferDelay;
+              const emitted = report.jitterBufferEmittedCount;
+              if (typeof delay === "number" && typeof emitted === "number" && emitted > 0) {
+                if (
+                  prevJbDelay !== null &&
+                  prevJbEmitted !== null &&
+                  emitted > prevJbEmitted &&
+                  delay >= prevJbDelay
+                ) {
+                  bufferMs = ((delay - prevJbDelay) / (emitted - prevJbEmitted)) * 1000.0;
+                } else {
+                  bufferMs = (delay / emitted) * 1000.0;
+                }
+                prevJbDelay = delay;
+                prevJbEmitted = emitted;
+              } else if (typeof report.jitterBufferTargetDelay === "number") {
+                bufferMs = report.jitterBufferTargetDelay * 1000.0;
+              } else if (typeof report.jitterBufferMinimumDelay === "number") {
+                bufferMs = report.jitterBufferMinimumDelay * 1000.0;
+              }
+            }
+          });
+          if (bufferMs !== null && Number.isFinite(bufferMs)) {
+            const clamped = Math.round(Math.max(0, Math.min(400, bufferMs)) * 10) / 10;
+            sendDc({ type: "playback_ack", buffer_ms: clamped });
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          playbackStatsInFlight = false;
+        });
+    }, 100);
+  }
+
   async function connect() {
     btnConnect.disabled = true;
     connState = "connecting";
@@ -971,6 +1032,7 @@
     pc.onconnectionstatechange = () => {
       addLog(t("log_pc_state", { state: pc.connectionState }), "fsm");
       if (pc.connectionState === "failed" || pc.connectionState === "closed") {
+        stopPlaybackTelemetry();
         connState = "idle";
         setConnectedUi(false);
         refreshConnectButton();
@@ -983,9 +1045,11 @@
       setConnectedUi(true);
       refreshConnectButton();
       addLog(t("log_dc_ready"), "info");
+      startPlaybackTelemetry();
       if (chkBrowserAsr.checked) startBrowserAsr();
     };
     dc.onclose = () => {
+      stopPlaybackTelemetry();
       addLog(t("log_dc_closed"), "rb");
     };
     dc.onerror = (e) => {
@@ -1047,7 +1111,7 @@
 
   async function disconnect() {
     stopBrowserAsr();
-    if (playbackTimer) { clearInterval(playbackTimer); playbackTimer = null; }
+    stopPlaybackTelemetry();
     if (dc) { try { dc.close(); } catch (_) {} dc = null; }
     if (pc) { try { pc.close(); } catch (_) {} pc = null; }
     if (localStream) {

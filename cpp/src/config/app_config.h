@@ -11,7 +11,7 @@ namespace rwkv_duplex {
 struct PidGateConfig {
   bool enabled = true;
   double silence_freeze_ms = 300.0;
-  double pre_roll_ms = 160.0;
+  double pre_roll_ms = 240.0;
 };
 
 struct TurnTakingConfig {

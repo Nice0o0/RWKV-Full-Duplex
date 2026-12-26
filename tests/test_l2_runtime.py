@@ -594,6 +594,16 @@ def test_l2_plugin_mode_engine_and_orchestrator(tmp_path: Path) -> None:
     backend.forward_decode(init_state, 42)
     assert backend.get_elapsed(init_state) == 1
 
+    raw_emb_calls = 0
+    orig_lookup_raw = backend.lookup_raw_embeds_f16
+
+    def _spy_lookup_raw(token_ids):
+        nonlocal raw_emb_calls
+        raw_emb_calls += 1
+        return orig_lookup_raw(token_ids)
+
+    backend.lookup_raw_embeds_f16 = _spy_lookup_raw  # type: ignore[method-assign]
+
     engine = L2TimeSliceEngine(
         backend,
         frontend,
@@ -601,6 +611,7 @@ def test_l2_plugin_mode_engine_and_orchestrator(tmp_path: Path) -> None:
         ctrl_init_state=init_state,
     )
     assert engine.uses_plugin_head is True
+    assert raw_emb_calls == 0
 
     state = backend.create_state()
     engine.reset(state)
@@ -613,6 +624,7 @@ def test_l2_plugin_mode_engine_and_orchestrator(tmp_path: Path) -> None:
     assert backend.get_elapsed(state) == 4  # 1 (init) + 3 (audio embeds)
     assert dec.control_token == ControlToken.RESPONSE
     assert dec.control_probs["response"] > 0.9
+    assert raw_emb_calls == 0  # Must never lazily allocate 320 MiB raw_emb_f16 on GPU in L2-Plugin mode!
 
     # Also verify orchestrator loads plugin ctrl_head + reports [L2-Plugin]
     class _PluginStubFrontend(ChunkedLookbackAudioFrontend):

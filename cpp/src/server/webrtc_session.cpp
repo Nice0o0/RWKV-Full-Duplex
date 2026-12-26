@@ -521,7 +521,12 @@ void WebRtcSession::dc_worker_loop() {
       auto j = nlohmann::json::parse(raw);
       std::string msg_type = j.value("type", "");
       if (msg_type == "playback_ack") {
-        orchestrator_->update_client_played_ms(j.value("played_ms", 0.0));
+        if (j.contains("buffer_ms") && j["buffer_ms"].is_number()) {
+          orchestrator_->update_client_buffer_ms(j["buffer_ms"].get<double>());
+        }
+        if (j.contains("played_ms") && j["played_ms"].is_number()) {
+          orchestrator_->update_client_played_ms(j["played_ms"].get<double>());
+        }
       } else if (msg_type == "browser_asr") {
         orchestrator_->handle_browser_asr_transcript(
             j.value("text", ""), j.value("is_final", false), j.value("from_mic", true));

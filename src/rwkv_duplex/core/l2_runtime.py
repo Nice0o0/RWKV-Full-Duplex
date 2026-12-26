@@ -112,16 +112,26 @@ class L2TimeSliceEngine:
             response_threshold=response_threshold,
         )
 
-        # Pre-cache raw (pre-ln0) boundary embeddings for <|a_start|> and <|a_end|> (vocab mode)
-        bounds = self._backend.lookup_raw_embeds_f16(
-            [int(ControlTokenId.AUDIO_START), int(ControlTokenId.AUDIO_END)]
-        )
-        self._a_start_emb = bounds[0:1].copy()  # [1, C] FP16
-        self._a_end_emb = bounds[1:2].copy()    # [1, C] FP16
+        # Only L2-Hybrid / L2-Pure (vocab control mode) wrap slices in <|a_start|>/<|a_end|>.
+        # Avoiding lookup_raw_embeds_f16 in L2-Plugin mode prevents RWKV-Infer4CUDA from
+        # lazily allocating a duplicate 320 MiB raw_emb_f16 table on GPU.
+        self._a_start_emb: np.ndarray | None = None
+        self._a_end_emb: np.ndarray | None = None
+        if self._ctrl_head is None:
+            self._ensure_boundary_embeds()
 
         self._slice_index = 0
         self._assistant_speaking = False
         self._pending_utf8_ids: list[int] = []
+
+    def _ensure_boundary_embeds(self) -> tuple[np.ndarray, np.ndarray]:
+        if self._a_start_emb is None or self._a_end_emb is None:
+            bounds = self._backend.lookup_raw_embeds_f16(
+                [int(ControlTokenId.AUDIO_START), int(ControlTokenId.AUDIO_END)]
+            )
+            self._a_start_emb = bounds[0:1].copy()  # [1, C] FP16
+            self._a_end_emb = bounds[1:2].copy()    # [1, C] FP16
+        return self._a_start_emb, self._a_end_emb
 
     @property
     def uses_plugin_head(self) -> bool:
@@ -154,8 +164,9 @@ class L2TimeSliceEngine:
         fe_ms = (time.perf_counter() - t_fe0) * 1000.0
 
         t_rw0 = time.perf_counter()
+        a_start_emb, a_end_emb = self._ensure_boundary_embeds()
         slice_embeds = np.concatenate(
-            [self._a_start_emb, audio_embeds, self._a_end_emb], axis=0
+            [a_start_emb, audio_embeds, a_end_emb], axis=0
         )  # [5, C] FP16
         self._backend.forward_embeds_f16(state, slice_embeds, apply_ln0=True)
 
@@ -302,8 +313,9 @@ class L2TimeSliceEngine:
             )
             ctrl_logits = self._ctrl_head.predict(hidden_f32)
         else:
+            a_start_emb, a_end_emb = self._ensure_boundary_embeds()
             slice_embeds = np.concatenate(
-                [self._a_start_emb, audio_embeds, self._a_end_emb], axis=0
+                [a_start_emb, audio_embeds, a_end_emb], axis=0
             )  # [5, C] FP16
             self._backend.forward_embeds_f16(state, slice_embeds, apply_ln0=True)
             ctrl_ids = self._arbitrator.control_token_ids

@@ -102,7 +102,20 @@ struct Span {
   std::string turn;
 };
 
-std::vector<int> build_gt_classes(const std::vector<Span>& spans, int num_slices, int user_ch, int asst_ch) {
+size_t utf8_codepoint_len(const std::string& s) {
+  size_t count = 0;
+  for (unsigned char c : s) {
+    if ((c & 0xC0u) != 0x80u) ++count;
+  }
+  return count;
+}
+
+struct SliceGt {
+  int cls = 1;
+  int asst_chars = 0;
+};
+
+std::vector<SliceGt> build_gt_classes(const std::vector<Span>& spans, int num_slices, int user_ch, int asst_ch) {
   constexpr double kSliceSec = 0.36;
   std::vector<Span> u_spans, a_spans;
   for (const auto& s : spans) {
@@ -110,7 +123,13 @@ std::vector<int> build_gt_classes(const std::vector<Span>& spans, int num_slices
     if (s.ch == user_ch) u_spans.push_back(s);
     else if (s.ch == asst_ch) a_spans.push_back(s);
   }
-  struct AsstEv { bool is_start; bool is_end; bool was_cut; };
+  auto by_time = [](const Span& a, const Span& b) {
+    return (a.start_s != b.start_s) ? (a.start_s < b.start_s) : (a.end_s < b.end_s);
+  };
+  std::stable_sort(u_spans.begin(), u_spans.end(), by_time);
+  std::stable_sort(a_spans.begin(), a_spans.end(), by_time);
+
+  struct AsstEv { int piece_chars; bool is_start; bool is_end; bool was_cut; };
   std::vector<std::vector<AsstEv>> asst_by_slice(static_cast<size_t>(num_slices));
   for (const auto& sp : a_spans) {
     double cut_s = -1.0;
@@ -127,14 +146,22 @@ std::vector<int> build_gt_classes(const std::vector<Span>& spans, int num_slices
     }
     const int s0 = std::max(0, static_cast<int>(std::floor(sp.start_s / kSliceSec)));
     const int s1 = std::min(num_slices - 1, std::max(s0, static_cast<int>(std::floor((sp.end_s - 1e-4) / kSliceSec))));
-    for (int s = s0; s <= s1; ++s) {
+    const int n_slots = s1 - s0 + 1;
+    const int total_chars = static_cast<int>(utf8_codepoint_len(sp.text));
+    int prev_pos = 0;
+    for (int k = 0; k < n_slots; ++k) {
+      const int s = s0 + k;
+      const double frac = static_cast<double>(k + 1) / static_cast<double>(n_slots);
+      const int cur_pos = (k == n_slots - 1) ? total_chars : static_cast<int>(std::llround(frac * total_chars));
+      const int piece_chars = std::max(0, cur_pos - prev_pos);
+      prev_pos = cur_pos;
       const bool was_cut = (cut_s > 0.0) && ((s + 1) * kSliceSec >= cut_s);
-      asst_by_slice[static_cast<size_t>(s)].push_back({s == s0, s == s1, was_cut});
+      asst_by_slice[static_cast<size_t>(s)].push_back({piece_chars, k == 0, k == n_slots - 1, was_cut});
       if (was_cut) break;
     }
   }
 
-  std::vector<int> gt(static_cast<size_t>(num_slices), 1);
+  std::vector<SliceGt> gt(static_cast<size_t>(num_slices));
   bool asst_speaking = false;
   for (int s = 0; s < num_slices; ++s) {
     const double t0 = s * kSliceSec, t1 = t0 + kSliceSec;
@@ -150,6 +177,7 @@ std::vector<int> build_gt_classes(const std::vector<Span>& spans, int num_slices
     }
     const auto& evs = asst_by_slice[static_cast<size_t>(s)];
     int cls = 1;
+    int asst_chars = 0;
     if (!evs.empty()) {
       bool has_new = false;
       for (const auto& e : evs) if (e.is_start) has_new = true;
@@ -161,23 +189,33 @@ std::vector<int> build_gt_classes(const std::vector<Span>& spans, int num_slices
       } else {
         cls = is_quiet ? 1 : 2;
       }
-      for (const auto& e : evs) if (e.was_cut || e.is_end) asst_speaking = false;
+      for (const auto& e : evs) {
+        asst_chars += e.piece_chars;
+        if (e.was_cut || e.is_end) asst_speaking = false;
+      }
     } else {
       if (u_state == "incomplete") cls = 0;
       else if (u_state == "backchannel" || u_state == "silence" || u_state == "wait") cls = 1;
       else cls = 0;
     }
-    gt[static_cast<size_t>(s)] = cls;
+    gt[static_cast<size_t>(s)] = SliceGt{cls, asst_chars};
   }
   return gt;
 }
 
-int find_richest_window(const std::vector<int>& gt, int win_len) {
+// Match Python `eval_l2_local_gt.py:_find_richest_window` exactly (including `+ min(c_txt, 200)` tie-breaker)
+int find_richest_window(const std::vector<SliceGt>& gt, int win_len) {
   int best_s = 0, best_score = -1;
-  for (int s = 0; s + win_len <= static_cast<int>(gt.size()); s += 10) {
+  const int limit = std::max(1, static_cast<int>(gt.size()) - win_len);
+  for (int s = 0; s < limit; s += 10) {
     int c[3] = {0, 0, 0};
-    for (int k = 0; k < win_len; ++k) c[gt[static_cast<size_t>(s + k)]]++;
-    int score = std::min({c[0], c[1], c[2] * 2}) * 100;
+    int c_txt = 0;
+    const int end_k = std::min(static_cast<int>(gt.size()), s + win_len);
+    for (int k = s; k < end_k; ++k) {
+      c[gt[static_cast<size_t>(k)].cls]++;
+      c_txt += gt[static_cast<size_t>(k)].asst_chars;
+    }
+    int score = std::min({c[0], c[1], c[2] * 2}) * 100 + std::min(c_txt, 200);
     if (score > best_score) { best_score = score; best_s = s; }
   }
   return best_s;
@@ -285,7 +323,7 @@ int main() {
         int pred = 0;
         if (logits[1] > logits[pred]) pred = 1;
         if (logits[2] > logits[pred]) pred = 2;
-        conf[gt[static_cast<size_t>(s_idx)]][pred]++;
+        conf[gt[static_cast<size_t>(s_idx)].cls][pred]++;
       }
     }
 

@@ -31,7 +31,7 @@ duplex:
   phase: 2
   timeslice_ms: 360
   ring_buffer_capacity: 64
-  snapshot_interval_chars: 4
+  snapshot_interval_chars: 4  # Legacy/optional; runtime captures 1 snapshot per TTS clause
   phase2_bundle_dir: "checkpoints/g1n-2.9b-l2-plugin/local_bundle"
   phase2_mode: "hybrid"
   phase2_asr_language: "auto"
@@ -47,7 +47,7 @@ duplex:
   pid_gate:
     enabled: true
     silence_freeze_ms: 300
-    pre_roll_ms: 160
+    pre_roll_ms: 240
 
   turn_taking:
     vad_speech_threshold: 0.55

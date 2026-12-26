@@ -30,7 +30,7 @@ duplex:
   phase: 1                  # 1 = L0/L1 ASR + State Rollback; 2 = L2 Continuous Audio Encoder
   timeslice_ms: 360         # Integer multiple of WebRTC 20ms & SenseVoice 120ms (3 tokens)
   ring_buffer_capacity: 64  # Zero-VRAM Pinned CPU RAM snapshots (~12-15s window)
-  snapshot_interval_chars: 4
+  snapshot_interval_chars: 4  # Legacy/optional; runtime captures 1 snapshot per TTS clause
   system_prompt: >-
     你是一个自然、亲切、反应敏捷的实时语音助手。
     请始终用口语化、简短精炼的中文直接回答，每次回复控制在1到3句以内，
@@ -39,7 +39,7 @@ duplex:
   pid_gate:
     enabled: true
     silence_freeze_ms: 300
-    pre_roll_ms: 160
+    pre_roll_ms: 240
 
   turn_taking:
     vad_speech_threshold: 0.55

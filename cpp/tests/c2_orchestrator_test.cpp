@@ -530,11 +530,17 @@ int main(int argc, char** argv) {
     }
     std::cout << "[PASS] Backchannel ('嗯，对') ignored cleanly while SPEAKING.\n";
 
-    // Force barge-in rollback at partial playback PTS
+    // Force barge-in rollback: verify client jitter-buffer telemetry & strict mid-Clause-1 rollback
+    orch.update_client_buffer_ms(95.0);
     orch.update_client_played_ms(200.0);
     auto rb = orch.force_barge_in("不用讲故事了，用一句话告诉我1加1等于几？");
     if (!rb.has_value()) {
       std::cerr << "[FAIL] force_barge_in did not produce RollbackResult!\n";
+      return 1;
+    }
+    if (rb->target_meta.end_pts_ms.has_value() && *rb->target_meta.end_pts_ms > 200.0) {
+      std::cerr << "[FAIL] Rollback retained an unfinished clause ending at "
+                << *rb->target_meta.end_pts_ms << "ms (> played_ms=200ms)!\n";
       return 1;
     }
     std::cout << "[PASS] Barge-in State Rollback succeeded: restore_dma=" << rb->restore_dma_ms

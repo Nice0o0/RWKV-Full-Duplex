@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -132,7 +133,6 @@ class DuplexOrchestrator:
             if config.rwkv.initial_state_pth
             else backend.create_state()
         )
-        self._shadow_state = backend.create_state()
         self._ring = StateRingBuffer(backend, capacity=config.duplex.ring_buffer_capacity)
         self._pid_gate = PIDSilenceGate(config.duplex.pid_gate, frame_ms=20.0)
         self._arbitrator = Phase1Arbitrator(config.duplex.turn_taking)
@@ -169,6 +169,8 @@ class DuplexOrchestrator:
         # Client playback clock tracking
         self._client_played_ms: float | None = None
         self._client_played_updated_ms: float = 0.0
+        self._client_buffer_ms: float | None = None
+        self._client_buffer_updated_ms: float = 0.0
         self._has_local_asr = not isinstance(self._asr, NullOrInjectedASR)
 
         # Phase 2 L2 native full-duplex engine (hybrid or pure_l2 when duplex.phase == 2)
@@ -307,17 +309,28 @@ class DuplexOrchestrator:
         self._client_played_ms = float(played_ms)
         self._client_played_updated_ms = time.perf_counter() * 1000.0
 
+    def update_client_buffer_ms(self, buffer_ms: float) -> None:
+        val = float(buffer_ms)
+        if not math.isfinite(val):
+            return
+        self._client_buffer_ms = max(0.0, min(400.0, val))
+        self._client_buffer_updated_ms = time.perf_counter() * 1000.0
+
     def get_effective_played_ms(self) -> float:
         sent_pts = self._sink.get_sent_pts_ms()
         jitter = float(self._cfg.duplex.turn_taking.playback_jitter_compensation_ms)
-        server_est = max(0.0, sent_pts - jitter)
         now = time.perf_counter() * 1000.0
         if (
             self._client_played_ms is not None
             and (now - self._client_played_updated_ms) < 500.0
         ):
             return min(sent_pts, max(0.0, self._client_played_ms))
-        return server_est
+        if (
+            self._client_buffer_ms is not None
+            and (now - self._client_buffer_updated_ms) < 500.0
+        ):
+            jitter = self._client_buffer_ms
+        return max(0.0, sent_pts - jitter)
 
     def set_pid_gate_enabled(self, enabled: bool) -> None:
         self._pid_gate.enabled = enabled
@@ -347,6 +360,7 @@ class DuplexOrchestrator:
         self._pending_pre_assistant_continuation = False
         self._turn_counter = 0
         self._client_played_ms = None
+        self._client_buffer_ms = None
         self._clear_browser_partial_state()
         self._listening_speech_ms = 0.0
         self._listening_silence_ms = 0.0
@@ -1564,7 +1578,6 @@ class DuplexOrchestrator:
     def _cleanup_gpu_sync(self) -> None:
         self._ring.close()
         self._backend.destroy_state(self._state)
-        self._backend.destroy_state(self._shadow_state)
         if self._l2_ctrl_state is not None:
             self._backend.destroy_state(self._l2_ctrl_state)
         if self._l2_ctrl_init_state is not None:

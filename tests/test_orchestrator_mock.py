@@ -197,3 +197,50 @@ async def test_bystander_chatter_does_not_trap_listening() -> None:
     assert orch._turn_counter == turn_id_before_dup
 
     await orch.close()
+
+
+@pytest.mark.asyncio
+async def test_mid_clause1_rollback_and_client_buffer_ms() -> None:
+    cfg = AppConfig()
+    cfg.rwkv.backend = "mock"
+    backend = MockRWKVBackend()
+    backend.set_scripted_reply("第一句话很长需要较长时间播完，第二句话也已经生成。")
+    sink = NullAudioOutputSink()
+    orch = DuplexOrchestrator(
+        config=cfg,
+        backend=backend,
+        vad=RMSVad(),
+        asr=NullOrInjectedASR(),
+        tts=ToneTestTTS(target_sr=24000, ms_per_char=120.0),
+        audio_sink=sink,
+    )
+    await orch.initialize()
+
+    # Verify live client buffer_ms overrides static jitter fallback while explicit played_ms takes precedence
+    sink._pts_ms = 500.0
+    assert orch.get_effective_played_ms() == 440.0  # static 60ms fallback
+    orch.update_client_buffer_ms(110.0)
+    assert orch.get_effective_played_ms() == 390.0
+    orch.update_client_played_ms(320.0)
+    assert orch.get_effective_played_ms() == 320.0
+    await orch.reset_session()
+
+    await orch.handle_browser_asr_transcript("请开始讲述", is_final=True)
+    for _ in range(50):
+        if len(sink.enqueued_chunks) >= 2:
+            break
+        await asyncio.sleep(0.02)
+    assert len(sink.enqueued_chunks) >= 2
+
+    # Barge in mid-Clause-1 (after start_pts_1, BEFORE end_pts_1): must roll back to turn_start (zero unheard tail!)
+    _, first_snap_id, first_start_pts, first_end_pts = sink.enqueued_chunks[0]
+    assert first_end_pts > first_start_pts + 100.0
+    orch.update_client_played_ms(first_start_pts + 50.0)
+    rb = await orch.force_barge_in("停一下")
+    assert rb is not None
+    assert rb.target_meta.is_turn_start is True
+    assert rb.target_meta.snapshot_id != first_snap_id
+    assert rb.kept_text == ""
+    assert len(rb.discarded_text) > 0
+
+    await orch.close()

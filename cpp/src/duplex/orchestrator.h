@@ -105,6 +105,7 @@ class DuplexOrchestrator {
 
   // Client DataChannel commands
   void update_client_played_ms(double played_ms);
+  void update_client_buffer_ms(double buffer_ms);
   void handle_browser_asr_transcript(const std::string& text, bool is_final, bool from_mic_asr = false);
   void handle_text_turn(const std::string& text);
   std::optional<RollbackResult> force_barge_in(const std::string& new_user_text = "");
@@ -318,9 +319,11 @@ class DuplexOrchestrator {
   mutable std::mutex played_mu_;
   std::optional<double> client_played_ms_;
   double client_played_updated_ms_ = 0.0;
+  std::optional<double> client_buffer_ms_;
+  double client_buffer_updated_ms_ = 0.0;
 
   // L2-Hybrid buffers
-  static constexpr size_t kRecentPreRollSamples = 3840;  // Continuous 240ms pre-roll @ 16kHz
+  size_t recent_pre_roll_samples_ = 3840;  // Derived from cfg.duplex.pid_gate.pre_roll_ms @ sample_rate_in
   std::deque<float> recent_pcm_16k_;
   std::vector<float> l2_pcm_buf_;
   std::vector<float> l2_utt_pcm_;

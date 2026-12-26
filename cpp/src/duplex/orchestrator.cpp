@@ -190,6 +190,10 @@ DuplexOrchestrator::DuplexOrchestrator(
       fsm_([this](const TransitionRecord& rec) { handle_fsm_transition(rec); }),
       frontend_(std::move(audio_frontend)),
       ctrl_head_(std::move(ctrl_head)) {
+  recent_pre_roll_samples_ = static_cast<size_t>(std::llround(
+      std::max(0.0, cfg_.duplex.pid_gate.pre_roll_ms) *
+      static_cast<double>(std::max(8000, cfg_.speech.sample_rate_in)) / 1000.0));
+
   // Start dedicated GPU worker thread
   gpu_thread_ = std::thread([this]() { gpu_worker_loop(); });
 
@@ -201,8 +205,13 @@ DuplexOrchestrator::DuplexOrchestrator(
       if (!ctrl_init_state_pth.empty() && std::filesystem::exists(ctrl_init_state_pth)) {
         l2_ctrl_init_state_ = engine_.load_state_pth(ctrl_init_state_pth);
       }
-      a_start_embed_f16_ = engine_.lookup_raw_embeds_f16({kTokAudioStart});
-      a_end_embed_f16_ = engine_.lookup_raw_embeds_f16({kTokAudioEnd});
+      if (!is_l2_plugin()) {
+        // Only L2-Hybrid (vocab control mode) wraps audio slices in <|a_start|> / <|a_end|>.
+        // Skipping this in L2-Plugin / Native Audio-In avoids lazily allocating a second
+        // 320 MiB raw_emb_f16 table on GPU inside RWKV-Infer4CUDA.
+        a_start_embed_f16_ = engine_.lookup_raw_embeds_f16({kTokAudioStart});
+        a_end_embed_f16_ = engine_.lookup_raw_embeds_f16({kTokAudioEnd});
+      }
       reset_l2_ctrl_state_gpu();
     }
   });
@@ -355,16 +364,25 @@ void DuplexOrchestrator::update_client_played_ms(double played_ms) {
   client_played_updated_ms_ = steady_now_ms();
 }
 
+void DuplexOrchestrator::update_client_buffer_ms(double buffer_ms) {
+  if (!std::isfinite(buffer_ms)) return;
+  std::lock_guard<std::mutex> lk(played_mu_);
+  client_buffer_ms_ = std::clamp(buffer_ms, 0.0, 400.0);
+  client_buffer_updated_ms_ = steady_now_ms();
+}
+
 double DuplexOrchestrator::get_effective_played_ms() const {
   double sent_pts = sink_.get_sent_pts_ms();
   double jitter = cfg_.duplex.turn_taking.playback_jitter_compensation_ms;
-  double server_est = std::max(0.0, sent_pts - jitter);
   double now = steady_now_ms();
   std::lock_guard<std::mutex> lk(played_mu_);
   if (client_played_ms_.has_value() && (now - client_played_updated_ms_) < 500.0) {
     return std::min(sent_pts, std::max(0.0, *client_played_ms_));
   }
-  return server_est;
+  if (client_buffer_ms_.has_value() && (now - client_buffer_updated_ms_) < 500.0) {
+    jitter = *client_buffer_ms_;
+  }
+  return std::max(0.0, sent_pts - jitter);
 }
 
 void DuplexOrchestrator::set_pid_gate_enabled(bool enabled) {
@@ -421,6 +439,7 @@ void DuplexOrchestrator::reset_session() {
   {
     std::lock_guard<std::mutex> lk(played_mu_);
     client_played_ms_.reset();
+    client_buffer_ms_.reset();
   }
   run_gpu([this]() {
     prefill_system_gpu();
@@ -531,9 +550,9 @@ void DuplexOrchestrator::process_audio_frame(const float* pcm_16k_f32, size_t n,
     }
 
     if (!gate_res.should_step_rwkv && cur_state == DuplexState::IDLE) {
-      // Keep continuous 240ms rolling pre-roll updated even during frozen silence!
+      // Keep continuous rolling pre-roll updated even during frozen silence!
       recent_pcm_16k_.insert(recent_pcm_16k_.end(), pcm_16k_f32, pcm_16k_f32 + n);
-      while (recent_pcm_16k_.size() > kRecentPreRollSamples) recent_pcm_16k_.pop_front();
+      while (recent_pcm_16k_.size() > recent_pre_roll_samples_) recent_pcm_16k_.pop_front();
       if (emit_vad) {
         emit_json(make_vad_telemetry_json(
             is_nearfield_speech, vad_res.prob, vad_res.rms,
@@ -549,14 +568,14 @@ void DuplexOrchestrator::process_audio_frame(const float* pcm_16k_f32, size_t n,
         gate_res.frozen, gate_res.silence_ms, gate_res.skipped_silence_frames));
   }
 
-  // Grab the continuous 240ms pre-roll BEFORE appending the current frame so speech onset
+  // Grab the continuous rolling pre-roll BEFORE appending the current frame so speech onset
   // NEVER loses its initial consonant ("不", "分", "停") in either IDLE or SPEAKING!
   std::vector<float> rolling_pre_roll;
   {
     std::lock_guard<std::mutex> lk(ctrl_mu_);
     rolling_pre_roll.assign(recent_pcm_16k_.begin(), recent_pcm_16k_.end());
     recent_pcm_16k_.insert(recent_pcm_16k_.end(), pcm_16k_f32, pcm_16k_f32 + n);
-    while (recent_pcm_16k_.size() > kRecentPreRollSamples) recent_pcm_16k_.pop_front();
+    while (recent_pcm_16k_.size() > recent_pre_roll_samples_) recent_pcm_16k_.pop_front();
   }
 
   // Phase 2 L2-Hybrid / L2-Plugin path

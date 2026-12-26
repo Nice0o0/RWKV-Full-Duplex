@@ -81,19 +81,15 @@ std::optional<StateSnapshotMeta> StateRingManager::find_snapshot_for_pts(
               return a.snapshot_id < b.snapshot_id;
             });
 
-  // 1. Highest snapshot fully heard (end_pts_ms <= played_ms)
+  // 1. Highest snapshot fully heard (end_pts_ms <= played_ms).
+  //    Never keep a partially-heard clause snapshot (captured at clause END),
+  //    otherwise unplayed tail words of Clause 1 would leak into RWKV-7 state.
   for (auto it = candidates.rbegin(); it != candidates.rend(); ++it) {
     if (it->end_pts_ms.has_value() && *it->end_pts_ms <= played_ms) {
       return *it;
     }
   }
-  // 2. Highest snapshot partially heard (start_pts_ms <= played_ms)
-  for (auto it = candidates.rbegin(); it != candidates.rend(); ++it) {
-    if (it->start_pts_ms.has_value() && *it->start_pts_ms <= played_ms) {
-      return *it;
-    }
-  }
-  // 3. Turn's start snapshot (interrupted before first word)
+  // 2. Turn's start snapshot (interrupted before Clause 1 finished playing)
   for (auto it = candidates.rbegin(); it != candidates.rend(); ++it) {
     if (it->is_turn_start) {
       return *it;
