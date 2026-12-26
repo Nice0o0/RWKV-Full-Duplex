@@ -51,7 +51,7 @@ LONG WINAPI unhandled_exception_logger(EXCEPTION_POINTERS* ep) {
 #endif
 
 #ifndef RWKV_DUPLEX_VERSION
-#define RWKV_DUPLEX_VERSION "0.6.0"
+#define RWKV_DUPLEX_VERSION "0.7.0"
 #endif
 
 void print_usage(const char* prog) {

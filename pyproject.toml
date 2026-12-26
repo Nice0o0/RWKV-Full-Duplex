@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rwkv-full-duplex"
-version = "0.6.0"
+version = "0.7.0"
 description = "Real-time Full-Duplex Voice Interaction System powered by RWKV-7 (RWKV-Infer4CUDA)"
 readme = "README.md"
 license = { text = "Apache-2.0" }
