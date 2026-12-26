@@ -75,12 +75,27 @@ def resolve_path(path_str: str | Path, base_dir: Path | None = None) -> Path:
     return (base_dir or repo_root()) / p
 
 
+def resolve_cli_path(path_str: str | Path, base_dir: Path | None = None) -> Path:
+    """Resolve a CLI or env path: expand env/`~`, check CWD first, then fall back to repo root."""
+    cleaned = expand_env_vars(os.fspath(path_str))
+    p = Path(cleaned)
+    if not cleaned or p.is_absolute():
+        return p
+    cwd_cand = Path.cwd() / p
+    if cwd_cand.exists():
+        return cwd_cand
+    root_cand = (base_dir or repo_root()) / p
+    if root_cand.exists():
+        return root_cand
+    return cwd_cand
+
+
 def resolve_bridge_lib_path(configured: str = "") -> Path:
     """Resolve the native RWKV-Infer4CUDA bridge library across Windows/Linux/macOS."""
     env_override = os.environ.get("RWKV_BRIDGE_LIB", "").strip()
     raw = env_override or expand_env_vars(configured).strip()
     if raw and raw.lower() != "auto":
-        return resolve_path(raw)
+        return resolve_cli_path(raw) if env_override else resolve_path(raw)
 
     root = repo_root()
     if sys.platform == "win32":
@@ -113,7 +128,7 @@ def resolve_vocab_path(configured: str = "") -> Path:
     raw = env_override or expand_env_vars(configured).strip()
     candidates: list[Path] = []
     if raw and raw.lower() != "auto":
-        candidates.append(resolve_path(raw))
+        candidates.append(resolve_cli_path(raw) if env_override else resolve_path(raw))
     root = repo_root()
     candidates.append(root / "assets" / "rwkv_vocab_v20230424.txt")
     infer_root = os.environ.get("RWKV_INFER_ROOT", "").strip()
@@ -132,24 +147,25 @@ _DEFAULT_MODEL_PLACEHOLDERS = {
     "auto",
     "models/rwkv7-2.9b-w8a16.rwkvq",
     "checkpoints/g1n-2.9b-l2/rwkv7-g1n-2.9b-l2-w8a16.rwkvq",
+    "checkpoints/g1n-2.9b-native-audio/rwkv7-g1n-2.9b-native-audio-v2.1.1-w8a16.rwkvq",
 }
 
 
 def resolve_model_path(configured: str = "", *, phase: int = 1) -> Path:
-    """Resolve RWKV model weight path (`.rwkvq` / `.pth`) with smart `models/` auto-discovery.
+    """Resolve RWKV model weight path (`.rwkvq` / `.pth`) with profile-scoped auto-discovery.
 
     Order:
       1. Explicit `RWKV_MODEL_PATH` env var or configured path if it exists on disk.
       2. When using a default placeholder (or `"auto"`), auto-discover any `.rwkvq` (preferred)
-         or `.pth` (>= 100 MB) placed inside `models/` or `checkpoints/` so new users can simply
-         drop a weight file into `models/` with zero YAML edits.
+         or `.pth` (>= 100 MB) in the mode's matching directory (`models/`, `checkpoints/g1n-2.9b-l2/`,
+         or `checkpoints/g1n-2.9b-native-audio/`), without silently crossing incompatible modes.
       3. Return the configured path so callers can raise an actionable FileNotFoundError.
     """
     env_override = os.environ.get("RWKV_MODEL_PATH", "").strip()
     raw = env_override or expand_env_vars(configured).strip()
     norm_raw = raw.replace("\\", "/")
     if raw and raw.lower() != "auto":
-        explicit = resolve_path(raw)
+        explicit = resolve_cli_path(raw) if env_override else resolve_path(raw)
         if explicit.exists():
             return explicit
         # If user passed a custom non-default path that does not exist, fail loudly instead of silently picking another file
@@ -159,33 +175,54 @@ def resolve_model_path(configured: str = "", *, phase: int = 1) -> Path:
         explicit = repo_root() / "models" / "rwkv7-2.9b-w8a16.rwkvq"
 
     root = repo_root()
-    search_roots = (
-        [root / "checkpoints", root / "models"]
-        if phase == 2
-        else [root / "models", root / "checkpoints"]
-    )
-    found: list[Path] = []
-    for base in search_roots:
+    is_native_placeholder = norm_raw.startswith("checkpoints/g1n-2.9b-native-audio/")
+    is_l2_placeholder = norm_raw.startswith("checkpoints/g1n-2.9b-l2/")
+    is_models_placeholder = norm_raw == "models/rwkv7-2.9b-w8a16.rwkvq"
+
+    if is_native_placeholder:
+        search_roots = [root / "checkpoints" / "g1n-2.9b-native-audio"]
+    elif is_l2_placeholder:
+        search_roots = [root / "checkpoints" / "g1n-2.9b-l2"]
+    elif is_models_placeholder:
+        search_roots = [root / "models"]
+    elif phase == 2:
+        search_roots = [root / "models", root / "checkpoints" / "g1n-2.9b-l2"]
+    else:
+        search_roots = [root / "models"]
+
+    found: list[tuple[int, Path]] = []
+    for di, base in enumerate(search_roots):
         if not base.is_dir():
             continue
         for ext in ("*.rwkvq", "*.pth"):
-            for p in sorted(base.rglob(ext)):
+            for p in sorted(base.glob(ext)):
                 try:
                     if p.is_file() and p.stat().st_size >= 100 * 1024 * 1024:
-                        found.append(p)
+                        found.append((di, p))
                 except OSError:
                     continue
 
     if found:
-        def _rank(p: Path) -> tuple[int, int, str]:
+        def _rank(item: tuple[int, Path]) -> tuple[int, int, int, str]:
+            di, p = item
             is_rwkvq = 0 if p.suffix.lower() == ".rwkvq" else 1
             name_l = p.name.lower()
-            is_l2 = 0 if ("l2" in name_l or "duplex" in name_l) else 1
-            phase_pref = is_l2 if phase == 2 else (0 if is_l2 == 1 else 1)
-            return (phase_pref, is_rwkvq, str(p))
+            ver_pref = 0 if (is_native_placeholder and "v2" in name_l) else 1
+            return (di, is_rwkvq, ver_pref, p.name)
+
+        if is_native_placeholder:
+            found.sort(key=lambda item: (item[0], 0 if item[1].suffix.lower() == ".rwkvq" else 1, 0 if "v2" in item[1].name.lower() else 1))
+            # Tie-break within the same (dir, ext, ver) group by descending filename so v2.2 > v2.1.1
+            best_group = (
+                found[0][0],
+                0 if found[0][1].suffix.lower() == ".rwkvq" else 1,
+                0 if "v2" in found[0][1].name.lower() else 1,
+            )
+            group = [p for di, p in found if (di, 0 if p.suffix.lower() == ".rwkvq" else 1, 0 if "v2" in p.name.lower() else 1) == best_group]
+            return sorted(group, key=lambda p: p.name, reverse=True)[0]
 
         found.sort(key=_rank)
-        return found[0]
+        return found[0][1]
 
     return explicit
 
@@ -264,6 +301,7 @@ class DuplexConfig(BaseModel):
     ring_buffer_capacity: int = 64
     snapshot_interval_chars: int = 4
     phase2_bundle_dir: str = "checkpoints/g1n-2.9b-l2/local_bundle"
+    phase2_native_adapter_path: str = ""
     phase2_mode: Literal["hybrid", "pure_l2"] = "hybrid"
     phase2_asr_language: str = "auto"
     phase2_use_rich_tags: bool = True
@@ -320,7 +358,7 @@ class AppConfig(BaseModel):
           5. Explicit environment variables (`RWKV_MODEL_PATH`, `RWKV_VOCAB_PATH`, ...)
         """
         path = (
-            resolve_path(str(config_path))
+            resolve_cli_path(str(config_path))
             if config_path is not None
             else repo_root() / "configs" / "default.yaml"
         )
@@ -358,4 +396,6 @@ class AppConfig(BaseModel):
             cfg.rwkv.tune_cache_dir = expand_env_vars(env_tcd)
         if env_bundle := os.environ.get("RWKV_PHASE2_BUNDLE_DIR", "").strip():
             cfg.duplex.phase2_bundle_dir = expand_env_vars(env_bundle)
+        if env_na := os.environ.get("RWKV_NATIVE_ADAPTER_PATH", "").strip():
+            cfg.duplex.phase2_native_adapter_path = expand_env_vars(env_na)
         return cfg

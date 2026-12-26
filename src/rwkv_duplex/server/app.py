@@ -117,6 +117,9 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
 
 
 def main() -> None:
+    import os
+    from rwkv_duplex.config import resolve_cli_path
+
     parser = argparse.ArgumentParser(description="RWKV-Full-Duplex WebRTC Server")
     parser.add_argument("--config", type=str, default=None, help="Path to YAML config file")
     parser.add_argument("--model", type=str, default=None, help="Override RWKV model path (.rwkvq / .pth)")
@@ -130,17 +133,31 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    cfg = AppConfig.load(args.config)
+    config_path: Path | None = None
+    if args.config is not None:
+        config_path = resolve_cli_path(args.config)
+        if not config_path.exists():
+            parser.error(f"Config file not found: {config_path}")
+
+    cfg = AppConfig.load(config_path)
     if args.mock:
         cfg.rwkv.backend = "mock"
     if args.model:
-        cfg.rwkv.model_path = args.model
+        resolved_model = str(resolve_cli_path(args.model))
+        cfg.rwkv.model_path = resolved_model
+        os.environ["RWKV_MODEL_PATH"] = resolved_model
     if args.vocab:
-        cfg.rwkv.vocab_path = args.vocab
+        resolved_vocab = str(resolve_cli_path(args.vocab))
+        cfg.rwkv.vocab_path = resolved_vocab
+        os.environ["RWKV_VOCAB_PATH"] = resolved_vocab
     if args.bridge_lib:
-        cfg.rwkv.dll_path = args.bridge_lib
+        resolved_lib = str(resolve_cli_path(args.bridge_lib))
+        cfg.rwkv.dll_path = resolved_lib
+        os.environ["RWKV_BRIDGE_LIB"] = resolved_lib
     if args.bundle_dir:
-        cfg.duplex.phase2_bundle_dir = args.bundle_dir
+        resolved_bundle = str(resolve_cli_path(args.bundle_dir))
+        cfg.duplex.phase2_bundle_dir = resolved_bundle
+        os.environ["RWKV_PHASE2_BUNDLE_DIR"] = resolved_bundle
     if args.host:
         cfg.server.host = args.host
     if args.port:

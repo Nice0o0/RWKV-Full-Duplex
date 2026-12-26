@@ -83,20 +83,28 @@ duplex:
 
 ### 模式四：`Native Audio-In`（零-ASR 连续音频向量直喂主模型，C++20 支持）
 
-主对话状态直接接收 `NativeAudioAdapter` 输出的连续声学向量（跳过 CTC 文本输入），同时复用 44 MB `L2-Plugin` 实时控场与 `< 1 ms` 回滚：
+主对话状态直接接收 `NativeAudioAdapter` 输出的连续声学向量（跳过 CTC 文本输入），同时复用 44 MB `L2-Plugin` 实时控场与 `< 1 ms` 回滚。
+
+1. **前置依赖**：确保已执行 `./rwkv-duplex --download-plugin` 拉取 SenseVoice ONNX 与 44 MB `L2-Plugin`（推荐再执行 `--download-tts matcha`）。
+2. **获取原生音频权重**：从 HuggingFace 仓库 `native_audio_v2/` 下载 `rwkv7-g1n-2.9b-native-audio-v2.1.1-w8a16.rwkvq` 与 `native_audio_adapter.npz`（放到**任意目录**均可，不强制走 YAML）。
+3. **启动方式（二选一，均不需要修改受 Git 追踪的 YAML）**：
 
 ```bash
-# 1. 确保已通过 --download-plugin 拉取 SenseVoice ONNX 与 44 MB L2-Plugin（推荐再执行 --download-tts matcha）
-# 2. 从 HuggingFace 仓库 native_audio_v2/ 下载 rwkv7-g1n-2.9b-native-audio-v2.1.1-w8a16.rwkvq
-#    与 native_audio_adapter.npz 到 checkpoints/g1n-2.9b-native-audio/，直接启动：
-./rwkv-duplex --config configs/phase2_native_audio.yaml
-# 或显式指定权重与适配器路径：
+# 方式 1（推荐）：命令行直接指定模型与适配器路径
+# 注：--config configs/phase2_native_audio.yaml 用于加载训练对齐的 system_prompt（无 [情绪:...] 标签提示）与采样参数
 ./rwkv-duplex --config configs/phase2_native_audio.yaml \
   --model /path/to/rwkv7-g1n-2.9b-native-audio-v2.1.1-w8a16.rwkvq \
   --native-adapter /path/to/native_audio_adapter.npz
+
+# 方式 2：放入约定目录 checkpoints/g1n-2.9b-native-audio/，直接按 YAML 默认路径启动（免敲长参数）
+# （该目录自动发现 .rwkvq/.pth，兼容 v2.1.1 与 v1 归档文件名；不会误捞 models/ 下的官方底座）
+./rwkv-duplex --config configs/phase2_native_audio.yaml
 ```
 
-> v2.1.1 在线冻结 G1n KL 自蒸馏训练与评测记录见 **[docs/NATIVE_AUDIO_V2_PLAN.md](NATIVE_AUDIO_V2_PLAN.md)**；零-PyTorch 合并量化与 `c3_native_audio_test` 端到端验证见 **[docs/NATIVE_AUDIO_HANDOVER.md](NATIVE_AUDIO_HANDOVER.md)**。
+> - **能否省略 `--config`？** 可以。直接运行 `./rwkv-duplex --model <...> --native-adapter <...>` 同样会开启 `Native Audio-In`（底层默认加载 `configs/phase2_plugin.yaml`），但会沿用 `phase2_plugin.yaml` 的提示词与采样参数，效果建议配合 `--config configs/phase2_native_audio.yaml`。
+> - **严格路径校验**：启动前会校验模型与 `native_audio_adapter.npz` 是否存在，缺失时直接报错退出（不会静默退化回 CTC 模式）。若将 `native_audio_adapter.npz` 放入 `local_bundle/` 且未显式指定 `phase2_native_adapter_path`，程序也会自动发现启用。
+> - **与 `configs/local.yaml` 共存提示**：若之前在全局 `configs/local.yaml` 中写过其他模式的 `rwkv.model_path`，使用方式 2 时会被 `local.yaml` 覆盖（启动时会打印警告）；建议通过方式 1 传 `--model`，或将各模式权重路径分别写入 `configs/<profile>.local.yaml`。
+> - v2.1.1 在线冻结 G1n KL 自蒸馏训练与评测记录见 **[docs/NATIVE_AUDIO_V2_PLAN.md](NATIVE_AUDIO_V2_PLAN.md)**；零-PyTorch 合并量化与 `c3_native_audio_test` 端到端验证见 **[docs/NATIVE_AUDIO_HANDOVER.md](NATIVE_AUDIO_HANDOVER.md)**。
 
 ### 模式五：`Phase 1` 工程基座（无需 Phase 2 插件包，C++20 / Python 均支持）
 
@@ -110,21 +118,28 @@ duplex:
 
 ## 3. 便携 YAML 配置体系与覆盖优先级
 
-C++20 与 Python 共用同一套 YAML 配置结构，**无需修改受 Git 追踪的默认配置文件**。
+C++20 与 Python 共用同一套 YAML 配置结构，**无需修改受 Git 追踪的默认配置文件**。程序启动时始终会先加载一份基础 Profile YAML（不传 `--config` 时默认 `configs/phase2_plugin.yaml`），再按优先级叠加覆盖；模型、词表、插件与适配器路径**既可以直接通过 CLI 参数传入，也可以写入本地 `.local.yaml` 或放到自动发现目录**。
 
 加载优先级（从高到低）：
 **CLI 命令行参数 > 环境变量 > `configs/<profile>.local.yaml` > `configs/local.yaml` > 基础配置 YAML**（默认 `configs/phase2_plugin.yaml`）。
 
-### 方式 A · 零配置自动发现
-将任意官方 RWKV-7 `.rwkvq` 或 `.pth` 放入 `models/`（或将 `L2-Hybrid` 合并权重放入 `checkpoints/g1n-2.9b-l2/`），启动时程序自动扫描并优先加载 `.rwkvq`。
+### 方式 A · 零配置自动发现（按模式目录隔离）
+当未在 CLI / 环境变量 / `.local.yaml` 中指定自定义路径（仍为 YAML 默认占位路径或 `"auto"`）时，程序仅扫描**当前模式对应的目录**并优先加载 `.rwkvq`（不会跨模式误加载不兼容权重；若显式传入了不存在的自定义路径会直接报错）：
+
+- **`L2-Plugin` / `Phase 1`**：扫描 `models/`
+- **`L2-Hybrid` / `L2-Pure`**：扫描 `checkpoints/g1n-2.9b-l2/`
+- **`Native Audio-In`**：扫描 `checkpoints/g1n-2.9b-native-audio/`（优先 `.rwkvq`，且 `v2` 优先于 `v1`）
 
 ### 方式 B · 本地 `.local.yaml` 持久化覆盖（推荐）
-复制 `configs/local.example.yaml` 为 `configs/local.yaml`（对所有配置生效）或 `configs/phase2_plugin.local.yaml` / `configs/phase2_l2.local.yaml`（仅对对应 profile 生效，均已加入 `.gitignore`），只写需要修改的字段即可深度合并：
+复制 `configs/local.example.yaml` 为：
+- `configs/local.yaml`（**对所有模式生效**，建议只放机器级通用项：`tune_cache_dir`、`speech` TTS 配置、`server` 端口、`turn_taking` 阈值）；
+- `configs/<profile>.local.yaml`（如 `configs/phase2_plugin.local.yaml`、`configs/phase2_native_audio.local.yaml`、`configs/phase2_l2.local.yaml`，**仅对对应模式生效**，适合存放模式专属的 `rwkv.model_path` 与 `duplex.phase2_native_adapter_path`，切换模式互不干扰；以上 `.local.yaml` 均已加入 `.gitignore`）。
+
+只需写需要覆盖的字段即可深度合并：
 
 ```yaml
-# configs/local.yaml（示例，按需保留要覆盖的项）
+# configs/local.yaml（通用机器配置示例）
 rwkv:
-  model_path: "/path/to/g1n-2.9b-w8a16.rwkvq"
   tune_cache_dir: "cache/tune"
 sampling:
   temperature: 0.72
@@ -151,14 +166,22 @@ server:
   port: 8765
 ```
 
+```yaml
+# configs/phase2_plugin.local.yaml（模式专属权重路径示例，与 phase2_native_audio.local.yaml 互不覆盖）
+rwkv:
+  model_path: "/path/to/g1n-2.9b-w8a16.rwkvq"
+```
+
 ### 方式 C · CLI 命令行参数与环境变量
 
+CLI 路径参数优先级最高，相对路径优先按**当前工作目录 (CWD)** 解析（不存在时再回退到程序/仓库根目录），并支持 `~` 家目录展开；显式传入不存在的 `--config`、`--model` 或 `--native-adapter` 会在加载模型前立即报错退出。
+
 - **C++20 常用 CLI 参数**：
-  - `--config <yaml>`：指定基础配置文件（默认 `configs/phase2_plugin.yaml`）
-  - `--model <path>`：覆盖 RWKV-7 权重路径（`.rwkvq` / `.pth`）
+  - `--config <yaml>`：指定基础配置文件（默认 `configs/phase2_plugin.yaml`；用于选择模式、提示词与采样预设）
+  - `--model <path>`：直接覆盖 RWKV-7 权重路径（`.rwkvq` / `.pth`，无需写入 YAML）
   - `--vocab <path>`：覆盖词表路径
   - `--bundle-dir <dir>`：覆盖 Phase 2 插件 / `local_bundle` 目录
-  - `--native-adapter <path>`：指定 `native_audio_adapter.npz` 开启零-ASR 原生音频输入模式
+  - `--native-adapter <path>`：直接指定 `native_audio_adapter.npz` 开启零-ASR 原生音频输入模式（无需写入 YAML）
   - `--host <ip>` / `--port <port>`：覆盖监听地址与端口（默认 `127.0.0.1:8765`）
   - `--tts <backend>`：覆盖 TTS 后端（`edge` / `matcha` / `kokoro` / `auto` / `mock`）
   - `--tts-sid <id>` / `--tts-speed <float>`：覆盖本地离线 TTS 说话人 ID 与语速

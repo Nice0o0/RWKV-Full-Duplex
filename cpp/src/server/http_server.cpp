@@ -52,8 +52,12 @@ DuplexHttpServer::DuplexHttpServer(const AppConfig& config, std::unique_ptr<Rwkv
                 << ", state_tuning=" << (std::filesystem::exists(phase2_assets_.ctrl_init_state_pth) ? "yes" : "no")
                 << ")\n";
     } else {
-      std::cout << "[server] Phase 2 bundle not found at '" << cfg_.duplex.phase2_bundle_dir
+      std::cerr << "[server] Phase 2 bundle not found at '" << cfg_.duplex.phase2_bundle_dir
                 << "'; running in Phase 1 mode. (Use --download-plugin to fetch the 44MB L2-Plugin)\n";
+      if (!cfg_.duplex.phase2_native_adapter_path.empty()) {
+        std::cerr << "[server] WARNING: Native Audio-In is disabled until SenseVoice ONNX + L2-Plugin "
+                  << "are downloaded (--download-plugin or --bundle-dir).\n";
+      }
     }
   }
 

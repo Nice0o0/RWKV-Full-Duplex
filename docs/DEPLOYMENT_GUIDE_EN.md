@@ -83,20 +83,28 @@ Launch with `./scripts/run_server.sh --config configs/phase2_l2.yaml` (or `.\scr
 
 ### Mode 4: `Native Audio-In` (Zero-ASR Continuous Audio Embeddings — C++20)
 
-Feeds `NativeAudioAdapter` continuous acoustic embeddings directly into RWKV-7 2.9B `inputs_embeds` (zero ASR text input to the chat LLM) while keeping the 44 MB `L2-Plugin` controller and `< 1 ms` DMA rollback active:
+Feeds `NativeAudioAdapter` continuous acoustic embeddings directly into RWKV-7 2.9B `inputs_embeds` (zero ASR text input to the chat LLM) while keeping the 44 MB `L2-Plugin` controller and `< 1 ms` DMA rollback active.
+
+1. **Prerequisite**: fetch SenseVoice ONNX + the 44 MB `L2-Plugin` via `./rwkv-duplex --download-plugin` (and optionally `--download-tts matcha`).
+2. **Download weights**: fetch `rwkv7-g1n-2.9b-native-audio-v2.1.1-w8a16.rwkvq` and `native_audio_adapter.npz` from Hugging Face `native_audio_v2/` (place them in **any directory** — YAML edits are not required).
+3. **Launch (pick either option)**:
 
 ```bash
-# 1. Ensure SenseVoice ONNX + 44 MB L2-Plugin are fetched via --download-plugin (and optionally --download-tts matcha)
-# 2. Download native_audio_v2/{rwkv7-g1n-2.9b-native-audio-v2.1.1-w8a16.rwkvq,native_audio_adapter.npz}
-#    from Hugging Face into checkpoints/g1n-2.9b-native-audio/, then launch:
-./rwkv-duplex --config configs/phase2_native_audio.yaml
-# Or pass explicit weight and adapter paths:
+# Option 1 (Recommended): pass explicit model & adapter paths on the CLI
+# Note: --config configs/phase2_native_audio.yaml loads the training-aligned system_prompt (no [emotion:...] tag instructions) and sampling preset
 ./rwkv-duplex --config configs/phase2_native_audio.yaml \
   --model /path/to/rwkv7-g1n-2.9b-native-audio-v2.1.1-w8a16.rwkvq \
   --native-adapter /path/to/native_audio_adapter.npz
+
+# Option 2: place both files under checkpoints/g1n-2.9b-native-audio/ to use the YAML defaults with no extra flags
+# (Auto-discovers .rwkvq/.pth in that directory for both v2.1.1 and archived v1 filenames; never falls back to models/)
+./rwkv-duplex --config configs/phase2_native_audio.yaml
 ```
 
-> See **[docs/NATIVE_AUDIO_V2_PLAN.md](NATIVE_AUDIO_V2_PLAN.md)** for v2.1.1 online frozen-G1n KL self-distillation & benchmarks, and **[docs/NATIVE_AUDIO_HANDOVER.md](NATIVE_AUDIO_HANDOVER.md)** for zero-PyTorch merge/quantization and `c3_native_audio_test` verification.
+> - **Can `--config` be omitted?** Yes. Running `./rwkv-duplex --model <...> --native-adapter <...>` directly also enables `Native Audio-In` (using the default `configs/phase2_plugin.yaml` base profile), though passing `--config configs/phase2_native_audio.yaml` is recommended for the aligned prompt and sampling parameters.
+> - **Strict path validation**: startup verifies that both the model and `native_audio_adapter.npz` exist and exits immediately on missing files (no silent fallback to CTC mode). Placing `native_audio_adapter.npz` inside `local_bundle/` is also auto-detected when `phase2_native_adapter_path` is unset.
+> - **Coexisting with `configs/local.yaml`**: if a global `configs/local.yaml` sets `rwkv.model_path` for another mode, it overrides Option 2's model path (startup logs a warning). Pass `--model` or move mode-specific `rwkv.model_path` entries into `configs/<profile>.local.yaml`.
+> - See **[docs/NATIVE_AUDIO_V2_PLAN.md](NATIVE_AUDIO_V2_PLAN.md)** for v2.1.1 online frozen-G1n KL self-distillation & benchmarks, and **[docs/NATIVE_AUDIO_HANDOVER.md](NATIVE_AUDIO_HANDOVER.md)** for zero-PyTorch merge/quantization and `c3_native_audio_test` verification.
 
 ### Mode 5: `Phase 1` Engineering Base (No Phase 2 Bundle Required — C++20 & Python)
 
@@ -110,21 +118,28 @@ Works with any official RWKV-7 1.5B / 2.9B model:
 
 ## 3. Portable YAML Configuration & Override Precedence
 
-Both the C++20 and Python runtimes share the same YAML schema — **no need to edit Git-tracked YAML files**.
+Both the C++20 and Python runtimes share the same YAML schema — **no need to edit Git-tracked YAML files**. Startup always loads one base YAML profile (`configs/phase2_plugin.yaml` when `--config` is omitted) and layers overrides on top; model, vocab, bundle, and adapter paths can be passed **directly on the CLI**, stored in `.local.yaml`, or placed in the mode's auto-discovery directory.
 
 Resolution priority (highest to lowest):
 **CLI flags > Environment variables > `configs/<profile>.local.yaml` > `configs/local.yaml` > Base YAML profile** (default: `configs/phase2_plugin.yaml`).
 
-### Method A · Zero-Config Auto-Discovery
-Drop any official RWKV-7 `.rwkvq` or `.pth` into `models/` (or merged L2 weights into `checkpoints/g1n-2.9b-l2/`). Startup scans automatically and prefers `.rwkvq`.
+### Method A · Zero-Config Auto-Discovery (Isolated Per Mode)
+When no custom path is provided via CLI / env / `.local.yaml` (i.e. using a default placeholder or `"auto"`), startup scans **only the directory belonging to the active mode** and prefers `.rwkvq` (never silently mixing incompatible weights across modes; explicit non-existent custom paths fail immediately):
+
+- **`L2-Plugin` / `Phase 1`**: scans `models/`
+- **`L2-Hybrid` / `L2-Pure`**: scans `checkpoints/g1n-2.9b-l2/`
+- **`Native Audio-In`**: scans `checkpoints/g1n-2.9b-native-audio/` (prefers `.rwkvq` and `v2` over `v1`)
 
 ### Method B · Persistent `.local.yaml` Overrides (Recommended)
-Copy `configs/local.example.yaml` to `configs/local.yaml` (global) or `configs/phase2_plugin.local.yaml` / `configs/phase2_l2.local.yaml` (profile-specific; all gitignored) and specify only the keys to override:
+Copy `configs/local.example.yaml` to:
+- `configs/local.yaml` (**applies to all profiles** — best for machine-wide settings like `tune_cache_dir`, `speech` TTS settings, `server` host/port, and `turn_taking` thresholds);
+- `configs/<profile>.local.yaml` (e.g. `configs/phase2_plugin.local.yaml`, `configs/phase2_native_audio.local.yaml`, `configs/phase2_l2.local.yaml` — **applies only to that profile**, ideal for mode-specific `rwkv.model_path` and `duplex.phase2_native_adapter_path` so switching modes never collides; all `.local.yaml` files are gitignored).
+
+Specify only the keys you want to override:
 
 ```yaml
-# configs/local.yaml (example — include only keys you want to override)
+# configs/local.yaml (machine-wide example)
 rwkv:
-  model_path: "/path/to/g1n-2.9b-w8a16.rwkvq"
   tune_cache_dir: "cache/tune"
 sampling:
   temperature: 0.72
@@ -151,14 +166,22 @@ server:
   port: 8765
 ```
 
+```yaml
+# configs/phase2_plugin.local.yaml (profile-specific weight override; does not collide with phase2_native_audio.local.yaml)
+rwkv:
+  model_path: "/path/to/g1n-2.9b-w8a16.rwkvq"
+```
+
 ### Method C · CLI Flags & Environment Variables
 
+CLI flags have the highest precedence. Relative CLI paths resolve against the **current working directory (CWD)** first (falling back to the app/repo root if absent in CWD) and expand `~`. Missing explicit `--config`, `--model`, or `--native-adapter` paths fail loudly before loading weights onto the GPU.
+
 - **C++20 CLI Flags**:
-  - `--config <yaml>`: base YAML profile (default: `configs/phase2_plugin.yaml`)
-  - `--model <path>`: override RWKV-7 checkpoint path (`.rwkvq` / `.pth`)
+  - `--config <yaml>`: base YAML profile (default: `configs/phase2_plugin.yaml`; selects mode, prompt, and sampling defaults)
+  - `--model <path>`: override RWKV-7 checkpoint path directly (`.rwkvq` / `.pth`, no YAML edit needed)
   - `--vocab <path>`: override vocabulary file path
   - `--bundle-dir <dir>`: override Phase 2 plugin / `local_bundle` directory
-  - `--native-adapter <path>`: enable Zero-ASR Native Audio-In with a `native_audio_adapter.npz` file
+  - `--native-adapter <path>`: enable Zero-ASR Native Audio-In directly with a `native_audio_adapter.npz` file (no YAML edit needed)
   - `--host <ip>` / `--port <port>`: bind host and port (default: `127.0.0.1:8765`)
   - `--tts <backend>`: override TTS backend (`edge` / `matcha` / `kokoro` / `auto` / `mock`)
   - `--tts-sid <id>` / `--tts-speed <float>`: override local offline TTS speaker ID and speed

@@ -72,12 +72,22 @@ struct AppConfig {
   SpeechConfig speech;
   ServerConfig server;
   std::filesystem::path root_dir;
+  std::filesystem::path config_path;
+  bool model_path_overridden_by_shared_local = false;
 
   static std::filesystem::path find_repo_root(const std::filesystem::path& start = std::filesystem::current_path());
   static std::string expand_env_vars(const std::string& raw);
   static std::filesystem::path resolve_path(const std::string& raw, const std::filesystem::path& root);
-  static std::filesystem::path resolve_model_path(const std::string& configured, int phase, const std::filesystem::path& root);
-  static AppConfig load(const std::filesystem::path& yaml_path, bool load_local_overrides = true);
+  static std::filesystem::path resolve_cli_path(const std::string& raw, const std::filesystem::path& root);
+  static std::filesystem::path resolve_model_path(
+      const std::string& configured,
+      int phase,
+      const std::filesystem::path& root,
+      bool native_audio_mode = false);
+  static AppConfig load(
+      const std::filesystem::path& yaml_path,
+      bool load_local_overrides = true,
+      const std::filesystem::path& root_override = {});
 };
 
 }  // namespace rwkv_duplex

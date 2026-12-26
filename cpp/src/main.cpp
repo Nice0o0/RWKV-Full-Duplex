@@ -62,7 +62,7 @@ void print_usage(const char* prog) {
       << "  " << prog << " [options]\n\n"
       << "Options:\n"
       << "  --config <path>       YAML config profile (default: configs/phase2_plugin.yaml)\n"
-      << "  --model <path>        Path to official RWKV-7 model (.rwkvq or .pth)\n"
+      << "  --model <path>        Path to RWKV-7 model (.rwkvq or .pth; overrides YAML)\n"
       << "  --vocab <path>        Path to rwkv_vocab_v20230424.txt\n"
       << "  --bundle-dir <dir>    Path to Phase 2 L2 local_bundle directory\n"
       << "  --native-adapter <p>  Path to native_audio_adapter.npz (enables Zero-ASR Native Audio-In)\n"
@@ -158,40 +158,48 @@ int main(int argc, char** argv) {
   }
 
   try {
-    // Resolve repository/portable bundle root relative to executable or CWD
+    // Resolve repository/portable bundle root relative to CWD or executable ancestors
     std::filesystem::path exe_dir = std::filesystem::weakly_canonical(argv[0]).parent_path();
     auto root = AppConfig::find_repo_root(std::filesystem::current_path());
-    if (!std::filesystem::exists(root / "web") && std::filesystem::exists(exe_dir / "web")) {
-      root = exe_dir;
+    if (!std::filesystem::exists(root / "web")) {
+      auto exe_root = AppConfig::find_repo_root(exe_dir);
+      if (std::filesystem::exists(exe_root / "web") ||
+          std::filesystem::exists(exe_root / "assets" / "rwkv_vocab_v20230424.txt")) {
+        root = exe_root;
+      }
     }
 
-    std::filesystem::path yaml_path = config_arg.empty()
-                                          ? (root / "configs" / "phase2_plugin.yaml")
-                                          : std::filesystem::path(config_arg);
-    if (!yaml_path.is_absolute() && !std::filesystem::exists(yaml_path)) {
-      yaml_path = root / yaml_path;
-    }
-    if (!std::filesystem::exists(yaml_path)) {
-      yaml_path = root / "configs" / "default.yaml";
+    std::filesystem::path yaml_path;
+    if (!config_arg.empty()) {
+      yaml_path = AppConfig::resolve_cli_path(config_arg, root);
+      if (!std::filesystem::exists(yaml_path)) {
+        std::cerr << "[main] Config file not found: " << yaml_path.string() << "\n";
+        return 1;
+      }
+    } else {
+      yaml_path = root / "configs" / "phase2_plugin.yaml";
+      if (!std::filesystem::exists(yaml_path)) {
+        yaml_path = root / "configs" / "default.yaml";
+      }
     }
 
-    auto cfg = AppConfig::load(yaml_path, true);
-    cfg.root_dir = root;
+    auto cfg = AppConfig::load(yaml_path, true, root);
 
     if (mock_mode) {
       cfg.rwkv.backend = "mock";
     }
     if (!model_arg.empty()) {
-      cfg.rwkv.model_path = AppConfig::resolve_path(model_arg, root);
+      cfg.rwkv.model_path = AppConfig::resolve_cli_path(model_arg, root);
+      cfg.model_path_overridden_by_shared_local = false;
     }
     if (!vocab_arg.empty()) {
-      cfg.rwkv.vocab_path = AppConfig::resolve_path(vocab_arg, root);
+      cfg.rwkv.vocab_path = AppConfig::resolve_cli_path(vocab_arg, root);
     }
     if (!bundle_arg.empty()) {
-      cfg.duplex.phase2_bundle_dir = bundle_arg;
+      cfg.duplex.phase2_bundle_dir = AppConfig::resolve_cli_path(bundle_arg, root).string();
     }
     if (!native_adapter_arg.empty()) {
-      cfg.duplex.phase2_native_adapter_path = native_adapter_arg;
+      cfg.duplex.phase2_native_adapter_path = AppConfig::resolve_cli_path(native_adapter_arg, root).string();
     }
     if (!host_arg.empty()) {
       cfg.server.host = host_arg;
@@ -234,13 +242,52 @@ int main(int argc, char** argv) {
       }
     }
 
+    if (cfg.model_path_overridden_by_shared_local && cfg.rwkv.backend != "mock") {
+      std::cerr << "[main] WARNING: configs/local.yaml overrode rwkv.model_path from "
+                << yaml_path.filename().string() << " -> " << cfg.rwkv.model_path.string() << "\n"
+                << "       To avoid cross-mode weight mismatches, pass --model <path> or store\n"
+                << "       mode-specific model_path in configs/" << yaml_path.stem().string()
+                << ".local.yaml.\n";
+    }
+
+    if (!native_adapter_arg.empty() && cfg.duplex.phase != 2) {
+      std::cerr << "[main] --native-adapter requires duplex.phase == 2 "
+                << "(e.g. --config configs/phase2_native_audio.yaml or default configs/phase2_plugin.yaml).\n";
+      return 1;
+    }
+
     if (cfg.rwkv.backend != "mock" && !std::filesystem::exists(cfg.rwkv.model_path)) {
+      const std::string local_hint = "configs/" + yaml_path.stem().string() + ".local.yaml";
       std::cerr << "[main] RWKV model not found: " << cfg.rwkv.model_path.string() << "\n"
-                << "       Pass --model <path/to/rwkv7-2.9b.rwkvq>, configure configs/phase2_plugin.local.yaml,\n"
+                << "       Pass --model <path/to/model.rwkvq>, configure " << local_hint << ",\n"
                 << "       or run with --mock to test the WebRTC UI without a GPU.\n";
       return 1;
     }
 
+    if (!vocab_arg.empty() && !std::filesystem::exists(cfg.rwkv.vocab_path)) {
+      std::cerr << "[main] RWKV vocabulary file not found: " << cfg.rwkv.vocab_path.string() << "\n";
+      return 1;
+    }
+
+    if (cfg.rwkv.backend != "mock" && !cfg.duplex.phase2_native_adapter_path.empty()) {
+      const auto adapter_path = AppConfig::resolve_path(cfg.duplex.phase2_native_adapter_path, root);
+      if (!std::filesystem::exists(adapter_path)) {
+        std::cerr << "[main] Native audio adapter not found: " << adapter_path.string() << "\n"
+                  << "       Pass --native-adapter <path/to/native_audio_adapter.npz>, set RWKV_NATIVE_ADAPTER_PATH,\n"
+                  << "       or download native_audio_v2/native_audio_adapter.npz into checkpoints/g1n-2.9b-native-audio/.\n";
+        return 1;
+      }
+    }
+
+    std::cout << "[main] Config: "
+              << (std::filesystem::exists(yaml_path) ? yaml_path.string() : "(built-in defaults)") << "\n";
+    if (cfg.rwkv.backend != "mock") {
+      std::cout << "[main] Model:  " << cfg.rwkv.model_path.string() << "\n";
+    }
+    if (!cfg.duplex.phase2_native_adapter_path.empty()) {
+      std::cout << "[main] Native Audio-In adapter: "
+                << AppConfig::resolve_path(cfg.duplex.phase2_native_adapter_path, root).string() << "\n";
+    }
     std::cout << "[main] Loading RWKV backend (" << cfg.rwkv.backend << ")...\n" << std::flush;
     auto engine = RwkvEngine::create(cfg.rwkv);
 

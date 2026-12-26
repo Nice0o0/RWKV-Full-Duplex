@@ -1,16 +1,20 @@
-# Copy to `configs/local.yaml` (shared across all profiles, gitignored) or
-# `configs/<profile>.local.yaml` (e.g. `configs/default.local.yaml`) to store
-# machine-specific model/cache paths without editing tracked YAML files.
+# Copy to `configs/local.yaml` (shared across all profiles, gitignored — best for
+# machine-wide settings such as `tune_cache_dir`, TTS, and server host/port) OR
+# `configs/<profile>.local.yaml` (e.g. `configs/phase2_plugin.local.yaml`,
+# `configs/phase2_native_audio.local.yaml`, `configs/phase2_l2.local.yaml` — best
+# for mode-specific `model_path` / `phase2_native_adapter_path` so switching modes
+# never collides).
 #
-# You can also override any of these via environment variables:
-#   RWKV_MODEL_PATH, RWKV_VOCAB_PATH, RWKV_BRIDGE_LIB,
-#   RWKV_TUNE_CACHE, RWKV_TUNE_CACHE_DIR, RWKV_PHASE2_BUNDLE_DIR
+# You can also override any of these via CLI flags (`--model`, `--native-adapter`,
+# `--bundle-dir`) or environment variables:
+#   RWKV_MODEL_PATH, RWKV_VOCAB_PATH, RWKV_BRIDGE_LIB, RWKV_TUNE_CACHE,
+#   RWKV_TUNE_CACHE_DIR, RWKV_PHASE2_BUNDLE_DIR, RWKV_NATIVE_ADAPTER_PATH
 
 rwkv:
   # Leave as "auto" to auto-detect native/build/Release/rwkv_duplex_bridge.dll (Windows)
   # or native/build/librwkv_duplex_bridge.so (Linux).
   dll_path: "auto"
-  # Example external model path (Windows or Linux):
+  # Prefer placing mode-specific model_path in `configs/<profile>.local.yaml`:
   # model_path: "/data/models/rwkv7-2.9b-w8a16.rwkvq"
   # vocab_path: "assets/rwkv_vocab_v20230424.txt"
   tune_cache_dir: "cache/tune"

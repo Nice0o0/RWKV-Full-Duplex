@@ -329,6 +329,60 @@ def test_resolve_model_path_auto_discovery_and_explicit_typo(tmp_path: Path, mon
     assert typo == tmp_path / "wrong_dir" / "missing.rwkvq"
     assert not typo.exists()
 
+    # Profile-scoped isolation: phase2_plugin default (`models/...`) must NOT steal checkpoints/g1n-2.9b-l2/
+    l2_dir = tmp_path / "checkpoints" / "g1n-2.9b-l2"
+    l2_dir.mkdir(parents=True)
+    l2_weight = l2_dir / "rwkv7-g1n-2.9b-l2-w8a16.rwkvq"
+    with l2_weight.open("wb") as f:
+        f.seek(105 * 1024 * 1024)
+        f.write(b"\x00")
+    assert cfg_mod.resolve_model_path("models/rwkv7-2.9b-w8a16.rwkvq", phase=2) == dropped
+
+    # Native Audio-In placeholder must NOT silently fall back to models/ or l2/ when its dir is empty
+    na_placeholder = "checkpoints/g1n-2.9b-native-audio/rwkv7-g1n-2.9b-native-audio-v2.1.1-w8a16.rwkvq"
+    na_missing = cfg_mod.resolve_model_path(na_placeholder, phase=2)
+    assert na_missing == tmp_path / na_placeholder
+    assert not na_missing.exists()
+
+    # Once a v1 native audio weight is placed in checkpoints/g1n-2.9b-native-audio/, auto-discover it
+    na_dir = tmp_path / "checkpoints" / "g1n-2.9b-native-audio"
+    na_dir.mkdir(parents=True)
+    na_v1 = na_dir / "rwkv7-g1n-2.9b-native-audio-w8a16.rwkvq"
+    with na_v1.open("wb") as f:
+        f.seek(105 * 1024 * 1024)
+        f.write(b"\x00")
+    assert cfg_mod.resolve_model_path(na_placeholder, phase=2) == na_v1
+
+    # When a v2 candidate also exists in checkpoints/g1n-2.9b-native-audio/, prefer v2 over v1
+    na_v2 = na_dir / "rwkv7-g1n-2.9b-native-audio-v2.2-w8a16.rwkvq"
+    with na_v2.open("wb") as f:
+        f.seek(105 * 1024 * 1024)
+        f.write(b"\x00")
+    assert cfg_mod.resolve_model_path(na_placeholder, phase=2) == na_v2
+
+
+def test_resolve_cli_path_prefers_cwd_then_repo_root(tmp_path: Path, monkeypatch) -> None:
+    """CLI relative paths must resolve against CWD first, falling back to repo root."""
+    import rwkv_duplex.config as cfg_mod
+
+    root_dir = tmp_path / "repo"
+    cwd_dir = tmp_path / "workdir"
+    (root_dir / "configs").mkdir(parents=True)
+    cwd_dir.mkdir(parents=True)
+
+    root_only = root_dir / "configs" / "phase2_native_audio.yaml"
+    root_only.write_text("duplex:\n  phase: 2\n", encoding="utf-8")
+    cwd_file = cwd_dir / "local_model.rwkvq"
+    cwd_file.write_bytes(b"abc")
+
+    monkeypatch.chdir(cwd_dir)
+    monkeypatch.setattr(cfg_mod, "repo_root", lambda: root_dir)
+
+    assert cfg_mod.resolve_cli_path("./local_model.rwkvq") == cwd_dir / "local_model.rwkvq"
+    assert cfg_mod.resolve_cli_path("configs/phase2_native_audio.yaml") == root_only
+    # Non-existent relative CLI path stays relative to CWD for clear error reporting
+    assert cfg_mod.resolve_cli_path("./missing.npz") == cwd_dir / "missing.npz"
+
 
 def test_setup_l2_download_variants() -> None:
     import importlib.util
@@ -685,3 +739,22 @@ def test_l2_plugin_mode_engine_and_orchestrator(tmp_path: Path) -> None:
     backend.destroy_state(state)
     backend.destroy_state(init_state)
     backend.close()
+
+
+def test_sensevoice_rich_result_language_aware_emotion_tags() -> None:
+    en_res = SenseVoiceRichResult(
+        text="That is awesome!",
+        language="<|en|>",
+        emotion="<|HAPPY|>",
+        event="<|Laughter|>",
+    )
+    assert en_res.format_llm_prompt_text(enable_emotion_tags=True) == "[Emotion:happy][laughter] That is awesome!"
+    assert en_res.format_llm_prompt_text(enable_emotion_tags=False) == "That is awesome!"
+
+    zh_res = SenseVoiceRichResult(
+        text="太棒了",
+        language="<|zh|>",
+        emotion="<|HAPPY|>",
+        event="<|Laughter|>",
+    )
+    assert zh_res.format_llm_prompt_text(enable_emotion_tags=True) == "[情绪:开心][笑声] 太棒了"
