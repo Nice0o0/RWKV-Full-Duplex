@@ -1212,6 +1212,7 @@ std::shared_ptr<DuplexOrchestrator::TurnContext> DuplexOrchestrator::cancel_acti
 
   // Only emit FLUSH_AUDIO if the previous turn is actually still running/playing
   const bool was_still_active =
+      !turn->completed.load() &&
       (!turn->gen_done.load() || !turn->tts_done.load() || sink_.is_playing());
   if (was_still_active) {
     sink_.flush(turn->turn_id, reason);
@@ -1600,7 +1601,7 @@ void DuplexOrchestrator::generate_turn_worker(
         int tok = engine_.sample(*state_, sampling);
         // Stop cleanly BEFORE feeding "\n\n" (tok 261), second "\n", or "\nUser"/"\nSystem" into RNN state!
         // Only treat "\n\n" / second "\n" as EOT after visible speakable content (never after <think> alone).
-        if (is_stop_tok(tok) ||
+        if ((is_stop_tok(tok) && (tok != kTokDoubleNewline || has_spoken)) ||
             (has_spoken && tok == kTokDoubleNewline) ||
             (prev_ends_nl && has_spoken && tok == kTokNewline) ||
             (prev_ends_nl && !in_think && (tok == kTokRwkvUser || tok == kTokRwkvSystem))) {
@@ -1665,6 +1666,7 @@ void DuplexOrchestrator::generate_turn_worker(
           (last_open_think != std::string::npos &&
            (last_close_think == std::string::npos || last_close_think < last_open_think));
       bool role_stop = false;
+      std::vector<std::string> role_stop_clauses;
       if (!inside_think_now) {
         static constexpr std::array<const char*, 6> kRoleMarkers = {
             "\nUser:", "\nAssistant:", "\nSystem:", "\nUser", "\nAssistant", "\nSystem",
@@ -1689,12 +1691,13 @@ void DuplexOrchestrator::generate_turn_worker(
             while (!full_text.empty() && full_text.back() == '\n') full_text.pop_back();
             while (!raw_text.empty() && raw_text.back() == '\n') raw_text.pop_back();
             // Rebuild chunker cleanly so partial role tokens (e.g. "Ass" after a flushed '\n')
-            // are never leaked to TTS via chunker.flush().
+            // are never leaked to TTS via chunker.flush(), while preserving any complete clauses
+            // extracted from the clean unemitted remainder.
             chunker.reset();
             if (emitted_full_pos < full_text.size()) {
               std::string rem = trim_copy(full_text.substr(emitted_full_pos));
               if (!rem.empty() && StreamingTextChunker::has_speakable_content(rem)) {
-                chunker.feed(rem);
+                role_stop_clauses = chunker.feed(rem);
               }
             }
             role_stop = true;
@@ -1713,7 +1716,33 @@ void DuplexOrchestrator::generate_turn_worker(
         turn->full_generated_text = full_text;
         committed_now = turn->committed_spoken_text;
       }
-      if (role_stop) break;
+      if (role_stop) {
+        for (auto& clause : role_stop_clauses) {
+          if (turn->cancel.load()) break;
+          std::string snap_text;
+          const size_t found = full_text.find(clause, emitted_full_pos);
+          if (found != std::string::npos) {
+            emitted_full_pos = found + clause.size();
+            snap_text = trim_copy(full_text.substr(0, emitted_full_pos));
+          } else {
+            snap_text = trim_copy(full_text);
+            emitted_full_pos = std::max(emitted_full_pos, snap_text.size());
+          }
+          std::string snap_ctx = ctx_after_open + raw_text;
+          auto snap = run_gpu([&]() {
+            return ring_.capture(*state_, turn->turn_id, engine_.get_elapsed(*state_), snap_text,
+                                 false, false, snap_ctx);
+          });
+          {
+            std::lock_guard<std::mutex> lk(ctrl_mu_);
+            rwkv_context_ = snap_ctx;
+            rwkv_elapsed_tokens_ = snap.token_count;
+          }
+          emit_json(make_context_snapshot_json(turn->turn_id, snap.token_count, snap_ctx, "generating"));
+          enqueue_prefetch_clause(std::move(clause), snap.snapshot_id, std::move(snap_text));
+        }
+        break;
+      }
 
       if (!full_text.empty()) {
         std::string spec = (full_text.size() >= committed_now.size())

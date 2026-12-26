@@ -1106,6 +1106,7 @@ class DuplexOrchestrator:
                     last_close_think == -1 or last_close_think < last_open_think
                 )
                 role_stop_hit = False
+                role_stop_clauses: list[str] = []
                 if not inside_think_now:
                     for marker in (
                         "\nUser:",
@@ -1138,17 +1139,40 @@ class DuplexOrchestrator:
                                     raw_text = raw_text.split(marker)[0]
                             turn.full_generated_text = turn.full_generated_text.rstrip("\n")
                             raw_text = raw_text.rstrip("\n")
-                            # Rebuild chunker cleanly so partial role tokens (e.g. "Ass") never leak to TTS
+                            # Rebuild chunker cleanly so partial role tokens (e.g. "Ass") never leak to TTS,
+                            # while keeping any complete clauses extracted from the clean unemitted remainder.
                             chunker.reset()
                             if emitted_full_pos < len(turn.full_generated_text):
                                 rem = turn.full_generated_text[emitted_full_pos:].strip()
                                 if rem and has_speakable_content(rem):
-                                    chunker.feed(rem)
+                                    role_stop_clauses = chunker.feed(rem)
                             role_stop_hit = True
                             break
                 if not role_stop_hit and pre_nl_snap_id is not None and len(raw_text) > pre_nl_raw_len + 14:
                     _release_pre_nl_snap()
                 if role_stop_hit:
+                    for clause in role_stop_clauses:
+                        if turn.cancel_event.is_set():
+                            break
+                        found = turn.full_generated_text.find(clause, emitted_full_pos)
+                        if found != -1:
+                            emitted_full_pos = found + len(clause)
+                            committed_snapshot_text = turn.full_generated_text[:emitted_full_pos].strip()
+                        else:
+                            committed_snapshot_text = turn.full_generated_text.strip()
+                            emitted_full_pos = max(emitted_full_pos, len(committed_snapshot_text))
+                        snap_ctx = ctx_after_open + raw_text
+                        snap = await self._run_gpu(
+                            lambda txt=committed_snapshot_text, ctx=snap_ctx: self._ring.capture(
+                                self._state,
+                                turn_id=turn.turn_id,
+                                token_count=self._backend.get_elapsed(self._state),
+                                committed_text=txt,
+                                rwkv_context=ctx,
+                            )
+                        )
+                        self._rwkv_context = snap_ctx
+                        await turn.tts_queue.put((clause, snap.snapshot_id, committed_snapshot_text))
                     break
 
                 if turn.full_generated_text:

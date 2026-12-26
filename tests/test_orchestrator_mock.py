@@ -413,4 +413,25 @@ async def test_spontaneous_think_block_and_role_stop_state_rollback() -> None:
     decoded_history = backend.decode(orch.rwkv_state.history_tokens)
     assert "\nAssistant: 幻觉" not in decoded_history
     assert decoded_history.endswith("你好！这是正式回答。")
+
+    # Turn 2: regression test ensuring role_stop NEVER drops clauses extracted from unemitted remainder
+    # (e.g., after chunker.reset(), "好的没问题，再见" triggers a comma split at >=4 chars)
+    spoken_clauses.clear()
+    backend.set_scripted_reply(" 第一句。好的没问题，再见\nAssistant: 幻觉")
+    await orch.handle_browser_asr_transcript("测试切分不丢字", is_final=True)
+    for _ in range(80):
+        if orch._active_turn and orch._active_turn.gen_task and orch._active_turn.gen_task.done():
+            break
+        await asyncio.sleep(0.02)
+    sink._playing = False
+    for _ in range(40):
+        if orch.fsm_state == DuplexState.IDLE:
+            break
+        await asyncio.sleep(0.03)
+    assert orch.fsm_state == DuplexState.IDLE
+    joined_t2 = "".join(spoken_clauses)
+    assert "第一句。" in joined_t2
+    assert "好的没问题，" in joined_t2
+    assert "再见" in joined_t2
+    assert "幻觉" not in joined_t2
     await orch.close()

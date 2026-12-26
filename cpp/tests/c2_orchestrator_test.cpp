@@ -7,6 +7,7 @@
 #include "duplex/orchestrator.h"
 #include "duplex/text_chunker.h"
 #include "rwkv/rwkv_engine.h"
+#include "server/webrtc_session.h"
 #include "speech/edge_tts.h"
 #include "speech/sherpa_tts.h"
 
@@ -451,9 +452,10 @@ int main(int argc, char** argv) {
       }
     };
 
-    // Verify StateRingManager rollback diff never duplicates kept text when trailing '\n' differs
+    // Verify StateRingManager rollback diff never duplicates kept text when trailing '\n' differs,
+    // preserves kept_text when full_generated_text is empty, and invalidates future snapshots.
     {
-      StateRingManager test_ring(*engine, 4);
+      StateRingManager test_ring(*engine, 8);
       auto st = engine->create_state();
       auto m = test_ring.capture(*st, 9, 10, "我知道很多关于日常生活和知识的内容。\n", false, false, "");
       test_ring.bind_audio_pts(m.snapshot_id, 0.0, 2000.0);
@@ -465,13 +467,414 @@ int main(int argc, char** argv) {
                   << (rb_edge ? rb_edge->discarded_text : "") << "\"\n";
         return 1;
       }
-      std::cout << "[PASS] StateRingManager: trailing-newline rollback dedup verified.\n";
+
+      // Empty full_generated_text must preserve snapshot committed_text AND invalidate future snapshots
+      auto s0 = test_ring.capture(*st, 10, 10, "", true, true, "User: hi");
+      auto s1 = test_ring.capture(*st, 10, 14, "第一句。", false, false, "User: hi\n\nAssistant: 第一句。");
+      test_ring.bind_audio_pts(s1.snapshot_id, 0.0, 500.0);
+      auto s2 = test_ring.capture(*st, 10, 18, "第一句。第二句。", false, false, "User: hi\n\nAssistant: 第一句。第二句。");
+      test_ring.bind_audio_pts(s2.snapshot_id, 500.0, 1000.0);
+
+      auto rb1 = test_ring.rollback_to_pts(550.0, *st, 10, "", true);
+      if (!rb1.has_value() || rb1->target_meta.snapshot_id != s1.snapshot_id ||
+          rb1->kept_text != "第一句。" || !rb1->discarded_text.empty()) {
+        std::cerr << "[FAIL] Rollback empty full_generated_text wiped kept_text or picked wrong snap!\n";
+        return 1;
+      }
+      // Subsequent rollback at 1200ms MUST NOT jump forward to invalidated s2
+      auto rb2 = test_ring.rollback_to_pts(1200.0, *st, 10, "第一句。", true);
+      if (!rb2.has_value() || rb2->target_meta.snapshot_id != s1.snapshot_id || s0.snapshot_id >= s1.snapshot_id) {
+        std::cerr << "[FAIL] Future snapshot s2 was not invalidated after rollback!\n";
+        return 1;
+      }
+      // Direct restore_snapshot + invalidate_after
+      auto tmp = test_ring.capture(*st, -1, 14, "", false, false, "anchor");
+      if (!test_ring.restore_snapshot(tmp.snapshot_id, *st, true, true) ||
+          test_ring.restore_snapshot(tmp.snapshot_id, *st, true, true)) {
+        std::cerr << "[FAIL] restore_snapshot invalidate_after did not remove anchor!\n";
+        return 1;
+      }
+      std::cout << "[PASS] StateRingManager: dedup, empty-full preservation, future invalidation & direct restore verified.\n";
+    }
+
+    // Verify SenseVoiceRichResult bilingual emotion/event prompt tags (EN vs ZH)
+    {
+      SenseVoiceRichResult en_res;
+      en_res.text = "Hello world";
+      en_res.language = "<|en|>";
+      en_res.emotion = "<|HAPPY|>";
+      en_res.event = "<|Laughter|>";
+      if (en_res.format_llm_prompt_text(true) != "[Emotion:happy][laughter] Hello world" ||
+          en_res.format_llm_prompt_text(false) != "Hello world") {
+        std::cerr << "[FAIL] EN emotion/event formatting mismatch: "
+                  << en_res.format_llm_prompt_text(true) << "\n";
+        return 1;
+      }
+      SenseVoiceRichResult zh_res;
+      zh_res.text = "你好";
+      zh_res.language = "<|zh|>";
+      zh_res.emotion = "<|HAPPY|>";
+      zh_res.event = "<|Laughter|>";
+      if (zh_res.format_llm_prompt_text(true) != "[情绪:开心][笑声] 你好") {
+        std::cerr << "[FAIL] ZH emotion/event formatting mismatch: "
+                  << zh_res.format_llm_prompt_text(true) << "\n";
+        return 1;
+      }
+      std::cout << "[PASS] SenseVoiceRichResult: bilingual EN/ZH emotion & event tags verified.\n";
+    }
+
+    // Verify WebRtcAudioOutputSink exact sub-20ms tail PTS accounting, end-of-turn flush & idle decay
+    {
+      WebRtcAudioOutputSink rtc_sink;
+      rtc_sink.attach_track(nullptr, 111);
+      std::vector<float> chunk10ms(240, 0.1f);  // 10ms @ 24kHz -> 480 samples @ 48kHz
+      std::vector<float> chunk15ms(360, 0.1f);  // 15ms @ 24kHz -> 720 samples @ 48kHz
+      auto [s1, e1] = rtc_sink.enqueue_audio(chunk10ms.data(), chunk10ms.size(), 24000, 1, 1);
+      auto [s2, e2] = rtc_sink.enqueue_audio(chunk15ms.data(), chunk15ms.size(), 24000, 1, 2);
+      if (std::abs(s1 - 0.0) > 0.2 || std::abs(e1 - 10.0) > 0.2 ||
+          std::abs(s2 - 10.0) > 0.2 || std::abs(e2 - 25.0) > 0.2) {
+        std::cerr << "[FAIL] WebRtcAudioOutputSink exact carry-over PTS wrong: ["
+                  << s1 << ", " << e1 << "] [" << s2 << ", " << e2 << "]\n";
+        return 1;
+      }
+      rtc_sink.mark_turn_audio_complete();
+      auto wait_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(400);
+      while (rtc_sink.is_playing() && std::chrono::steady_clock::now() < wait_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+      if (rtc_sink.is_playing() || std::abs(rtc_sink.get_sent_pts_ms() - 25.0) > 0.2) {
+        std::cerr << "[FAIL] WebRtcAudioOutputSink tail flush failed: playing="
+                  << rtc_sink.is_playing() << " sent_pts=" << rtc_sink.get_sent_pts_ms() << "\n";
+        return 1;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(45));
+      double idle_ms = rtc_sink.get_idle_since_last_audio_ms();
+      rtc_sink.stop();
+      if (idle_ms < 25.0) {
+        std::cerr << "[FAIL] WebRtcAudioOutputSink idle_since_last_audio_ms too small: " << idle_ms << "\n";
+        return 1;
+      }
+      std::cout << "[PASS] WebRtcAudioOutputSink: sub-20ms carry-over PTS=[0,10],[10,25] sent=25ms idle="
+                << idle_ms << "ms verified.\n";
+    }
+
+    // Verify scripted DuplexOrchestrator invariants:
+    //   a) IDLE barge-in no-op (at turn 0 & after completed turn)
+    //   b) Spontaneous <think>...\n\n does not silent-abort on tok 261
+    //   c) \nAssistant: role_stop rolls back state cleanly AND never drops unemitted clauses
+    //   d) Clause-aligned snapshot text (never leaks pending_text() past punctuation)
+    //   e) Tail jitter decay keeps completed final clause
+    {
+      struct ScriptedState final : public RwkvState {
+        int elapsed = 0;
+        size_t sample_idx = 0;
+        std::vector<int> history_tokens;
+      };
+      class ScriptedRingPool final : public RwkvRingPool {
+       public:
+        explicit ScriptedRingPool(int cap) : cap_(cap), slots_(static_cast<size_t>(cap)) {}
+        int capacity() const override { return cap_; }
+        uint64_t bytes_per_slot() const override { return 4096; }
+        double capture(int idx, const RwkvState& src) override {
+          slots_.at(static_cast<size_t>(idx)) = dynamic_cast<const ScriptedState&>(src);
+          return 0.05;
+        }
+        double restore(int idx, RwkvState& dst, bool) override {
+          dynamic_cast<ScriptedState&>(dst) = slots_.at(static_cast<size_t>(idx));
+          return 0.05;
+        }
+       private:
+        int cap_;
+        std::vector<ScriptedState> slots_;
+      };
+      class ScriptedEngine final : public RwkvEngine {
+       public:
+        ScriptedEngine() {
+          info_.vocab_size = 65536;
+          info_.hidden_size = 64;
+          info_.num_layers = 2;
+          info_.total_state_bytes = 4096;
+          id_to_piece_[11] = "\n";
+          id_to_piece_[33] = " ";
+          id_to_piece_[261] = "\n\n";
+          id_to_piece_[24281] = "User";
+          id_to_piece_[40812] = "System";
+        }
+        void set_scripted_pieces(const std::vector<std::string>& pieces) {
+          std::lock_guard<std::mutex> lk(mu_);
+          script_.clear();
+          for (const auto& p : pieces) {
+            if (p == "\n") script_.push_back(11);
+            else if (p == " ") script_.push_back(33);
+            else if (p == "\n\n") script_.push_back(261);
+            else if (p == "User") script_.push_back(24281);
+            else if (p == "System") script_.push_back(40812);
+            else {
+              int id = next_custom_id_++;
+              id_to_piece_[id] = p;
+              script_.push_back(id);
+            }
+          }
+        }
+        std::string name() const override { return "ScriptedTestEngine"; }
+        RwkvModelInfo info() const override { return info_; }
+        std::optional<std::pair<double, double>> vram_info_mb() const override { return std::nullopt; }
+        std::vector<int> encode(const std::string& utf8_text) const override {
+          std::vector<int> ids;
+          for (unsigned char c : utf8_text) ids.push_back(static_cast<int>(c) + 500);
+          return ids;
+        }
+        std::string decode(const std::vector<int>& ids) const override {
+          std::lock_guard<std::mutex> lk(mu_);
+          std::string out;
+          for (int id : ids) {
+            auto it = id_to_piece_.find(id);
+            if (it != id_to_piece_.end()) {
+              out += it->second;
+            } else if (id >= 500 && id < 756) {
+              out.push_back(static_cast<char>(id - 500));
+            }
+          }
+          return out;
+        }
+        std::unique_ptr<RwkvState> create_state() const override { return std::make_unique<ScriptedState>(); }
+        std::unique_ptr<RwkvState> load_state_pth(const std::filesystem::path&) const override { return create_state(); }
+        void reset_state(RwkvState& st) const override {
+          auto& s = dynamic_cast<ScriptedState&>(st);
+          s.elapsed = 0;
+          s.sample_idx = 0;
+          s.history_tokens.clear();
+        }
+        void reset_sampler(RwkvState& st) const override { dynamic_cast<ScriptedState&>(st).sample_idx = 0; }
+        void decay_sampler(RwkvState& st, float, const std::vector<int>&, float) const override {
+          dynamic_cast<ScriptedState&>(st).sample_idx = 0;
+        }
+        void copy_state_d2d(const RwkvState& src, RwkvState& dst) const override {
+          dynamic_cast<ScriptedState&>(dst) = dynamic_cast<const ScriptedState&>(src);
+        }
+        int get_elapsed(const RwkvState& st) const override { return dynamic_cast<const ScriptedState&>(st).elapsed; }
+        void forward_prefill(RwkvState& st, const std::vector<int>& tokens, int) const override {
+          auto& s = dynamic_cast<ScriptedState&>(st);
+          s.elapsed += static_cast<int>(tokens.size());
+          s.history_tokens.insert(s.history_tokens.end(), tokens.begin(), tokens.end());
+        }
+        void forward_decode(RwkvState& st, int tok) const override {
+          auto& s = dynamic_cast<ScriptedState&>(st);
+          s.elapsed += 1;
+          s.history_tokens.push_back(tok);
+        }
+        void forward_embeds_f16(RwkvState& st, const uint16_t*, int seq_len, bool) const override {
+          dynamic_cast<ScriptedState&>(st).elapsed += seq_len;
+        }
+        std::vector<float> forward_embeds_hidden_f16(RwkvState& st, const uint16_t*, int seq_len, bool) const override {
+          dynamic_cast<ScriptedState&>(st).elapsed += seq_len;
+          return std::vector<float>(64, 0.0f);
+        }
+        std::vector<uint16_t> lookup_raw_embeds_f16(const std::vector<int>& ids) const override {
+          return std::vector<uint16_t>(ids.size() * 64, 0);
+        }
+        std::vector<float> get_token_logits_f32(const RwkvState&, const std::vector<int>& ids) const override {
+          return std::vector<float>(ids.size(), 0.0f);
+        }
+        int sample(RwkvState& st, const SamplingParams&) const override {
+          std::lock_guard<std::mutex> lk(mu_);
+          auto& s = dynamic_cast<ScriptedState&>(st);
+          if (s.sample_idx >= script_.size()) return 0;
+          return script_[s.sample_idx++];
+        }
+        std::unique_ptr<RwkvRingPool> create_ring_pool(int cap) const override {
+          return std::make_unique<ScriptedRingPool>(cap);
+        }
+       private:
+        mutable std::mutex mu_;
+        RwkvModelInfo info_;
+        std::unordered_map<int, std::string> id_to_piece_;
+        std::vector<int> script_;
+        int next_custom_id_ = 1000;
+      };
+
+      class RecordingTts final : public TtsBackend {
+       public:
+        explicit RecordingTts(std::vector<std::string>& log, std::mutex& mu) : log_(log), mu_(mu) {}
+        std::string name() const override { return "RecordingTestTTS"; }
+        int sample_rate() const override { return 24000; }
+        bool synthesize_stream(
+            const std::string& text, const std::string&, const std::atomic<bool>& cancel,
+            const std::function<void(const AudioChunk&)>& on_chunk) override {
+          if (cancel.load()) return false;
+          {
+            std::lock_guard<std::mutex> lk(mu_);
+            log_.push_back(text);
+          }
+          // Emit deterministic 200ms audio chunk per clause
+          std::vector<float> pcm(4800, 0.05f);
+          on_chunk(AudioChunk{std::move(pcm), 24000});
+          return true;
+        }
+       private:
+        std::vector<std::string>& log_;
+        std::mutex& mu_;
+      };
+
+      class ControllableSink final : public AudioOutputSink {
+       public:
+        std::pair<double, double> enqueue_audio(
+            const float* pcm_f32, size_t n, int sample_rate, int turn_id, int snapshot_id) override {
+          return inner_.enqueue_audio(pcm_f32, n, sample_rate, turn_id, snapshot_id);
+        }
+        void flush(int turn_id, const std::string& reason) override { inner_.flush(turn_id, reason); }
+        double get_sent_pts_ms() const override { return inner_.get_sent_pts_ms(); }
+        double get_idle_since_last_audio_ms() const override { return idle_ms_.load(); }
+        bool is_playing() const override { return inner_.is_playing(); }
+        void set_playing(bool p) { inner_.set_playing(p); }
+        void set_idle_ms(double ms) { idle_ms_.store(ms); }
+       private:
+        NullAudioOutputSink inner_;
+        std::atomic<double> idle_ms_{0.0};
+      };
+
+      ScriptedEngine s_engine;
+      AppConfig s_cfg = cfg;
+      s_cfg.rwkv.backend = "mock";
+      s_cfg.duplex.phase = 1;
+      s_cfg.sampling.stop_tokens = {0, 261};  // Even with 261 in stop_tokens, <think>...\n\n must not abort!
+
+      std::mutex s_mu;
+      std::vector<std::string> spoken_clauses;
+      std::vector<nlohmann::json> s_events;
+      ControllableSink s_sink;
+      auto s_vad = VadEngine::create({}, "rms", 0.55f, 0.032f);
+      auto s_tts = std::make_unique<RecordingTts>(spoken_clauses, s_mu);
+      DuplexOrchestrator s_orch(s_cfg, s_engine, std::move(s_vad), std::move(s_tts), s_sink,
+                                [&](const std::string& j) {
+                                  std::lock_guard<std::mutex> lk(s_mu);
+                                  s_events.push_back(nlohmann::json::parse(j));
+                                });
+      s_orch.initialize();
+
+      // (a1) IDLE force_barge_in at turn 0 must be a safe no-op
+      auto rb_idle0 = s_orch.force_barge_in();
+      if (rb_idle0.has_value() || s_orch.fsm_state() != DuplexState::IDLE) {
+        std::cerr << "[FAIL] IDLE force_barge_in at turn 0 unexpectedly rolled back!\n";
+        return 1;
+      }
+
+      // (b+c1) Spontaneous <think>...\n\n followed by real answer and \nAssistant: role marker
+      s_engine.set_scripted_pieces({
+          " ", "<think>", "\n", "先想一下", "\n", "</think>", "\n\n",
+          "你好！", "这是正式回答。", "\n", "Assistant", ": ", "幻觉内容",
+      });
+      s_orch.handle_text_turn("测试思考和角色截断");
+      s_orch.wait_active_turn_done(5000);
+      if (s_orch.fsm_state() != DuplexState::IDLE) {
+        std::cerr << "[FAIL] Scripted Turn 1 did not reach IDLE!\n";
+        return 1;
+      }
+
+      // (a2) IDLE force_barge_in AFTER completed turn must also be a safe no-op
+      auto rb_idle1 = s_orch.force_barge_in();
+      if (rb_idle1.has_value() || s_orch.fsm_state() != DuplexState::IDLE) {
+        std::cerr << "[FAIL] IDLE force_barge_in after Turn 1 unexpectedly rolled back!\n";
+        return 1;
+      }
+
+      // Inspect Turn 1 final transcript, TTS output & context snapshot
+      std::string t1_final, t1_ctx, joined_t1_tts;
+      {
+        std::lock_guard<std::mutex> lk(s_mu);
+        for (const auto& ev : s_events) {
+          if (ev.value("type", "") == "rollback") {
+            std::cerr << "[FAIL] Unexpected rollback event during IDLE/Turn 1!\n";
+            return 1;
+          }
+          if (ev.value("type", "") == "transcript" && ev.value("role", "") == "assistant" &&
+              ev.value("turn_id", 0) == 1 && ev.value("is_final", false)) {
+            t1_final = ev.value("committed_text", "");
+          }
+          if (ev.value("type", "") == "context_snapshot" && ev.value("turn_id", 0) == 1 &&
+              ev.value("reason", "") == "turn_complete") {
+            t1_ctx = ev.value("raw_context", "");
+          }
+        }
+        for (const auto& c : spoken_clauses) joined_t1_tts += c;
+      }
+      if (t1_final != "你好！这是正式回答。" ||
+          joined_t1_tts.find("你好！这是正式回答。") == std::string::npos ||
+          joined_t1_tts.find("先想一下") != std::string::npos ||
+          joined_t1_tts.find("Ass") != std::string::npos ||
+          t1_ctx.find("\nAssistant: 幻觉") != std::string::npos) {
+        std::cerr << "[FAIL] Spontaneous <think> + role_stop check failed! final=\"" << t1_final
+                  << "\" tts=\"" << joined_t1_tts << "\" ctx=\"" << t1_ctx << "\"\n";
+        return 1;
+      }
+
+      // (c2) role_stop when unemitted remainder itself contains a clause break (must NOT drop clauses!)
+      {
+        std::lock_guard<std::mutex> lk(s_mu);
+        spoken_clauses.clear();
+      }
+      s_engine.set_scripted_pieces({
+          " ", "第一句。", "好的没问题，再见\nAssistant: 幻觉",
+      });
+      s_orch.handle_text_turn("测试切分不丢字");
+      s_orch.wait_active_turn_done(5000);
+      std::string joined_t2_tts;
+      {
+        std::lock_guard<std::mutex> lk(s_mu);
+        for (const auto& c : spoken_clauses) joined_t2_tts += c;
+      }
+      if (joined_t2_tts.find("第一句。") == std::string::npos ||
+          joined_t2_tts.find("好的没问题，") == std::string::npos ||
+          joined_t2_tts.find("再见") == std::string::npos ||
+          joined_t2_tts.find("幻觉") != std::string::npos) {
+        std::cerr << "[FAIL] role_stop dropped clause from unemitted remainder! tts=\""
+                  << joined_t2_tts << "\"\n";
+        return 1;
+      }
+
+      // (d) Tail jitter decay keeps completed final clause once idle_ms >= buffer_ms
+      s_sink.set_playing(true);
+      s_engine.set_scripted_pieces({" ", "尾句一。尾句二。"});
+      s_orch.handle_text_turn("测试尾部衰减");
+      std::this_thread::sleep_for(std::chrono::milliseconds(250));
+      s_orch.update_client_buffer_ms(60.0);
+      s_sink.set_idle_ms(80.0);
+      auto rb_tail = s_orch.force_barge_in();
+      if (!rb_tail.has_value() || rb_tail->kept_text != "尾句一。尾句二。" || !rb_tail->discarded_text.empty()) {
+        std::cerr << "[FAIL] Tail jitter decay failed to keep final clause! kept=\""
+                  << (rb_tail ? rb_tail->kept_text : "<null>") << "\" discarded=\""
+                  << (rb_tail ? rb_tail->discarded_text : "<null>") << "\"\n";
+        return 1;
+      }
+
+      // (e) Clause-aligned snapshot: single token spanning clause boundary ("甲句。未播部分")
+      //     must bind Clause 1's snapshot strictly to "甲句。" without leaking pending_text()!
+      const double t4_base_pts = s_sink.get_sent_pts_ms();
+      s_sink.set_playing(true);
+      s_sink.set_idle_ms(0.0);
+      s_engine.set_scripted_pieces({" ", "甲句。未播部分"});
+      s_orch.handle_text_turn("测试切句边界");
+      std::this_thread::sleep_for(std::chrono::milliseconds(250));
+      // Clause 1 = [t4_base_pts, t4_base_pts+200], Clause 2 = [t4_base_pts+200, t4_base_pts+400]
+      s_orch.update_client_played_ms(t4_base_pts + 250.0);
+      auto rb_boundary = s_orch.force_barge_in();
+      if (!rb_boundary.has_value() || rb_boundary->kept_text != "甲句。" ||
+          rb_boundary->discarded_text != "未播部分") {
+        std::cerr << "[FAIL] Clause-aligned snapshot leaked pending_text! kept=\""
+                  << (rb_boundary ? rb_boundary->kept_text : "<null>") << "\" discarded=\""
+                  << (rb_boundary ? rb_boundary->discarded_text : "<null>") << "\"\n";
+        return 1;
+      }
+      s_orch.close();
+      std::cout << "[PASS] Scripted DuplexOrchestrator: IDLE no-op, <think>+role_stop rollback, zero-drop rem, & tail jitter decay verified.\n";
     }
 
     // Verify RWKV-Infer4CUDA >= 0.1.1 TokenHistory decay_sampler() does not corrupt FP16 {presence, count}
     if (use_gpu) {
       auto st = engine->create_state();
-      auto prompt_toks = engine->encode("User: 2+2等于几？只回答阿拉伯数字。\n\nAssistant:");
+      // Mid-answer prefix (valid official format, no trailing space) gives a large logit margin on "4"
+      // without G1's spontaneous " <think>" competing at the exact "Assistant:" boundary.
+      auto prompt_toks = engine->encode("User: 2+2等于几？只回答阿拉伯数字。\n\nAssistant: 2+2=");
       engine->forward_prefill(*st, prompt_toks, 128);
       SamplingParams sp_greedy;
       sp_greedy.temperature = 0.0;
