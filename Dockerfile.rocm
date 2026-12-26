@@ -59,7 +59,9 @@ RUN git clone --depth 1 --branch "${LIBDATACHANNEL_TAG}" --recursive https://git
     cmake --install /tmp/libdatachannel/build && \
     ldconfig && rm -rf /tmp/libdatachannel
 
-# Copy RWKV-Full-Duplex repo + pinned rwkv_lightning_cuda git submodule
+# Copy RWKV-Full-Duplex repo + pinned rwkv_lightning_cuda git submodule.
+# Also reorder `__shared__ alignas(16)` -> `alignas(16) __shared__` inside the build container copy
+# so ROCm 6.4 Clang (strict C++ attribute grammar) compiles CDNA MFMA kernels cleanly without modifying the submodule.
 WORKDIR /src/RWKV-Full-Duplex
 COPY third_party ./third_party
 RUN if [ -f third_party/rwkv_lightning_cuda/CMakeLists.txt ]; then \
@@ -68,7 +70,10 @@ RUN if [ -f third_party/rwkv_lightning_cuda/CMakeLists.txt ]; then \
       echo "[docker-rocm] Submodule not initialized locally; cloning ${RWKV_LIGHTNING_REPO}..."; \
       rm -rf third_party/rwkv_lightning_cuda && \
       git clone --depth 1 "${RWKV_LIGHTNING_REPO}" third_party/rwkv_lightning_cuda; \
-    fi
+    fi && \
+    sed -i 's/__shared__ alignas(16)/alignas(16) __shared__/g' \
+      third_party/rwkv_lightning_cuda/hip/quant/rwkv_asym_a16.hip \
+      third_party/rwkv_lightning_cuda/hip/include/rwkv/hip/mfma_splitk_bf16.hpp
 
 COPY cpp ./cpp
 COPY web ./web

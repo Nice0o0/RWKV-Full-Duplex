@@ -108,16 +108,16 @@ struct RwkvRingBufferHandle {
 
   ~RwkvRingBufferHandle() {
     if (copy_stream) {
-      cudaStreamSynchronize(copy_stream);
-      cudaStreamDestroy(copy_stream);
+      (void)cudaStreamSynchronize(copy_stream);
+      (void)cudaStreamDestroy(copy_stream);
       copy_stream = nullptr;
     }
     if (order_event) {
-      cudaEventDestroy(order_event);
+      (void)cudaEventDestroy(order_event);
       order_event = nullptr;
     }
     if (pinned_arena) {
-      cudaFreeHost(pinned_arena);
+      (void)cudaFreeHost(pinned_arena);
       pinned_arena = nullptr;
     }
   }

@@ -130,11 +130,11 @@ class NativeRingPool final : public RwkvRingPool {
 
   ~NativeRingPool() override {
     if (copy_stream_) {
-      cudaStreamSynchronize(copy_stream_);
-      cudaStreamDestroy(copy_stream_);
+      (void)cudaStreamSynchronize(copy_stream_);
+      (void)cudaStreamDestroy(copy_stream_);
     }
-    if (order_event_) cudaEventDestroy(order_event_);
-    if (pinned_arena_) cudaFreeHost(pinned_arena_);
+    if (order_event_) (void)cudaEventDestroy(order_event_);
+    if (pinned_arena_) (void)cudaFreeHost(pinned_arena_);
   }
 
   int capacity() const override { return capacity_; }
